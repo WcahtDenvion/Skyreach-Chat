@@ -7,6 +7,11 @@ enum SealCore {
     /// `{ "protocol":"DSCP-2", "version":2, "chain_id":7789 }`
     static func version() -> String { copy(ss_version()) }
 
+    /// Fixed DSCP-2 batching shard (0...15), or -1 for a malformed seal id.
+    static func batchShard(_ sealIdHex: String) -> Int {
+        sealIdHex.withCString { Int(ss_batch_shard($0)) }
+    }
+
     /// StrictSeal: seal -> (locked) -> L1 finalise -> (opened) transcript as JSON.
     static func runDemo() -> String { copy(ss_run_demo()) }
 
@@ -112,6 +117,15 @@ enum SealCore {
     /// path, so a batcher cannot claim a message is in a root it is not in.
     static func verifySealProof(_ bundle: String, _ proofJson: String) -> String {
         bundle.withCString { b in proofJson.withCString { p in copy(ss_verify_seal_proof(b, p)) } }
+    }
+
+    /// Verify leaf inclusion and the finalized transaction that commits its batch root.
+    static func verifyBatchedAnchor(
+        _ bundle: String, _ proofJson: String, _ txJson: String, _ chainFinalizedSlot: Int64
+    ) -> String {
+        bundle.withCString { b in proofJson.withCString { p in txJson.withCString { t in
+            copy(ss_verify_batched_anchor(b, p, t, chainFinalizedSlot))
+        } } }
     }
 
     /// Copy a Rust-owned C string into a Swift String and free the original.

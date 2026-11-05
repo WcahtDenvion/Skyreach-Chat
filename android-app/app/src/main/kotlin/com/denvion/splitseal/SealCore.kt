@@ -10,6 +10,7 @@ object SealCore {
     }
 
     private external fun nativeVersion(): String
+    private external fun nativeBatchShard(sealIdHex: String): Int
     private external fun nativeRunDemo(): String
     private external fun nativeRunFastDemo(): String
     private external fun nativeNewIdentity(name: String): String
@@ -28,10 +29,14 @@ object SealCore {
     private external fun nativeOpenMediaInfo(deviceSeed: String, bundle: String, shares: String, previewOut: String, currentSlot: Long): String
     private external fun nativeVerifyAnchor(bundle: String, txJson: String): String
     private external fun nativeVerifySealProof(bundle: String, proofJson: String): String
+    private external fun nativeVerifyBatchedAnchor(bundle: String, proofJson: String, txJson: String, chainFinalizedSlot: Long): String
     private external fun nativeOpenMediaFile(deviceSeed: String, bundle: String, shares: String, chunkDir: String, outPath: String, currentSlot: Long): String
 
     /** `{ "protocol":"DSCP-2", "version":2, "chain_id":7789 }` */
     fun version(): String = nativeVersion()
+
+    /** Fixed DSCP-2 batching shard (0..15), or -1 for a malformed seal id. */
+    fun batchShard(sealIdHex: String): Int = nativeBatchShard(sealIdHex)
 
     /** StrictSeal: seal -> (locked) -> L1 finalise -> (opened) transcript as JSON. */
     fun runDemo(): String = nativeRunDemo()
@@ -106,6 +111,13 @@ object SealCore {
      * message is in a root it is not in fails here, because the arithmetic has to come out.
      */
     fun verifySealProof(bundle: String, proofJson: String): String = nativeVerifySealProof(bundle, proofJson)
+
+    /**
+     * Verify the production chain path for one seal:
+     * leaf -> Merkle proof -> batch root -> confirmed/finalized WCAHT transaction.
+     */
+    fun verifyBatchedAnchor(bundle: String, proofJson: String, txJson: String, chainFinalizedSlot: Long): String =
+        nativeVerifyBatchedAnchor(bundle, proofJson, txJson, chainFinalizedSlot)
 
     /**
      * Media step 1 — open the MANIFEST only, to learn what the item is and which chunks to

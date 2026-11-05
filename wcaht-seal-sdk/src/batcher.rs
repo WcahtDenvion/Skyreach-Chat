@@ -19,12 +19,14 @@
 //!   GET  /proof/<hex seal_id>  → SealProof JSON, or 425 while it is still pending
 //!   GET  /stats   → { pending, batches, anchored, last_root }
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
 use anyhow::{anyhow, Result};
-use seal_core::{seal_batch_proof, seal_batch_root, SealProof, SignedLeaf};
+use seal_core::{batch_shard_for_seal_id, seal_batch_proof, seal_batch_root, SealProof, SignedLeaf, BATCH_SHARD_COUNT};
 use serde_json::Value;
 
 /// A leaf waiting to be committed in the next root.
@@ -36,6 +38,15 @@ struct Pending {
 #[derive(Default)]
 struct BatcherStore {
     pending: Vec<Pending>,
+    /// Leaves whose anchor transaction was accepted and is being checked for finality.
+    /// They are deliberately not returned by `/proof` until the chain confirms the tx.
+    in_flight: usize,
+    in_flight_signature: Option<String>,
+    /// A recent-blockhash probe exercises the same chain read needed immediately before signing
+    /// an anchor. Balance alone is insufficient: a degraded node can serve account state while
+    /// its blockhash endpoint times out.
+    rpc_pool_ready: bool,
+    rpc_checked_unix: u64,
     /// seal_id hex -> the proof, once its batch has been anchored.
     proofs: HashMap<String, SealProof>,
     batches: u64,
@@ -55,6 +66,10 @@ struct BatcherStore {
 
 /// Warn well before anchoring becomes impossible. Default leaves ~200k anchors of headroom;
 /// override with `WCAHT_TREASURY_WARN_KAK`.
+/// The balance poll also proves that the batcher can still reach a chain RPC. With a 60-second
+/// poll interval, 150 seconds allows one slow poll without advertising a dead anchor path.
+const TREASURY_CHECK_MAX_AGE_SECS: u64 = 150;
+
 const TREASURY_WARN_DEFAULT: u128 = 1_000_000_000;
 
 /// Hard ceiling on queued-but-unanchored leaves. Without it, a treasury that has run dry — or
@@ -65,11 +80,114 @@ const TREASURY_WARN_DEFAULT: u128 = 1_000_000_000;
 const MAX_PENDING: usize = 200_000;
 
 fn treasury_warn_threshold() -> u128 {
-    std::env::var("WCAHT_TREASURY_WARN_KAK").ok().and_then(|v| v.parse().ok()).unwrap_or(TREASURY_WARN_DEFAULT)
+    std::env::var("WCAHT_TREASURY_WARN_KAK")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(TREASURY_WARN_DEFAULT)
 }
 
 fn now_unix() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn configured_shard() -> Result<Option<u16>> {
+    let Some(raw) = std::env::var("WCAHT_BATCH_SHARD").ok() else {
+        return Ok(None);
+    };
+    let shard: u16 = raw
+        .parse()
+        .map_err(|_| anyhow!("WCAHT_BATCH_SHARD must be an integer"))?;
+    if shard >= BATCH_SHARD_COUNT {
+        return Err(anyhow!("WCAHT_BATCH_SHARD must be in 0..{}", BATCH_SHARD_COUNT - 1));
+    }
+    Ok(Some(shard))
+}
+
+fn validate_shard(expected: Option<u16>, seal_id: &[u8; 32]) -> Result<u16, String> {
+    let actual = batch_shard_for_seal_id(seal_id);
+    if expected.is_some_and(|shard| shard != actual) {
+        return Err(format!("seal belongs to batch shard {actual}"));
+    }
+    Ok(actual)
+}
+
+fn restore_batch(store: &Arc<Mutex<BatcherStore>>, batch: Vec<Pending>, why: String) -> anyhow::Error {
+    let mut s = store.lock().unwrap();
+    // Preserve original order ahead of leaves that arrived while this batch was in flight.
+    let mut restored = batch;
+    restored.append(&mut s.pending);
+    s.pending = restored;
+    s.in_flight = 0;
+    s.in_flight_signature = None;
+    s.anchor_failures = s.anchor_failures.saturating_add(1);
+    s.last_anchor_error = Some(why.clone());
+    anyhow!(why)
+}
+
+/// Wait until the exact root transaction is in confirmed storage and its block is finalised.
+/// Submission acceptance is only mempool admission; publishing a proof before this check would
+/// let recipients open ciphertext that never actually reached WCAHT.
+fn wait_for_confirmed_anchor(
+    rpc: &crate::WcahtRpcPool,
+    signer: &crate::AnchorSigner,
+    root: &[u8; 32],
+    signature: &str,
+    last_valid_slot: u64,
+) -> Result<u64> {
+    let expected_destination = bs58::encode(root).into_string();
+    // One validity window is about fourteen minutes on the live 400 ms slot clock. The hard
+    // ceiling only protects against an unreachable RPC whose slot cannot be read at all.
+    let hard_deadline = Instant::now() + Duration::from_secs(20 * 60);
+
+    loop {
+        if let Ok(v) = rpc.transaction(signature) {
+            if seal_core::anchor_status_has_landed(v.get("status").and_then(Value::as_str)) {
+                let source = v
+                    .pointer("/transaction/message/instructions/0/parsed/info/source")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!("confirmed anchor has no source"))?;
+                let destination = v
+                    .pointer("/transaction/message/instructions/0/parsed/info/destination")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!("confirmed anchor has no destination"))?;
+                let amount = v
+                    .pointer("/transaction/message/instructions/0/parsed/info/kak")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| anyhow!("confirmed anchor has no amount"))?;
+                let slot = v
+                    .get("slot")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| anyhow!("confirmed anchor has no slot"))?;
+
+                if source != signer.address() {
+                    return Err(anyhow!("confirmed anchor source mismatch"));
+                }
+                if destination != expected_destination {
+                    return Err(anyhow!("confirmed anchor root mismatch"));
+                }
+                if amount != crate::ANCHOR_AMOUNT_KAK as u64 {
+                    return Err(anyhow!("confirmed anchor amount mismatch"));
+                }
+
+                if rpc.finalized_slot()? >= slot {
+                    return Ok(slot);
+                }
+            }
+        }
+
+        if rpc.wall_clock_slot().is_ok_and(|slot| slot > last_valid_slot) {
+            return Err(anyhow!(
+                "anchor expired before finality (last_valid_slot={last_valid_slot})"
+            ));
+        }
+        if Instant::now() >= hard_deadline {
+            return Err(anyhow!("timed out waiting for anchor confirmation"));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
 }
 
 /// Accept a `{signed_leaf, sender_id_pub}` body, verifying the sender's signature before it
@@ -78,7 +196,9 @@ fn now_unix() -> u64 {
 fn parse_and_verify(body: &str) -> Result<(SignedLeaf, [u8; 32]), String> {
     let v: Value = serde_json::from_str(body).map_err(|e| format!("bad body: {e}"))?;
     let leaf: SignedLeaf = serde_json::from_value(
-        v.get("signed_leaf").cloned().ok_or_else(|| "missing signed_leaf".to_string())?,
+        v.get("signed_leaf")
+            .cloned()
+            .ok_or_else(|| "missing signed_leaf".to_string())?,
     )
     .map_err(|e| format!("bad signed_leaf: {e}"))?;
     let sender_pub: [u8; 32] = v
@@ -105,11 +225,11 @@ fn parse_and_verify(body: &str) -> Result<(SignedLeaf, [u8; 32]), String> {
 /// Commit everything pending under one root and anchor it on-chain.
 ///
 /// Returns the number of leaves committed. Proofs are only published AFTER the anchoring
-/// transaction is accepted — a proof for a root that never landed would be a lie.
+/// transaction is confirmed in a finalised block — mempool acceptance is not a seal.
 fn flush_batch(
     store: &Arc<Mutex<BatcherStore>>,
     signer: &crate::AnchorSigner,
-    rpc: &crate::WcahtRpc,
+    rpc: &crate::WcahtRpcPool,
     api_key: Option<&str>,
     max_leaves: usize,
 ) -> Result<usize> {
@@ -127,33 +247,57 @@ fn flush_batch(
 
     // Anchor the ROOT — one transaction for the whole batch. The root becomes the recipient
     // address, exactly as a single-leaf anchor does, so the same verification works.
-    let (blockhash, slot) = rpc.recent_blockhash()?;
-    let fee = std::env::var("WCAHT_ANCHOR_FEE").ok().and_then(|v| v.parse().ok()).unwrap_or(crate::ANCHOR_MIN_FEE);
-    let tx = signer.anchor_tx(&root, &blockhash, slot + 150, now_unix(), fee)?;
+    let (blockhash, last_valid_slot) = match rpc.recent_blockhash() {
+        Ok(value) => value,
+        Err(e) => return Err(restore_batch(store, batch, format!("recent blockhash unavailable: {e}"))),
+    };
+    let fee = std::env::var("WCAHT_ANCHOR_FEE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(crate::ANCHOR_MIN_FEE);
+    // `recent_blockhash()` already returns the consensus-computed LAST valid slot. Adding to
+    // it pushes the transaction beyond the permitted window and makes every anchor fail.
+    let tx = match signer.anchor_tx(&root, &blockhash, last_valid_slot, now_unix(), fee) {
+        Ok(tx) => tx,
+        Err(e) => return Err(restore_batch(store, batch, format!("could not sign anchor transaction: {e}"))),
+    };
     // A failed submit must NEVER lose messages — put the whole batch back and let the next
     // tick retry. (This restore used to sit after a `?`, so any submit error silently dropped
     // every leaf in the batch.)
     let submitted = rpc.submit_tx(&tx, api_key);
-    let sig = tx.get("signature").and_then(Value::as_str).unwrap_or_default().to_string();
+    let sig = tx
+        .get("signature")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
     if submitted.is_err() || sig.is_empty() {
         let why = match submitted {
             Err(e) => format!("{e}"),
             Ok(_) => "submitted but the signed tx carried no signature".to_string(),
         };
-        let mut s = store.lock().unwrap();
-        for p in batch {
-            s.pending.push(p);
-        }
-        s.anchor_failures += 1;
-        s.last_anchor_error = Some(why.clone());
-        return Err(anyhow!("anchor submit failed: {why}"));
+        return Err(restore_batch(store, batch, format!("anchor submit failed: {why}")));
     }
-    let anchored_slot = rpc.finalized_slot().unwrap_or(slot);
+    let tx_hash = tx
+        .get("tx_hash")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    {
+        let mut s = store.lock().unwrap();
+        s.in_flight = batch.len();
+        s.in_flight_signature = Some(sig.clone());
+    }
+    let anchored_slot = match wait_for_confirmed_anchor(rpc, signer, &root, &sig, last_valid_slot) {
+        Ok(slot) => slot,
+        Err(e) => return Err(restore_batch(store, batch, format!("anchor confirmation failed: {e}"))),
+    };
 
     let n = batch.len();
     let mut s = store.lock().unwrap();
     for (i, p) in batch.iter().enumerate() {
-        let Some(path) = seal_batch_proof(&leaf_hashes, i) else { continue };
+        let Some(path) = seal_batch_proof(&leaf_hashes, i) else {
+            continue;
+        };
         s.proofs.insert(
             hex::encode(p.leaf.leaf.seal_id),
             SealProof {
@@ -164,40 +308,56 @@ fn flush_batch(
                 leaf_count: n as u32,
                 seal_root: root,
                 finalized_slot: anchored_slot,
+                anchor_signature: sig.clone(),
+                anchor_tx_hash: tx_hash.clone(),
             },
         );
     }
     s.batches += 1;
     s.anchored += n as u64;
     s.last_root = Some(root);
+    s.in_flight = 0;
+    s.in_flight_signature = None;
     s.anchor_failures = 0;
     s.last_anchor_error = None;
-    println!("batcher: anchored {n} leaves under root {} (tx {sig})", hex::encode(&root[..8]));
+    println!(
+        "batcher: anchored {n} leaves under root {} (tx {sig})",
+        hex::encode(&root[..8])
+    );
     Ok(n)
 }
 
 /// Run the batcher (blocking) on `addr`.
 ///
-/// Env: `WCAHT_RPC` (node base URL), `WCAHT_BATCHER_SEED` (32-byte hex, the paying account),
+/// Env: `WCAHT_RPC_URLS` (bootstrap URLs; `WCAHT_RPC` fallback), `WCAHT_BATCHER_SEED` (32-byte hex),
 /// `WCAHT_API_KEY`, `WCAHT_BATCH_INTERVAL_MS` (default 1000), `WCAHT_BATCH_MAX` (default 10000).
 pub fn serve_batcher(addr: &str) -> Result<()> {
+    let shard_id = configured_shard()?;
     let server = tiny_http::Server::http(addr).map_err(|e| anyhow!("batcher bind {addr}: {e}"))?;
     let store = Arc::new(Mutex::new(BatcherStore::default()));
 
-    let rpc = std::env::var("WCAHT_RPC").ok().map(|u| crate::WcahtRpc::new(&u));
+    let rpc = crate::WcahtRpcPool::from_env().map(Arc::new);
     let signer = std::env::var("WCAHT_BATCHER_SEED")
         .ok()
         .and_then(|h| hex::decode(h.trim()).ok())
         .and_then(|b| <[u8; 32]>::try_from(b).ok())
         .map(|seed| crate::AnchorSigner::from_seed(&seed));
     let api_key = std::env::var("WCAHT_API_KEY").ok();
-    let interval_ms: u64 =
-        std::env::var("WCAHT_BATCH_INTERVAL_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(1000);
-    let max_leaves: usize =
-        std::env::var("WCAHT_BATCH_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(10_000);
+    let interval_ms: u64 = std::env::var("WCAHT_BATCH_INTERVAL_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1000);
+    let max_leaves: usize = std::env::var("WCAHT_BATCH_MAX")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(10_000);
 
     match (&rpc, &signer) {
-        (Some(_), Some(sg)) => println!("batcher: anchoring from {} every {interval_ms}ms (max {max_leaves}/batch)", sg.address()),
+        (Some(_), Some(sg)) => println!(
+            "batcher: shard {} anchoring from {} every {interval_ms}ms (max {max_leaves}/batch)",
+            shard_id.map_or_else(|| "legacy".into(), |v| v.to_string()),
+            sg.address()
+        ),
         _ => println!(
             "batcher: WCAHT_RPC and WCAHT_BATCHER_SEED are both required to anchor — \
              running in QUEUE-ONLY mode, no roots will be submitted"
@@ -213,31 +373,44 @@ pub fn serve_batcher(addr: &str) -> Result<()> {
         // the state visible on /stats and /health for something outside to alert on.
         {
             let store_t = store.clone();
-            let rpc_t = crate::WcahtRpc::new(rpc.base_url());
+            let rpc_t = rpc.clone();
             let addr = signer.address().to_string();
-            std::thread::spawn(move || loop {
-                match rpc_t.balance(&addr) {
-                    Ok(bal) => {
-                        let warn = treasury_warn_threshold();
-                        let anchors_left = bal / crate::ANCHOR_TOTAL_COST_KAK.max(1);
-                        {
-                            let mut s = store_t.lock().unwrap();
-                            s.treasury_kak = Some(bal);
-                            s.treasury_checked_unix = now_unix();
-                        }
-                        if bal < warn {
-                            eprintln!(
-                                "batcher: TREASURY LOW — {addr} holds {bal} kak, about {anchors_left} \
+            let initial_poll_delay = Duration::from_millis(shard_id.map_or(0, |shard| u64::from(shard) * 1_000));
+            std::thread::spawn(move || {
+                std::thread::sleep(initial_poll_delay);
+                loop {
+                    let rpc_probe = rpc_t.recent_blockhash();
+                    {
+                        let mut s = store_t.lock().unwrap();
+                        s.rpc_pool_ready = rpc_probe.is_ok();
+                        s.rpc_checked_unix = now_unix();
+                    }
+                    if let Err(e) = rpc_probe {
+                        eprintln!("batcher: recent blockhash readiness check failed: {e}");
+                    }
+                    match rpc_t.balance(&addr) {
+                        Ok(bal) => {
+                            let warn = treasury_warn_threshold();
+                            let anchors_left = bal / crate::ANCHOR_TOTAL_COST_KAK.max(1);
+                            {
+                                let mut s = store_t.lock().unwrap();
+                                s.treasury_kak = Some(bal);
+                                s.treasury_checked_unix = now_unix();
+                            }
+                            if bal < warn {
+                                eprintln!(
+                                    "batcher: TREASURY LOW — {addr} holds {bal} kak, about {anchors_left} \
                                  anchors left (warn below {warn}). Top it up: when it empties, \
                                  messages stop being committed to any root."
-                            );
+                                );
+                            }
                         }
+                        // A failed poll is not itself a problem — the node may be restarting.
+                        // Leave the last known value and say so rather than inventing one.
+                        Err(e) => eprintln!("batcher: treasury balance check failed: {e}"),
                     }
-                    // A failed poll is not itself a problem — the node may be restarting.
-                    // Leave the last known value and say so rather than inventing one.
-                    Err(e) => eprintln!("batcher: treasury balance check failed: {e}"),
+                    std::thread::sleep(Duration::from_secs(60));
                 }
-                std::thread::sleep(Duration::from_secs(60));
             });
         }
 
@@ -268,20 +441,30 @@ pub fn serve_batcher(addr: &str) -> Result<()> {
                         Ok((leaf, _)) => {
                             let seal_id = hex::encode(leaf.leaf.seal_id);
                             let leaf_hash = leaf.leaf.leaf_hash();
-                            let mut s = store.lock().unwrap();
-                            let known = s.proofs.contains_key(&seal_id)
-                                || s.pending.iter().any(|p| p.leaf.leaf.seal_id == leaf.leaf.seal_id);
-                            if known {
-                                (200, serde_json::json!({ "queued": true, "seal_id": seal_id }).to_string())
-                            } else if s.pending.len() >= MAX_PENDING {
-                                // Backlog ceiling — anchoring is not keeping up (a dry treasury
-                                // looks exactly like this). Say so instead of queueing into an
-                                // OOM; the message itself still gets delivered unbatched.
-                                s.dropped_overflow += 1;
-                                (503, err_json("batcher backlog full — leaf not queued"))
+                            if let Err(e) = validate_shard(shard_id, &leaf.leaf.seal_id) {
+                                (409, err_json(&e))
                             } else {
-                                s.pending.push(Pending { leaf, leaf_hash });
-                                (200, serde_json::json!({ "queued": true, "seal_id": seal_id }).to_string())
+                                let mut s = store.lock().unwrap();
+                                let known = s.proofs.contains_key(&seal_id)
+                                    || s.pending.iter().any(|p| p.leaf.leaf.seal_id == leaf.leaf.seal_id);
+                                if known {
+                                    (
+                                        200,
+                                        serde_json::json!({ "queued": true, "seal_id": seal_id }).to_string(),
+                                    )
+                                } else if s.pending.len() >= MAX_PENDING {
+                                    // Backlog ceiling — anchoring is not keeping up (a dry treasury
+                                    // looks exactly like this). Say so instead of queueing into an
+                                    // OOM; the message itself still gets delivered unbatched.
+                                    s.dropped_overflow += 1;
+                                    (503, err_json("batcher backlog full — leaf not queued"))
+                                } else {
+                                    s.pending.push(Pending { leaf, leaf_hash });
+                                    (
+                                        200,
+                                        serde_json::json!({ "queued": true, "seal_id": seal_id }).to_string(),
+                                    )
+                                }
                             }
                         }
                         Err(e) => (400, err_json(&e)),
@@ -302,16 +485,22 @@ pub fn serve_batcher(addr: &str) -> Result<()> {
                     200,
                     serde_json::json!({
                         "pending": s.pending.len(),
+                        "in_flight": s.in_flight,
+                        "in_flight_signature": s.in_flight_signature,
                         "batches": s.batches,
                         "anchored": s.anchored,
                         "last_root": s.last_root.map(hex::encode),
                         "treasury_kak": s.treasury_kak.map(|b| b.to_string()),
                         "treasury_anchors_left": s.treasury_kak.map(|b| (b / crate::ANCHOR_TOTAL_COST_KAK.max(1)) as u64),
                         "treasury_checked_unix": s.treasury_checked_unix,
+                        "rpc_pool_ready": s.rpc_pool_ready,
+                        "rpc_checked_unix": s.rpc_checked_unix,
                         "anchor_failures": s.anchor_failures,
                         "last_anchor_error": s.last_anchor_error,
                         "dropped_overflow": s.dropped_overflow,
                         "anchor_cost_kak": crate::ANCHOR_TOTAL_COST_KAK as u64,
+                        "shard": shard_id,
+                        "shard_count": BATCH_SHARD_COUNT,
                     })
                     .to_string(),
                 )
@@ -323,13 +512,29 @@ pub fn serve_batcher(addr: &str) -> Result<()> {
                 let s = store.lock().unwrap();
                 let warn = treasury_warn_threshold();
                 let mut problems: Vec<String> = Vec::new();
-                if let Some(bal) = s.treasury_kak {
-                    if bal < warn {
+                let treasury_check_age = now_unix().saturating_sub(s.treasury_checked_unix);
+                let rpc_check_age = now_unix().saturating_sub(s.rpc_checked_unix);
+                if s.rpc_checked_unix == 0 {
+                    problems.push("recent-blockhash RPC check has never completed".to_string());
+                } else if rpc_check_age > TREASURY_CHECK_MAX_AGE_SECS {
+                    problems.push(format!("recent-blockhash RPC check stale: {rpc_check_age}s old"));
+                } else if !s.rpc_pool_ready {
+                    problems.push("recent-blockhash RPC check failed".to_string());
+                }
+                if s.treasury_checked_unix == 0 {
+                    problems.push("treasury/RPC check has never succeeded".to_string());
+                } else if treasury_check_age > TREASURY_CHECK_MAX_AGE_SECS {
+                    problems.push(format!("treasury/RPC check stale: {treasury_check_age}s old"));
+                }
+                match s.treasury_kak {
+                    Some(bal) if bal < warn => {
                         problems.push(format!(
                             "treasury low: {bal} kak (~{} anchors left)",
                             bal / crate::ANCHOR_TOTAL_COST_KAK.max(1)
                         ));
                     }
+                    Some(_) => {}
+                    None => problems.push("treasury balance unknown".to_string()),
                 }
                 if s.anchor_failures > 0 {
                     problems.push(format!(
@@ -348,16 +553,24 @@ pub fn serve_batcher(addr: &str) -> Result<()> {
                         "ok": ok,
                         "problems": problems,
                         "pending": s.pending.len(),
+                        "in_flight": s.in_flight,
                         "treasury_kak": s.treasury_kak.map(|b| b.to_string()),
+                        "rpc_pool_ready": s.rpc_pool_ready,
+                        "rpc_checked_unix": s.rpc_checked_unix,
+                        "shard": shard_id,
+                        "shard_count": BATCH_SHARD_COUNT,
                     })
                     .to_string(),
                 )
             }
             _ => (404, err_json("not found")),
         };
-        let hdr = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
-            .expect("static header");
-        let _ = req.respond(tiny_http::Response::from_string(body).with_status_code(code).with_header(hdr));
+        let hdr = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).expect("static header");
+        let _ = req.respond(
+            tiny_http::Response::from_string(body)
+                .with_status_code(code)
+                .with_header(hdr),
+        );
     }
     Ok(())
 }
@@ -368,9 +581,51 @@ fn err_json(msg: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use seal_core::{seal_text_with_mode, verify_seal_inclusion, SealMode};
     use seal_crypto as sc;
+
+    use super::*;
+
+    #[test]
+    fn a_pre_submit_failure_restores_the_drained_batch_in_order() {
+        let (first, _) = a_leaf();
+        let (accepted_while_flushing, _) = a_leaf();
+        let first_id = first.leaf.seal_id;
+        let later_id = accepted_while_flushing.leaf.seal_id;
+        let first_hash = first.leaf.leaf_hash();
+        let later_hash = accepted_while_flushing.leaf.leaf_hash();
+        let store = Arc::new(Mutex::new(BatcherStore {
+            pending: vec![Pending {
+                leaf: accepted_while_flushing,
+                leaf_hash: later_hash,
+            }],
+            ..BatcherStore::default()
+        }));
+        let error = restore_batch(
+            &store,
+            vec![Pending {
+                leaf: first,
+                leaf_hash: first_hash,
+            }],
+            "recent blockhash unavailable".to_string(),
+        );
+        let s = store.lock().unwrap();
+        assert_eq!(s.pending.len(), 2);
+        assert_eq!(s.pending[0].leaf.leaf.seal_id, first_id);
+        assert_eq!(s.pending[1].leaf.leaf.seal_id, later_id);
+        assert_eq!(s.anchor_failures, 1);
+        assert_eq!(s.last_anchor_error.as_deref(), Some("recent blockhash unavailable"));
+        assert!(error.to_string().contains("recent blockhash unavailable"));
+    }
+
+    #[test]
+    fn a_sharded_batcher_rejects_a_leaf_for_another_shard() {
+        let mut seal_id = [0u8; 32];
+        seal_id[7] = 5;
+        assert_eq!(validate_shard(Some(5), &seal_id), Ok(5));
+        assert_eq!(validate_shard(None, &seal_id), Ok(5));
+        assert!(validate_shard(Some(4), &seal_id).unwrap_err().contains("shard 5"));
+    }
 
     fn a_leaf() -> (SignedLeaf, [u8; 32]) {
         let id = sc::SignId::generate();
@@ -378,8 +633,18 @@ mod tests {
         let bob = sc::DeviceKey::generate();
         let gw: Vec<[u8; 32]> = (0..3).map(|_| sc::random_32()).collect();
         let item = seal_text_with_mode(
-            b"hi", &id, &dev, &bob.public(), sc::random_32(), &gw, 2, 100, 100_000,
-            SealMode::StrictSeal, 0, 0,
+            b"hi",
+            &id,
+            &dev,
+            &bob.public(),
+            sc::random_32(),
+            &gw,
+            2,
+            100,
+            100_000,
+            SealMode::StrictSeal,
+            0,
+            0,
         )
         .unwrap();
         (item.signed_leaf, id.public())

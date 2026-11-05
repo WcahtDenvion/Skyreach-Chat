@@ -4,12 +4,17 @@
 #ifndef SEAL_FFI_H
 #define SEAL_FFI_H
 
+#include <stdint.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 /* { "protocol":"DSCP-2", "version":2, "chain_id":7789 } */
 char *ss_version(void);
+
+/* Deterministic batching shard (0..15) for a 32-byte hex seal id, or -1 if malformed. */
+int32_t ss_batch_shard(const char *seal_id_hex);
 
 /* StrictSeal: full seal -> (locked) -> L1 finalise -> (opened) transcript as JSON. */
 char *ss_run_demo(void);
@@ -108,6 +113,11 @@ char *ss_verify_anchor(const char *bundle, const char *tx_json);
  * anchoring transaction; each still proves membership of the committed root by replaying its
  * own merkle path, so a batcher cannot claim a message is in a root it is not in. */
 char *ss_verify_seal_proof(const char *bundle, const char *proof_json);
+
+/* Verify the complete production path for a batched seal:
+ * leaf -> Merkle proof -> batch root -> confirmed/finalized WCAHT transaction. */
+char *ss_verify_batched_anchor(const char *bundle, const char *proof_json,
+                               const char *tx_json, long long chain_finalized_slot);
 
 /* Free a string returned by any ss_* function. Safe on NULL. */
 void ss_free(char *ptr);

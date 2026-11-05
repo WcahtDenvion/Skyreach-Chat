@@ -291,12 +291,122 @@ enum Server {
         set { UserDefaults.standard.set(newValue.trimmingCharacters(in: .whitespaces), forKey: "server_host") }
     }
 }
+
+/// Gossip-backed WCAHT validator discovery. Bootstrap nodes are recovery roots only: every
+/// refresh learns the current online validator HTTP endpoints, verifies chain 7789 and voting
+/// status against each node's own `/health`, then atomically replaces the RPC read pool.
+/// Skyreach gateways are deliberately not discovered here because holding a key share is a
+/// separately authenticated/staked service role, not an automatic validator privilege.
+actor ValidatorDiscovery {
+    static let shared = ValidatorDiscovery()
+    private static let bootstrap = [
+        "http://139.99.150.23:8901",
+        "http://51.79.176.134:8901",
+        "http://51.79.162.80:8901",
+    ]
+    private static let cacheKey = "wcaht_discovered_rpc_urls"
+    private var active: [String]
+    private var lastRefresh = Date.distantPast
+
+    private init() {
+        let cached = UserDefaults.standard.stringArray(forKey: Self.cacheKey) ?? []
+        active = Self.unique(cached.compactMap(Self.normalise) + Self.bootstrap)
+    }
+
+    func rpcURLs() async -> [String] {
+        if Date().timeIntervalSince(lastRefresh) >= 30 { await refresh() }
+        return active
+    }
+
+    private func refresh() async {
+        let known = Self.unique(active + Self.bootstrap)
+        var advertised: [String] = []
+        var receivedMembership = false
+
+        // A reachable member's endpoint is also retained because the cluster view omits the
+        // source validator's own http_url.
+        for base in known {
+            guard let root = await Self.json("\(base)/api/cluster/validators"),
+                  let validators = root["validators"] as? [[String: Any]] else { continue }
+            advertised.append(base)
+            for validator in validators where validator["is_online"] as? Bool == true {
+                if let raw = validator["http_url"] as? String, let url = Self.normalise(raw) {
+                    advertised.append(url)
+                }
+            }
+            receivedMembership = true
+            break
+        }
+
+        let candidates = Array(Self.unique(receivedMembership ? advertised : known).prefix(16))
+        let healthy = await withTaskGroup(of: (String, Bool).self, returning: Set<String>.self) { group in
+            for base in candidates {
+                group.addTask { (base, await Self.isHealthyValidator(base)) }
+            }
+            var accepted = Set<String>()
+            for await (base, ok) in group where ok { accepted.insert(base) }
+            return accepted
+        }
+        let refreshed = candidates.filter(healthy.contains)
+        if !refreshed.isEmpty {
+            active = refreshed
+            UserDefaults.standard.set(refreshed, forKey: Self.cacheKey)
+        }
+        lastRefresh = Date()
+    }
+
+    private static func isHealthyValidator(_ base: String) async -> Bool {
+        guard let health = await json("\(base)/health"),
+              health["status"] as? String == "ok",
+              let clock = health["consensus_clock"] as? [String: Any],
+              (clock["evm_chain_id"] as? NSNumber)?.int64Value == 7789,
+              let node = health["node"] as? [String: Any],
+              node["is_voting_validator"] as? Bool == true,
+              ((health["finalized_slot"] as? NSNumber)?.int64Value ?? 0) > 0 else { return false }
+        return true
+    }
+
+    private static func json(_ raw: String) async -> [String: Any]? {
+        guard let url = URL(string: raw) else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 2.5
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    }
+
+    private static func normalise(_ raw: String) -> String? {
+        guard var parts = URLComponents(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+              ["http", "https"].contains(parts.scheme?.lowercased() ?? ""),
+              parts.user == nil, parts.password == nil,
+              let host = parts.host, !host.isEmpty,
+              let port = parts.port, (1024...65535).contains(port) else { return nil }
+        parts.path = ""; parts.query = nil; parts.fragment = nil
+        return parts.string?.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    }
+
+    private static func unique(_ values: [String]) -> [String] {
+        var seen = Set<String>()
+        return values.filter { seen.insert($0).inserted }
+    }
+}
+
+func chainRPCURLs() async -> [String] {
+    if serverPinned { return ["http://\(Server.host):8901"] }
+    return await ValidatorDiscovery.shared.rpcURLs()
+}
 // Replicated directories (gossip + persist server-side): register to ALL, look up on ANY.
 var directoryURLs: [String] { nodeHosts.map { "http://\($0):9988" } }
-// Seal batchers: every message's leaf goes here to be committed under a SEAL_ROOT, and
-// recipients fetch the merkle proof that their message is inside that finalised root.
-var batcherURLs: [String] {
-    serverPinned ? ["http://\(Server.host):9300"] : nodeHosts.map { "http://\($0):9300" }
+// Sixteen fixed message shards. The shard selects the port, and rotating host ownership spreads
+// active work while preserving ordered failover. Legacy :9300 remains last during migration.
+func batcherURLs(for sealId: String) -> [String] {
+    let shard = SealCore.batchShard(sealId)
+    guard (0..<16).contains(shard) else { return [] }
+    let port = 9400 + shard
+    if serverPinned { return ["http://\(Server.host):\(port)", "http://\(Server.host):9300"] }
+    let first = shard % nodeHosts.count
+    let ordered = nodeHosts.indices.map { nodeHosts[(first + $0) % nodeHosts.count] }
+    return ordered.map { "http://\($0):\(port)" } + nodeHosts.map { "http://\($0):9300" }
 }
 
 func directoryLookup(_ phone: String) async -> [String: Any]? {
@@ -403,14 +513,16 @@ func httpGet(_ urlStr: String) async -> String? {
           (resp as? HTTPURLResponse)?.statusCode == 200 else { return nil }
     return String(data: data, encoding: .utf8)
 }
-/// Ship a seal; returns true only if the relay actually accepted the ciphertext (delivery signal).
+/// Ship a seal; returns true only when one batcher, one relay, and a threshold of gateways accept it.
 @discardableResult
 func shipSeal(_ ship: [String: Any]) async -> Bool {
     let tag = ship["mailbox_tag"] as? String ?? ""
     let sealId = ship["seal_id"] as? String ?? ""
     var relayOk = false
-    // the leaf also goes to the batchers, so this message ends up inside a committed SEAL_ROOT
-    if let b = ship["bundle"] as? [String: Any] { await submitLeafForBatching(b) }
+    // Submit once to the canonical batcher. Later entries are failovers, not extra anchors.
+    let bundle = ship["bundle"] as? [String: Any]
+    var batchAccepted = false
+    if let bundle { batchAccepted = await submitLeafForBatching(sealId, bundle) }
     // carry seal_id alongside the ciphertext so the recipient (who has neither) can collect shares.
     // replicate to every relay so any one of them can serve the recipient.
     if let bundle = ship["bundle"] {
@@ -431,16 +543,21 @@ func shipSeal(_ ship: [String: Any]) async -> Bool {
         window = (try? JSONSerialization.data(withJSONObject: payload))
             .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
     }
+    var depositedShares = 0
     if let shares = ship["shares"] as? [Any] {
         let gws = gatewayURLs
         for (i, sh) in shares.enumerated() where i < gws.count {
             if let d = try? JSONSerialization.data(withJSONObject: sh), let s = String(data: d, encoding: .utf8) {
-                await httpPost("\(gws[i])/deposit", s)
+                let code = await httpPost("\(gws[i])/deposit", s)
+                if (200..<300).contains(code) { depositedShares += 1 }
                 await httpPost("\(gws[i])/finalize/\(sealId)", window)
             }
         }
     }
-    return relayOk
+    let signedLeaf = bundle?["signed_leaf"] as? [String: Any]
+    let leaf = signedLeaf?["leaf"] as? [String: Any]
+    let threshold = max(1, leaf?["threshold_t"] as? Int ?? 2)
+    return relayOk && batchAccepted && depositedShares >= threshold
 }
 // ───────────────────────────── media send / receive ─────────────────────────
 //
@@ -606,8 +723,8 @@ func fetchInboxAll(_ tag: String) async -> [[String: Any]] {
 /// put a chain-time floor in the leaf. 0 means "couldn't reach a node" — the seal still carries
 /// its signed wall-clock window, it just has no chain floor.
 func finalizedSlot() async -> Int64 {
-    for h in nodeHosts {
-        guard let body = await httpGet("http://\(h):8901/health"),
+    for rpc in await chainRPCURLs() {
+        guard let body = await httpGet("\(rpc)/health"),
               let d = (try? JSONSerialization.jsonObject(with: Data(body.utf8))) as? [String: Any],
               let v = (d["finalized_slot"] as? NSNumber)?.int64Value, v > 0 else { continue }
         return v
@@ -617,45 +734,59 @@ func finalizedSlot() async -> Int64 {
 
 /// The chain slot at which THIS seal was anchored, verified by us.
 ///
-/// Asks the gateways for the anchor tx signature, fetches that transaction from a WCAHT node,
-/// and hands both to Rust — which recomputes the leaf hash from the bundle we already hold and
-/// requires the anchor to have paid exactly that address. So the answer rests on a transaction
-/// the chain confirmed, not on any gateway's claim. 0 = no verifiable anchor (yet).
+/// Fetches the message's Merkle proof from a batcher and the named transaction from a WCAHT
+/// node, then verifies leaf -> proof -> batch root -> transaction in Rust. A batch transaction
+/// commits the root, not the individual leaf hash. 0 = not provable yet; -1 = contradictory.
 func verifiedAnchorSlot(_ sealId: String, _ bundle: String) async -> Int64 {
-    for gw in gatewayURLs {
-        guard let meta = await httpGet("\(gw)/anchor/\(sealId)"),
-              let d = (try? JSONSerialization.jsonObject(with: Data(meta.utf8))) as? [String: Any],
-              let sig = d["signature"] as? String, !sig.isEmpty else { continue }
-        for h in nodeHosts {
-            guard let txJson = await httpGet("http://\(h):8901/transaction/\(sig)") else { continue }
-            let r = SealCore.verifyAnchor(bundle, txJson)
+    let permanentReasons: Set<String> = [
+        "proof is for a different leaf",
+        "proof/leaf seal_id mismatch",
+        "proof does not reconstruct the root",
+        "anchor transaction does not match proof signature",
+        "anchor commits a different batch root",
+        "proof slot does not match anchor transaction",
+    ]
+    for batcher in batcherURLs(for: sealId) {
+        guard let proofJson = await httpGet("\(batcher)/proof/\(sealId)"),
+              let proof = (try? JSONSerialization.jsonObject(with: Data(proofJson.utf8))) as? [String: Any],
+              let sig = proof["anchor_signature"] as? String, !sig.isEmpty else { continue }
+        for rpc in await chainRPCURLs() {
+            guard let txJson = await httpGet("\(rpc)/transaction/\(sig)"),
+                  let health = await httpGet("\(rpc)/health"),
+                  let healthJson = (try? JSONSerialization.jsonObject(with: Data(health.utf8))) as? [String: Any]
+            else { continue }
+            let finalized = (healthJson["finalized_slot"] as? NSNumber)?.int64Value ?? 0
+            let r = SealCore.verifyBatchedAnchor(bundle, proofJson, txJson, finalized)
             if let v = (try? JSONSerialization.jsonObject(with: Data(r.utf8))) as? [String: Any] {
                 if (v["ok"] as? Bool) == true {
                     return (v["anchor_slot"] as? NSNumber)?.int64Value ?? 0
                 }
-                // An anchor that commits a DIFFERENT leaf is not a missing anchor — it means the
-                // bundle we hold is not the one that was committed. Refuse it outright.
-                if (v["reason"] as? String) == "anchor commits a different leaf" { return -1 }
+                if let reason = v["reason"] as? String, permanentReasons.contains(reason) { return -1 }
             }
         }
     }
     return 0
 }
 
-/// Hand this message's signed leaf to the batchers so it gets committed under a SEAL_ROOT.
-/// Fire-and-forget: a batcher being down must never stop a message being delivered.
-func submitLeafForBatching(_ bundle: [String: Any]) async {
-    guard let leaf = bundle["signed_leaf"] else { return }
+/// Hand this message's signed leaf to one batcher. The list is canonical-first and the remaining
+/// entries are failovers, so a successful send creates one anchor transaction rather than three.
+func submitLeafForBatching(_ sealId: String, _ bundle: [String: Any]) async -> Bool {
+    guard let leaf = bundle["signed_leaf"] else { return false }
     let payload: [String: Any] = ["signed_leaf": leaf, "sender_id_pub": bundle["sender_id_pub"] as? String ?? ""]
     guard let d = try? JSONSerialization.data(withJSONObject: payload),
-          let s = String(data: d, encoding: .utf8) else { return }
-    for b in batcherURLs { _ = await httpPost("\(b)/leaf", s) }
+          let s = String(data: d, encoding: .utf8) else { return false }
+    for b in batcherURLs(for: sealId) {
+        // /leaf can queue while anchoring is degraded; /health decides whether to fail over.
+        guard await httpGet("\(b)/health") != nil else { continue }
+        if (200..<300).contains(await httpPost("\(b)/leaf", s)) { return true }
+    }
+    return false
 }
 
 /// The batched proof for this seal, verified against our OWN leaf. nil while no batcher has
 /// anchored it yet — a 425 pending is normal, not an error.
 func fetchVerifiedProof(_ sealId: String, _ bundle: String) async -> Int64? {
-    for b in batcherURLs {
+    for b in batcherURLs(for: sealId) {
         guard let body = await httpGet("\(b)/proof/\(sealId)") else { continue }
         let r = SealCore.verifySealProof(bundle, body)
         if let v = (try? JSONSerialization.jsonObject(with: Data(r.utf8))) as? [String: Any],
@@ -1638,14 +1769,10 @@ struct ConversationView: View {
                   let bd = try? JSONSerialization.data(withJSONObject: bundle),
                   let bundleStr = String(data: bd, encoding: .utf8) else { continue }
             let sender = (item["bundle"] as? [String: Any])?["sender_id_pub"] as? String ?? ""
+            let anchorSlot = await verifiedAnchorSlot(sealId, bundleStr)
+            if anchorSlot < 0 { seen.insert(sealId); continue }
+            if anchorSlot == 0 { continue } // proof/transaction still pending; retry next pass
             let shares = await collectShares(sealId)
-            // If an anchor exists and contradicts this bundle, the bundle is not what was
-            // committed on-chain — drop it rather than opening it.
-            if await verifiedAnchorSlot(sealId, bundleStr) < 0 { seen.insert(sealId); continue }
-            // No slot is passed to the open calls any more (see the note on the text open below),
-            // so the batched-proof fetch that used to feed it is dropped rather than left
-            // dangling: it was 3 HTTP calls per message per poll for a value nothing reads, on
-            // the loop that most needs to stay fast.
 
             // Media arrives as a manifest, not as bytes: open the manifest, pull the chunks
             // the relay is holding, then decrypt and reassemble locally.

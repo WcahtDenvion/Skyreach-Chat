@@ -70,15 +70,116 @@ fn main() -> Result<()> {
     let item_json = json!({ "seal_id": seal_id_hex, "bundle": bundle });
     let mut relay_ok = 0;
     for r in &relays {
-        if http.post(format!("{r}/inbox/{}", hex::encode(tag))).json(&item_json).send().and_then(|x| x.error_for_status()).is_ok() {
+        if http
+            .post(format!("{r}/inbox/{}", hex::encode(tag)))
+            .json(&item_json)
+            .send()
+            .and_then(|x| x.error_for_status())
+            .is_ok()
+        {
             relay_ok += 1;
         }
     }
+    // One signed leaf to the canonical batch shard, later hosts only as failover: one batch, one anchor.
+    let started = std::time::Instant::now();
+    let window = json!({
+        "signed_leaf": serde_json::to_value(&item.signed_leaf)?,
+        "sender_id_pub": hex::encode(sender_id.public()),
+    });
+    let hosts = ["139.99.150.23", "51.79.176.134", "51.79.162.80"];
+    let shard = batch_shard_for_seal_id(&item.signed_leaf.leaf.seal_id) as usize;
+    let batcher = (0..hosts.len())
+        .map(|i| format!("http://{}:{}", hosts[(shard + i) % hosts.len()], 9400 + shard))
+        .find(|batcher| {
+            http.post(format!("{batcher}/leaf"))
+                .json(&window)
+                .send()
+                .and_then(|x| x.error_for_status())
+                .is_ok()
+        })
+        .ok_or_else(|| anyhow!("no batcher accepted the leaf"))?;
+    println!("signed leaf -> shard {shard} at {batcher}");
+
+    // The window travels as the signed leaf. A pending /finalize is normal, as in the app: gateways check the chain again at release.
+    let mut finalize_status = Vec::new();
     for (i, share) in item.share_envelopes.iter().enumerate().take(3) {
-        http.post(format!("{}/deposit", gateways[i])).json(share).send()?.error_for_status()?;
-        http.post(format!("{}/finalize/{}", gateways[i], seal_id_hex)).send()?.error_for_status()?;
+        http.post(format!("{}/deposit", gateways[i]))
+            .json(share)
+            .send()?
+            .error_for_status()?;
+        let answer = http
+            .post(format!("{}/finalize/{}", gateways[i], seal_id_hex))
+            .json(&window)
+            .send()?;
+        finalize_status.push(answer.status().as_u16());
     }
-    println!("shipped: ciphertext -> {relay_ok}/3 relays, 3 shares -> gateways (finalized)");
+    println!("shipped: ciphertext -> {relay_ok}/3 relays, 3 shares -> gateways (finalize answered {finalize_status:?})");
+
+    // --- The chain: the batch root anchored, the proof for this leaf, the transaction that commits it ---
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    let proof: Value = loop {
+        let answer = http.get(format!("{batcher}/proof/{seal_id_hex}")).send()?;
+        if answer.status().is_success() {
+            break answer.json()?;
+        }
+        if std::time::Instant::now() > deadline {
+            let stats: Value = http.get(format!("{batcher}/stats")).send()?.json()?;
+            return Err(anyhow!("no anchored proof after 180 s; batcher stats: {stats}"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    };
+    let parsed_proof: SealProof = serde_json::from_value(proof.clone())?;
+    if parsed_proof.leaf_hash != item.signed_leaf.leaf.leaf_hash()
+        || !verify_seal_inclusion(
+            &parsed_proof.leaf_hash,
+            &parsed_proof.merkle_path,
+            parsed_proof.leaf_index,
+            parsed_proof.leaf_count,
+            &parsed_proof.seal_root,
+        )
+    {
+        return Err(anyhow!("the proof does not put this leaf under its root"));
+    }
+    let root_address = bs58::encode(parsed_proof.seal_root).into_string();
+    println!(
+        "anchored after {:.1} s: root {}, leaf {} of {}, finalized slot {}",
+        started.elapsed().as_secs_f32(),
+        &root_address[..12],
+        parsed_proof.leaf_index,
+        parsed_proof.leaf_count,
+        parsed_proof.finalized_slot
+    );
+    let mut on_chain = 0;
+    for host in hosts {
+        let balance: Value = http.get(format!("http://{host}:8901/balance/{root_address}")).send()?.json()?;
+        if balance.as_u64().unwrap_or(0) > 0 {
+            on_chain += 1;
+        }
+    }
+    println!("the root's address holds its anchor on {on_chain}/3 validators");
+    let signature = proof.get("anchor_signature").and_then(Value::as_str).unwrap_or_default();
+    let mut transaction_seen = None;
+    for host in hosts {
+        let answer: Value = http.get(format!("http://{host}:8901/transaction/{signature}")).send()?.json()?;
+        let destination = answer
+            .pointer("/transaction/message/instructions/0/parsed/info/destination")
+            .and_then(Value::as_str);
+        println!(
+            "transaction on {host}: status {:?}, slot {:?}, pays the root: {}",
+            answer.get("status").and_then(Value::as_str),
+            answer.get("slot").and_then(Value::as_u64),
+            destination == Some(root_address.as_str())
+        );
+        if destination == Some(root_address.as_str()) {
+            transaction_seen = Some(host);
+        }
+    }
+    if on_chain == 0 {
+        return Err(anyhow!("no validator shows the anchor"));
+    }
+    if transaction_seen.is_none() {
+        println!("NOTE: no validator returned the anchor's transaction, so the app's anchored badge could not verify it");
+    }
 
     // --- Bob: poll HIS OWN mailbox tag, fetch bundle, collect released shares, open ---
     let my_tag = mailbox_tag(&bob_device_pub);
@@ -88,7 +189,10 @@ fn main() -> Result<()> {
     // read from ALL relays and merge (finds the message on whichever relay is up).
     let mut inbox: Vec<Value> = Vec::new();
     for r in &relays {
-        if let Ok(resp) = http.get(format!("{r}/inbox/{}", hex::encode(my_tag))).send() {
+        if let Ok(resp) = http
+            .get(format!("{r}/inbox/{}", hex::encode(my_tag)))
+            .send()
+        {
             if let Ok(items) = resp.json::<Vec<Value>>() {
                 inbox.extend(items);
             }
@@ -98,28 +202,56 @@ fn main() -> Result<()> {
         .iter()
         .find(|v| v.get("seal_id").and_then(Value::as_str) == Some(seal_id_hex.as_str()))
         .ok_or_else(|| anyhow!("Bob's inbox has no such seal"))?;
-    println!("Bob polled his inbox (all relays) -> {} item(s)", inbox.len());
+    println!(
+        "Bob polled his inbox (all relays) -> {} item(s)",
+        inbox.len()
+    );
 
     let mut shares: Vec<KeyShareEnvelope> = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
     for gw in &gateways {
-        let released: Vec<KeyShareEnvelope> = http.get(format!("{gw}/release/{seal_id_hex}")).send()?.error_for_status()?.json()?;
-        shares.extend(released);
+        loop {
+            // Each poll repeats /finalize, as the sender's device would: a gateway that said "wait" asks the chain again.
+            let _ = http.post(format!("{gw}/finalize/{seal_id_hex}")).json(&window).send();
+            let answer = http.get(format!("{gw}/release/{seal_id_hex}")).send()?;
+            if answer.status().as_u16() == 425 && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                continue;
+            }
+            let released: Vec<KeyShareEnvelope> = answer.error_for_status()?.json()?;
+            shares.extend(released);
+            break;
+        }
     }
-    println!("Bob collected {} released share(s)", shares.len());
+    println!("Bob collected {} released share(s) after {:.1} s", shares.len(), started.elapsed().as_secs_f32());
 
     // open with Bob's device seed (mirrors ss_open_received)
     let bundle_v = got.get("bundle").cloned().unwrap_or(Value::Null);
-    let envelope: EncryptedEnvelope = serde_json::from_value(bundle_v.get("envelope").cloned().unwrap_or(Value::Null))?;
-    let signed_leaf: SignedLeaf = serde_json::from_value(bundle_v.get("signed_leaf").cloned().unwrap_or(Value::Null))?;
-    let sender_pub: [u8; 32] = hex::decode(bundle_v.get("sender_id_pub").and_then(Value::as_str).unwrap_or(""))?
-        .try_into()
-        .map_err(|_| anyhow!("bad sender pub"))?;
+    let envelope: EncryptedEnvelope =
+        serde_json::from_value(bundle_v.get("envelope").cloned().unwrap_or(Value::Null))?;
+    let signed_leaf: SignedLeaf =
+        serde_json::from_value(bundle_v.get("signed_leaf").cloned().unwrap_or(Value::Null))?;
+    let sender_pub: [u8; 32] = hex::decode(
+        bundle_v
+            .get("sender_id_pub")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+    )?
+    .try_into()
+    .map_err(|_| anyhow!("bad sender pub"))?;
     let recipient = sc::DeviceKey::from_seed(bob_device_seed);
     let mut chain = MockSealChain::new(1000);
     let _ = chain.submit_leaf(&signed_leaf, &sender_pub);
     let _ = chain.finalize(&signed_leaf.leaf.seal_id);
 
-    match try_open(&envelope, &signed_leaf, &sender_pub, &recipient, &shares, &chain) {
+    match try_open(
+        &envelope,
+        &signed_leaf,
+        &sender_pub,
+        &recipient,
+        &shares,
+        &chain,
+    ) {
         OpenOutcome::Opened { plaintext } => {
             let got_text = String::from_utf8_lossy(&plaintext);
             println!("\nBob OPENED: \"{got_text}\"");

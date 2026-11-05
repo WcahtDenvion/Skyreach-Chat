@@ -20,6 +20,30 @@ pub const CHAIN_ID: u64 = 7789;
 /// DSCP-2: adds FastSeal pre-confirmations alongside StrictSeal L1-finality vault mode.
 pub const PROTOCOL_VERSION: u16 = 2;
 
+/// Fixed protocol-level count for the seal batching fabric. Validator membership may grow,
+/// but this value must not change without a routing migration: old seals must always resolve
+/// to the same proof shard.
+pub const BATCH_SHARD_COUNT: u16 = 16;
+
+/// Deterministically and uniformly route a seal to one of the fixed batching shards.
+/// The seal id is random, so its first 64 bits provide an even distribution without exposing
+/// any sender, recipient, or content information.
+/// Whether a node's status for a transaction means it is in the chain. A node reports "confirmed" and
+/// then "finalized" for the same transaction; demanding only the first refused every anchor that had
+/// already gone final.
+pub fn anchor_status_has_landed(status: Option<&str>) -> bool {
+    matches!(status, Some("confirmed" | "finalized"))
+}
+
+/// The shard of a seal: the first 64 bits of its id as a big-endian integer, modulo the shard count.
+pub fn batch_shard_for_seal_id(seal_id: &[u8; 32]) -> u16 {
+    let prefix = u64::from_be_bytes([
+        seal_id[0], seal_id[1], seal_id[2], seal_id[3],
+        seal_id[4], seal_id[5], seal_id[6], seal_id[7],
+    ]);
+    (prefix % u64::from(BATCH_SHARD_COUNT)) as u16
+}
+
 /// Release discipline bound into every seal leaf (spec DSCP-2 §4). Because it lives in
 /// the leaf, it is covered by the sender signature and the leaf hash — a seal cannot be
 /// silently downgraded from StrictSeal to FastSeal.
@@ -376,6 +400,14 @@ pub struct SealProof {
     pub leaf_count: u32,
     pub seal_root: [u8; 32],
     pub finalized_slot: u64,
+    /// Signature of the native WCAHT transaction that anchored `seal_root`.
+    /// Gateways use this to independently resolve the confirmed transaction instead of
+    /// trusting a caller (or the batcher) to merely claim that finality happened.
+    #[serde(default)]
+    pub anchor_signature: String,
+    /// Canonical native transaction hash, retained for auditing and explorer links.
+    #[serde(default)]
+    pub anchor_tx_hash: String,
 }
 
 struct SealRecord {
@@ -519,6 +551,10 @@ impl MockSealChain {
             leaf_count: r.leaf_count,
             seal_root: r.root,
             finalized_slot: r.finalized_slot?,
+            // The in-memory chain has no native transaction. Production proofs always carry
+            // both identifiers and strict gateways reject an empty signature.
+            anchor_signature: String::new(),
+            anchor_tx_hash: String::new(),
         })
     }
 }

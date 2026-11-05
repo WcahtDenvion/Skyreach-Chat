@@ -52,6 +52,12 @@ fn seed_from_hex(s: &str) -> [u8; 32] {
     out
 }
 
+fn batch_shard_index(seal_id_hex: &str) -> i32 {
+    let Ok(bytes) = hex::decode(seal_id_hex.trim()) else { return -1 };
+    let Ok(seal_id) = <[u8; 32]>::try_from(bytes) else { return -1 };
+    i32::from(batch_shard_for_seal_id(&seal_id))
+}
+
 // ── identity / contacts (shared by the C ABI and JNI) ──
 
 /// Create a fresh account. The app must PERSIST `identity_seed` + `device_seed` (in the
@@ -555,7 +561,7 @@ fn verify_anchor_json(bundle_str: &str, tx_json: &str) -> String {
     let Ok(tx): Result<Value, _> = serde_json::from_str(tx_json) else {
         return json!({ "ok": false, "reason": "bad transaction json" }).to_string();
     };
-    if tx.get("status").and_then(Value::as_str) != Some("confirmed") {
+    if !anchor_status_has_landed(tx.get("status").and_then(Value::as_str)) {
         return json!({ "ok": false, "reason": "anchor not confirmed" }).to_string();
     }
     let Some(dest) = tx
@@ -622,6 +628,107 @@ fn verify_seal_proof_json(bundle_str: &str, proof_json: &str) -> String {
     .to_string()
 }
 
+/// Verify the complete production anchor chain for one received seal:
+/// `bundle leaf -> Merkle inclusion proof -> batch root -> confirmed WCAHT transaction`.
+///
+/// A batch transaction commits `seal_root`, not the individual leaf hash. Even a one-leaf
+/// batch has a domain-separated root, so feeding that transaction to `verify_anchor_json`
+/// incorrectly rejects a valid seal.
+fn verify_batched_anchor_json(
+    bundle_str: &str,
+    proof_json: &str,
+    tx_json: &str,
+    chain_finalized_slot: i64,
+) -> String {
+    let Ok(bundle): Result<Value, _> = serde_json::from_str(bundle_str) else {
+        return json!({ "ok": false, "reason": "bad bundle" }).to_string();
+    };
+    let signed_leaf: Option<SignedLeaf> =
+        serde_json::from_value(bundle.get("signed_leaf").cloned().unwrap_or(Value::Null)).ok();
+    let Some(signed_leaf) = signed_leaf else {
+        return json!({ "ok": false, "reason": "bundle has no signed leaf" }).to_string();
+    };
+
+    let Ok(proof_value): Result<Value, _> = serde_json::from_str(proof_json) else {
+        return json!({ "ok": false, "reason": "bad proof json" }).to_string();
+    };
+    let proof: Option<SealProof> = serde_json::from_value(proof_value.clone()).ok();
+    let Some(proof) = proof else {
+        return json!({ "ok": false, "reason": "bad proof json" }).to_string();
+    };
+    if proof.leaf_hash != signed_leaf.leaf.leaf_hash() {
+        return json!({ "ok": false, "reason": "proof is for a different leaf" }).to_string();
+    }
+    if proof.seal_id != signed_leaf.leaf.seal_id {
+        return json!({ "ok": false, "reason": "proof/leaf seal_id mismatch" }).to_string();
+    }
+    if !verify_seal_inclusion(
+        &proof.leaf_hash,
+        &proof.merkle_path,
+        proof.leaf_index,
+        proof.leaf_count,
+        &proof.seal_root,
+    ) {
+        return json!({ "ok": false, "reason": "proof does not reconstruct the root" }).to_string();
+    }
+
+    let Some(anchor_signature) = proof_value
+        .get("anchor_signature")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return json!({ "ok": false, "reason": "proof has no anchor signature" }).to_string();
+    };
+    let Ok(tx): Result<Value, _> = serde_json::from_str(tx_json) else {
+        return json!({ "ok": false, "reason": "bad transaction json" }).to_string();
+    };
+    if !anchor_status_has_landed(tx.get("status").and_then(Value::as_str)) {
+        return json!({ "ok": false, "reason": "anchor not confirmed" }).to_string();
+    }
+    let returned_signature = tx
+        .get("signature")
+        .and_then(Value::as_str)
+        .or_else(|| tx.pointer("/transaction/signatures/0").and_then(Value::as_str));
+    if returned_signature != Some(anchor_signature) {
+        return json!({ "ok": false, "reason": "anchor transaction does not match proof signature" }).to_string();
+    }
+    let Some(destination) = tx
+        .pointer("/transaction/message/instructions/0/parsed/info/destination")
+        .and_then(Value::as_str)
+    else {
+        return json!({ "ok": false, "reason": "anchor tx has no destination" }).to_string();
+    };
+    let expected_destination = bs58::encode(proof.seal_root).into_string();
+    if destination != expected_destination {
+        return json!({ "ok": false, "reason": "anchor commits a different batch root" }).to_string();
+    }
+    let Some(anchor_slot) = tx.get("slot").and_then(Value::as_u64) else {
+        return json!({ "ok": false, "reason": "anchor has no slot yet" }).to_string();
+    };
+    if proof.finalized_slot != anchor_slot {
+        return json!({ "ok": false, "reason": "proof slot does not match anchor transaction" }).to_string();
+    }
+    let finalized_slot = u64::try_from(chain_finalized_slot).unwrap_or(0);
+    if finalized_slot < anchor_slot {
+        return json!({
+            "ok": false,
+            "reason": "anchor transaction is not finalized",
+            "anchor_slot": anchor_slot,
+            "finalized_slot": finalized_slot,
+        })
+        .to_string();
+    }
+
+    json!({
+        "ok": true,
+        "anchor_slot": anchor_slot,
+        "finalized_slot": finalized_slot,
+        "seal_root": hex::encode(proof.seal_root),
+        "anchor_signature": anchor_signature,
+    })
+    .to_string()
+}
+
 /// Privacy-preserving directory key for a phone number (never the raw number, never
 /// on-chain). `hash(normalized phone)` — what resolves to a WCAHT address in the directory.
 fn phone_commitment_json(phone: &str) -> String {
@@ -662,6 +769,12 @@ fn parse_card_json(code: &str) -> String {
 #[no_mangle]
 pub extern "C" fn ss_version() -> *mut c_char {
     to_c(json!({ "protocol": "DSCP-2", "version": PROTOCOL_VERSION, "chain_id": CHAIN_ID }).to_string())
+}
+
+/// Deterministic batching shard for a 32-byte hex seal id, or -1 for malformed input.
+#[no_mangle]
+pub unsafe extern "C" fn ss_batch_shard(seal_id_hex: *const c_char) -> i32 {
+    batch_shard_index(&cstr(seal_id_hex))
 }
 
 /// Run the full seal → (locked) → finalise → (opened) flow in-process and return
@@ -854,6 +967,22 @@ pub unsafe extern "C" fn ss_verify_seal_proof(bundle: *const c_char, proof_json:
     to_c(verify_seal_proof_json(&cstr(bundle), &cstr(proof_json)))
 }
 
+/// Verify leaf inclusion and the finalized transaction that commits its batch root.
+///
+/// # Safety
+/// All string arguments must be null or valid NUL-terminated C strings.
+#[no_mangle]
+pub unsafe extern "C" fn ss_verify_batched_anchor(
+    bundle: *const c_char,
+    proof_json: *const c_char,
+    tx_json: *const c_char,
+    chain_finalized_slot: i64,
+) -> *mut c_char {
+    to_c(verify_batched_anchor_json(
+        &cstr(bundle), &cstr(proof_json), &cstr(tx_json), chain_finalized_slot,
+    ))
+}
+
 /// Free a string returned by any `ss_*` function. Safe on null.
 ///
 /// # Safety
@@ -1039,6 +1168,15 @@ pub extern "system" fn Java_com_denvion_splitseal_SealCore_nativeVersion<'local>
         Ok(js) => js.into_raw(),
         Err(_) => std::ptr::null_mut(),
     }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_denvion_splitseal_SealCore_nativeBatchShard<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    seal_id_hex: JString<'local>,
+) -> jni::sys::jint {
+    batch_shard_index(&jstr(&mut env, &seal_id_hex)) as jni::sys::jint
 }
 
 #[no_mangle]
@@ -1259,9 +1397,30 @@ pub extern "system" fn Java_com_denvion_splitseal_SealCore_nativeVerifySealProof
     ret(env, verify_seal_proof_json(&b, &p))
 }
 
+#[no_mangle]
+pub extern "system" fn Java_com_denvion_splitseal_SealCore_nativeVerifyBatchedAnchor<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    bundle: JString<'local>,
+    proof_json: JString<'local>,
+    tx_json: JString<'local>,
+    chain_finalized_slot: jni::sys::jlong,
+) -> jstring {
+    let b = jstr(&mut env, &bundle);
+    let p = jstr(&mut env, &proof_json);
+    let t = jstr(&mut env, &tx_json);
+    ret(env, verify_batched_anchor_json(&b, &p, &t, chain_finalized_slot as i64))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batching_shard_uses_the_protocol_mapping() {
+        assert_eq!(batch_shard_index(&"ab".repeat(32)), 11);
+        assert_eq!(batch_shard_index("not-a-seal"), -1);
+    }
 
     #[test]
     fn demo_shows_locked_then_opened() {
@@ -1449,6 +1608,23 @@ mod tests {
         .to_string()
     }
 
+    fn batched_anchor_tx_json(destination: &str, slot: u64, status: &str, signature: &str) -> String {
+        serde_json::json!({
+            "signature": signature,
+            "status": status,
+            "slot": slot,
+            "transaction": {
+                "signatures": [signature],
+                "message": {
+                    "instructions": [{
+                        "parsed": { "type": "transfer", "info": { "destination": destination } }
+                    }]
+                }
+            }
+        })
+        .to_string()
+    }
+
     #[test]
     fn a_batched_proof_only_verifies_for_its_own_leaf() {
         use seal_core::{seal_batch_proof, seal_batch_root};
@@ -1483,6 +1659,8 @@ mod tests {
                 leaf_count: hashes.len() as u32,
                 seal_root: root,
                 finalized_slot: 999,
+                anchor_signature: String::new(),
+                anchor_tx_hash: String::new(),
             })
             .unwrap()
         };
@@ -1500,6 +1678,41 @@ mod tests {
             serde_json::from_str(&verify_seal_proof_json(&ships[0]["bundle"].to_string(), &proof_for(1))).unwrap();
         assert_eq!(r["ok"], false);
         assert_eq!(r["reason"], "proof is for a different leaf");
+
+        // Production anchors commit the BATCH ROOT, not any individual leaf hash.
+        let signature = "anchor-signature-1";
+        let mut proof: Value = serde_json::from_str(&proof_for(0)).unwrap();
+        proof["anchor_signature"] = json!(signature);
+        let root_address = bs58::encode(root).into_string();
+        // A node says "confirmed" and later "finalized" for the same transaction: both have landed.
+        let finalized = batched_anchor_tx_json(&root_address, 999, "finalized", signature);
+        let verdict: Value = serde_json::from_str(&verify_batched_anchor_json(
+            &ships[0]["bundle"].to_string(), &proof.to_string(), &finalized, 1_000,
+        ))
+        .unwrap();
+        assert_eq!(verdict["ok"], true, "{verdict}");
+        let tx = batched_anchor_tx_json(&root_address, 999, "confirmed", signature);
+        let verified: Value = serde_json::from_str(&verify_batched_anchor_json(
+            &ships[0]["bundle"].to_string(), &proof.to_string(), &tx, 1_000,
+        ))
+        .unwrap();
+        assert_eq!(verified["ok"], true, "{verified}");
+        assert_eq!(verified["anchor_slot"], 999);
+
+        let not_final: Value = serde_json::from_str(&verify_batched_anchor_json(
+            &ships[0]["bundle"].to_string(), &proof.to_string(), &tx, 998,
+        ))
+        .unwrap();
+        assert_eq!(not_final["ok"], false);
+        assert_eq!(not_final["reason"], "anchor transaction is not finalized");
+
+        let wrong_tx = batched_anchor_tx_json(&root_address, 999, "confirmed", "another-signature");
+        let mismatched: Value = serde_json::from_str(&verify_batched_anchor_json(
+            &ships[0]["bundle"].to_string(), &proof.to_string(), &wrong_tx, 1_000,
+        ))
+        .unwrap();
+        assert_eq!(mismatched["ok"], false);
+        assert_eq!(mismatched["reason"], "anchor transaction does not match proof signature");
     }
 
     #[test]
@@ -1526,6 +1739,8 @@ mod tests {
             leaf_count: 1,
             seal_root: [0x11; 32], // invented
             finalized_slot: 1,
+            anchor_signature: String::new(),
+            anchor_tx_hash: String::new(),
         };
         let r: Value = serde_json::from_str(&verify_seal_proof_json(
             &ship["bundle"].to_string(),

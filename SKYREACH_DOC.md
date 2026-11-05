@@ -4,7 +4,7 @@
 > what is already built and verified, how to build/run it, the live-chain facts you need,
 > and what to work on next. Keep it updated as work lands.
 
-_Last updated: 2026-07-29._
+_Last updated: 2026-08-03._
 
 ---
 
@@ -208,7 +208,8 @@ relay and read from all of them, so any one node can be down and delivery still 
 | gateway 1 | 9201 | `skyreach-gw1`       | holds share[0]; releases only after finality (425 until) |
 | gateway 2 | 9202 | `skyreach-gw2`       | holds share[1]                                        |
 | gateway 3 | 9203 | `skyreach-gw3`       | holds share[2]                                        |
-| **batcher** | **9300** | **`skyreach-batcher`** | **commits leaves under a SEAL_ROOT and anchors it on-chain (§6c)** |
+| **legacy batcher** | **9300** | **`skyreach-batcher`** | migration fallback; commits leaves under a SEAL_ROOT (§6c) |
+| **batch shards 0–15** | **9400–9415** | **`skyreach-batcher-shard@0..15`** | deterministic parallel SEAL_ROOT lanes (§6c) |
 | status    | 9301 | `skyreach-stats`     | live status dashboard (**N5 only**)                   |
 | directory | 9988 | `skyreach-directory` | `hash(phone) → contact card` (privacy-preserving)     |
 
@@ -216,11 +217,10 @@ relay and read from all of them, so any one node can be down and delivery still 
 > `skyreach-gw1/2/3`. A rollout script that only touches `skyreach-gw` silently misses two
 > gateways on N6 — restart all three.
 >
-> **The status dashboard is on 9301, not 9300.** It used to own 9300 and blocked the batcher
-> there; both apps derive their batcher URL as `http://<node>:9300` with no way to configure
-> it, so the dashboard is the service that moved. `ufw` denies new ports by default — a service
-> can look perfectly healthy on `127.0.0.1` while being unreachable from outside
-> (`sudo ufw allow 9300/tcp`).
+> **The status dashboard is on 9301, not 9300.** Port 9300 remains the legacy migration
+> fallback. New clients deterministically select one port in 9400–9415 and rotate canonical
+> ownership across N5/N6/N7; they contact only the first healthy host that accepts the leaf.
+> `ufw` denies new ports by default, so open `9400:9415/tcp` on every batcher host.
 
 Each unit is `Restart=always`; logs are in `~/skyreach/logs/`. Manage:
 ```bash
@@ -291,7 +291,7 @@ a single merkle root; that root is anchored in one transaction. Each message sti
 signed leaf and its own inclusion proof.
 
 ```
-many messages ──▶ batcher :9300 ──▶ seal_batch_root() ──▶ ONE anchor tx (root = destination)
+many messages ──▶ shard :9400–9415 ──▶ seal_batch_root() ──▶ ONE anchor tx (root = destination)
                                                               │
 recipient ◀── GET /proof/<seal_id> ── {leaf_hash, merkle_path, leaf_index, leaf_count, root}
                                        verified against the recipient's OWN leaf
@@ -310,6 +310,14 @@ recipient ◀── GET /proof/<seal_id> ── {leaf_hash, merkle_path, leaf_in
 - **Cost: 5_001 kak per anchor**, flat, regardless of how many messages are in the batch (up to
   `WCAHT_BATCH_MAX`, default 10_000). Runway at the current treasury is ~200 million anchors.
 - **A failed submit never loses messages** — the whole batch goes back on the queue and retries.
+- **Sixteen fixed deterministic shards.** Interpret the first 64 bits of `seal_id` as a
+  big-endian integer, then use `shard = prefix mod 16` and port `9400 + shard`. The shard count
+  is a protocol routing constant and is independent of WCAHT validator membership.
+- **One canonical submit, ordered failover.** Canonical ownership rotates by
+  `shard mod host_count`; a sender stops after the first healthy 2xx response. It never mirrors
+  one leaf to independently funded batchers, which would create multiple roots and transactions.
+  All gateways derive the same shard routes and retain legacy `:9300` as the final migration
+  fallback. See `docs/BATCH_SHARDING.md` for deployment and capacity details.
 
 ### Operating it
 
@@ -321,9 +329,19 @@ WCAHT_BATCHER_SEED=<32-byte hex seed of the treasury account>
 WCAHT_BATCH_INTERVAL_MS=1000
 WCAHT_BATCH_MAX=10000
 WCAHT_TREASURY_WARN_KAK=1000000000   # optional; warn below this
+# Set by the systemd template for each instance (0 through 15)
+WCAHT_BATCH_SHARD=0
 
-curl -s http://<node>:9300/stats    # pending, batches, anchored, last_root, treasury_*
-curl -s http://<node>:9300/health   # 200 healthy / 503 degraded  ← PAGE ON THIS
+# gateway.env on every gateway host (same host ordering everywhere)
+WCAHT_BATCHER_SHARD_HOSTS=http://139.99.150.23,http://51.79.176.134,http://51.79.162.80
+WCAHT_BATCHER_SHARD_BASE_PORT=9400
+WCAHT_BATCHER_URLS=http://139.99.150.23:9300,http://51.79.176.134:9300,http://51.79.162.80:9300
+WCAHT_RPC_URLS=http://51.79.176.134:8901,http://139.99.150.23:8901,http://51.79.162.80:8901
+
+for shard in $(seq 0 15); do
+  port=$((9400 + shard))
+  curl -fsS "http://<node>:$port/health" || echo "shard $shard degraded"
+done
 ```
 
 **Point monitoring at `/health`.** A batcher that cannot anchor fails *silently*: it keeps
@@ -337,13 +355,33 @@ anchored.
 
 `pending` is capped at 200k leaves. Before that cap existed, a dry treasury grew the queue
 without bound until the OOM killer took the process — and every anchored proof held in memory
-with it. On overflow the batcher returns 503 and the message is still **delivered**, just not
-batched; both apps treat batching as best-effort (`submitLeafForBatching` is fire-and-forget,
-and `fetchVerifiedProof` skips any batcher that doesn't answer).
+with it. On overflow the batcher returns 503, causing the client to try the next batcher. The
+send is reported successful only after one batcher, one relay, and at least the leaf's threshold
+number of gateways have accepted their parts. Recipients still refuse to open until the exact
+leaf's Merkle proof and finalized anchor transaction verify.
 
 **Verified on the live chain** from all three nodes: 6 sealed messages → one root → one
 transaction → every message verified against that same root; the root address holds exactly
 1 kak on all three validators and the treasury moved by exactly 5,001.
+
+**Legacy canonical/failover verification (2026-08-03):** before enabling shards, one unique
+live seal was submitted once to N5, existed in exactly one batcher proof store, produced one
+confirmed anchor transaction, and all three gateways independently found that proof and
+released 3/3 shares after finality.
+
+**Shard rollout status (2026-08-03):** all 48 shard instances (16 on each of N5/N6/N7) and
+shard-aware gateways are deployed. After the validator network recovered, a fresh shard-10
+canary submitted exactly once, produced exactly one finalised anchor/proof, released 3/3 shares,
+and decrypted on the recipient. The shard-aware Android build is installed on emulator 5556;
+emulator 5554 still has the previous build because its `/data` partition is 95% full.
+
+**Dynamic validator discovery (2026-08-03):** Android and iOS now treat N5/N6/N7 as bootstrap
+roots and refresh the live voting-RPC set from `/api/cluster/validators` every 30 seconds. Each
+advertised endpoint must independently report chain 7789, voting-validator status, a healthy
+state, and non-zero finality. Android persists the last healthy set; a live emulator check
+automatically retained responsive N6 and excluded RPCs that timed out. Server-side batchers and
+gateways have the same dynamic `WcahtRpcPool` implementation, but their live binary restart is
+deferred until shares/proofs can be drained or persisted. See `docs/DYNAMIC_VALIDATOR_DISCOVERY.md`.
 
 ---
 
@@ -614,9 +652,9 @@ with a slot/clock the receiver reads differently from the sender.
 - **`adb shell run-as com.denvion.splitseal cat shared_prefs/denvion.xml`** is the fastest way to
   see a device's identity, contacts, threads and inbox — invaluable for two-device debugging.
   Contacts can be injected the same way (force-stop first) to pair devices without UI fiddling.
-- **The relay + gateways are in-memory only** (`relay.rs`, `gateway_service.rs` both use a plain
-  `HashMap`). Restarting a `skyreach-*` unit on N6 drops every queued ciphertext and every
-  finalized share, so undelivered messages are gone for good. Fix before any real use.
+- **Gateway shares are in-memory only.** Restarting a gateway drops the shares it held, so the
+  2026-08-03 shard-aware gateway rollout cleared pre-existing share state. The relay now reloads
+  its append log, but gateway shares still need durable encrypted storage before real use.
   ▸ The **batcher is in-memory too**: its `proofs` map does not survive a restart, so a proof
   fetched before the restart is unavailable after it. The anchor itself is on-chain and
   permanent — only the convenience lookup is lost.

@@ -9,18 +9,24 @@
 //!        taken from the SIGNED leaf — a bare {reveal_at,destroy_at} is refused
 //!   GET  /release/<hex seal_id>       → [KeyShareEnvelope]  (425 if not finalised yet)
 
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use anyhow::{anyhow, Result};
-use seal_core::{KeyShareEnvelope, SignedLeaf};
+use seal_core::{batch_shard_for_seal_id, verify_seal_inclusion, KeyShareEnvelope, SealProof, SignedLeaf};
 use serde_json::Value;
 
 #[derive(Default)]
 struct GwStore {
     shares: HashMap<String, Vec<KeyShareEnvelope>>, // seal_id hex -> held shares
     finalised: HashSet<String>,
+    /// Seals independently proven against a confirmed WCAHT batch-root transaction. In
+    /// strict production mode this, not the caller-controlled `/finalize` endpoint, is the
+    /// authority that permits key-share release.
+    chain_verified: HashSet<String>,
     // Optional timelock window per seal (unix secs, 0 = none). The gateway withholds the key
     // share BEFORE reveal_at and drops it AFTER destroy_at — so the recipient physically cannot
     // reconstruct the key outside the window. This is what makes timelock/self-destruct
@@ -54,8 +60,8 @@ fn verify_window(body: &str, sid_hex: &str, store: &Arc<Mutex<GwStore>>) -> Resu
         }
         return Ok(None);
     }
-    let leaf: SignedLeaf = serde_json::from_value(v["signed_leaf"].clone())
-        .map_err(|e| format!("bad signed_leaf: {e}"))?;
+    let leaf: SignedLeaf =
+        serde_json::from_value(v["signed_leaf"].clone()).map_err(|e| format!("bad signed_leaf: {e}"))?;
     let sender_pub: [u8; 32] = v
         .get("sender_id_pub")
         .and_then(Value::as_str)
@@ -95,74 +101,269 @@ fn verify_window(body: &str, sid_hex: &str, store: &Arc<Mutex<GwStore>>) -> Resu
         .unwrap()
         .floors
         .insert(sid_hex.to_string(), leaf.leaf.not_before_finalized_slot);
-    Ok(Some((leaf.leaf.reveal_at_unix as i64, leaf.leaf.destroy_at_unix as i64)))
+    Ok(Some((
+        leaf.leaf.reveal_at_unix as i64,
+        leaf.leaf.destroy_at_unix as i64,
+    )))
 }
 
-/// The leaf hash of an already-verified `{signed_leaf, ...}` body. Only call after
-/// `verify_window` returned Ok — this does no checking of its own.
-fn verified_leaf_hash(body: &str) -> Option<[u8; 32]> {
-    let v: Value = serde_json::from_str(body).ok()?;
-    let leaf: SignedLeaf = serde_json::from_value(v.get("signed_leaf")?.clone()).ok()?;
-    Some(leaf.leaf.leaf_hash())
+struct StrictChainGate {
+    /// Legacy proof sources kept during the :9300 migration.
+    batcher_bases: Vec<String>,
+    /// Batcher hosts without ports. A seal's fixed shard selects `shard_base_port + shard`;
+    /// rotating this host list distributes canonical ownership and preserves ordered failover.
+    shard_hosts: Vec<String>,
+    shard_base_port: u16,
+    expected_sponsor: String,
+    rpcs: Arc<crate::WcahtRpcPool>,
+    http: reqwest::blocking::Client,
 }
 
-/// Submit an anchor transfer committing `leaf_hash` as its recipient address, and return
-/// `(signature, slot)` once the chain confirms it.
-fn anchor_leaf(
-    signer: &crate::AnchorSigner,
-    rpc: &crate::WcahtRpc,
-    leaf_hash: &[u8; 32],
-    api_key: Option<&str>,
-) -> Result<(String, u64)> {
-    let (blockhash, slot) = rpc.recent_blockhash()?;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let fee: u64 = std::env::var("WCAHT_ANCHOR_FEE")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(crate::ANCHOR_MIN_FEE);
-    let tx = signer.anchor_tx(leaf_hash, &blockhash, slot + 150, now, fee)?;
-    let resp = rpc.submit_tx(&tx, api_key)?;
-    let sig = tx.get("signature").and_then(Value::as_str).unwrap_or_default().to_string();
-    if sig.is_empty() {
-        return Err(anyhow!("anchor tx has no signature: {resp}"));
+impl StrictChainGate {
+    fn new(
+        batcher_bases: Vec<String>,
+        shard_hosts: Vec<String>,
+        shard_base_port: u16,
+        rpcs: Arc<crate::WcahtRpcPool>,
+        expected_sponsor: String,
+    ) -> Self {
+        Self {
+            batcher_bases,
+            shard_hosts,
+            shard_base_port,
+            expected_sponsor,
+            rpcs,
+            http: reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .expect("gateway chain-gate client"),
+        }
     }
-    // The recipient re-verifies against the chain anyway; the slot here is a hint.
-    Ok((sig, rpc.finalized_slot().unwrap_or(slot)))
+
+    fn proof_sources(&self, seal_id: &[u8; 32]) -> Vec<String> {
+        let shard = batch_shard_for_seal_id(seal_id) as usize;
+        let port = self.shard_base_port + shard as u16;
+        let mut out = Vec::new();
+        if !self.shard_hosts.is_empty() {
+            let first = shard % self.shard_hosts.len();
+            for offset in 0..self.shard_hosts.len() {
+                out.push(format!(
+                    "{}:{port}",
+                    self.shard_hosts[(first + offset) % self.shard_hosts.len()]
+                ));
+            }
+        }
+        for base in &self.batcher_bases {
+            if !out.iter().any(|known| known == base) {
+                out.push(base.clone());
+            }
+        }
+        out
+    }
+}
+
+fn parse_batcher_bases(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for value in raw.split(',') {
+        let base = value.trim().trim_end_matches('/');
+        if !base.is_empty() && !out.iter().any(|known| known == base) {
+            out.push(base.to_string());
+        }
+    }
+    out
+}
+
+/// Verify the message-to-root Merkle binding before looking at the chain. This is kept as a
+/// small pure function so malformed or substituted proofs are covered by unit tests.
+fn verify_proof_binding(sid: &[u8; 32], held: &[KeyShareEnvelope], proof: &SealProof) -> Result<()> {
+    if proof.seal_id != *sid {
+        return Err(anyhow!("batch proof is for a different seal"));
+    }
+    if held.is_empty() {
+        return Err(anyhow!("gateway holds no key share for this seal"));
+    }
+    if held
+        .iter()
+        .any(|share| share.seal_id != *sid || share.leaf_hash != proof.leaf_hash)
+    {
+        return Err(anyhow!("batch proof does not match the held key share"));
+    }
+    if !verify_seal_inclusion(
+        &proof.leaf_hash,
+        &proof.merkle_path,
+        proof.leaf_index,
+        proof.leaf_count,
+        &proof.seal_root,
+    ) {
+        return Err(anyhow!("invalid Merkle inclusion proof"));
+    }
+    if proof.anchor_signature.is_empty() {
+        return Err(anyhow!("batch proof has no WCAHT anchor signature"));
+    }
+    Ok(())
+}
+
+/// Independently prove that the held share's leaf is inside a root paid for by the configured
+/// Skyreach treasury and that the root transaction is already in a finalised WCAHT block.
+fn verify_chain_anchor(gate: &StrictChainGate, sid_hex: &str, held: &[KeyShareEnvelope]) -> Result<(String, u64)> {
+    let sid: [u8; 32] = hex::decode(sid_hex)?
+        .try_into()
+        .map_err(|_| anyhow!("seal id must be 32 bytes"))?;
+    let mut last_error = "no batcher has a finalised proof yet".to_string();
+    let mut real_failure = false;
+
+    for batcher_base in gate.proof_sources(&sid) {
+        let proof_resp = match gate.http.get(format!("{batcher_base}/proof/{sid_hex}")).send() {
+            Ok(resp) => resp,
+            Err(e) => {
+                last_error = format!("{batcher_base}: {e}");
+                continue;
+            }
+        };
+        if proof_resp.status().as_u16() == 425 || proof_resp.status().as_u16() == 404 {
+            if !real_failure {
+                last_error = format!("{batcher_base}: batch root is not finalised yet");
+            }
+            continue;
+        }
+        let proof: SealProof = match proof_resp.error_for_status().and_then(|r| r.json()) {
+            Ok(proof) => proof,
+            Err(e) => {
+                last_error = format!("{batcher_base}: invalid proof response: {e}");
+                real_failure = true;
+                continue;
+            }
+        };
+
+        if let Err(e) = verify_proof_binding(&sid, held, &proof) {
+            last_error = format!("{batcher_base}: {e}");
+            real_failure = true;
+            continue;
+        }
+
+        let verified = (|| -> Result<(String, u64)> {
+            let tx = gate.rpcs.transaction(&proof.anchor_signature)?;
+            if !seal_core::anchor_status_has_landed(tx.get("status").and_then(Value::as_str)) {
+                return Err(anyhow!("anchor transaction is not confirmed"));
+            }
+            let source = tx
+                .pointer("/transaction/message/instructions/0/parsed/info/source")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("anchor transaction has no source"))?;
+            let destination = tx
+                .pointer("/transaction/message/instructions/0/parsed/info/destination")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("anchor transaction has no destination"))?;
+            let amount = tx
+                .pointer("/transaction/message/instructions/0/parsed/info/kak")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| anyhow!("anchor transaction has no amount"))?;
+            let anchor_slot = tx
+                .get("slot")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| anyhow!("anchor transaction has no slot"))?;
+
+            if source != gate.expected_sponsor {
+                return Err(anyhow!("anchor was not paid by the configured Skyreach treasury"));
+            }
+            if destination != bs58::encode(proof.seal_root).into_string() {
+                return Err(anyhow!("anchor transaction does not commit the proven batch root"));
+            }
+            if !crate::anchor_amount_is_valid(amount) {
+                return Err(anyhow!("anchor transaction amount is not the seal amount"));
+            }
+            let finalized_slot = gate.rpcs.finalized_slot()?;
+            if finalized_slot < anchor_slot || proof.finalized_slot < anchor_slot {
+                return Err(anyhow!("anchor block is not finalised"));
+            }
+            Ok((proof.anchor_signature.clone(), anchor_slot))
+        })();
+
+        match verified {
+            Ok(anchor) => return Ok(anchor),
+            Err(e) => {
+                last_error = format!("{batcher_base}: {e}");
+                real_failure = true;
+            }
+        }
+    }
+
+    Err(anyhow!(
+        "no configured batcher supplied a valid finalised proof: {last_error}"
+    ))
 }
 
 fn now_unix() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 /// Run a gateway (blocking) on `addr`, e.g. `"0.0.0.0:9101"`.
 pub fn serve_gateway(addr: &str) -> Result<()> {
     let server = tiny_http::Server::http(addr).map_err(|e| anyhow!("gateway bind {addr}: {e}"))?;
     let store = Arc::new(Mutex::new(GwStore::default()));
-    // WCAHT_RPC=http://host:8901 lets this gateway verify chain time itself.
-    let chain_rpc = std::env::var("WCAHT_RPC").ok().map(|u| crate::WcahtRpc::new(&u));
-    // Anchoring is opt-in: it costs a real fee, so it needs an explicitly funded account.
-    let anchor_signer = std::env::var("WCAHT_ANCHOR_SEED")
+    // In strict production mode the gateway obtains the per-message proof from the batcher,
+    // verifies the Merkle path, and independently resolves its native anchor transaction.
+    let rpc_urls = std::env::var("WCAHT_RPC_URLS")
         .ok()
-        .and_then(|h| hex::decode(h.trim()).ok())
-        .and_then(|b| <[u8; 32]>::try_from(b).ok())
-        .map(|seed| crate::AnchorSigner::from_seed(&seed));
-    let anchor_api_key = std::env::var("WCAHT_API_KEY").ok();
+        .map(|raw| parse_batcher_bases(&raw))
+        .filter(|urls| !urls.is_empty())
+        .or_else(|| std::env::var("WCAHT_RPC").ok().map(|url| vec![url]))
+        .unwrap_or_default();
+    let batcher_urls = std::env::var("WCAHT_BATCHER_URLS")
+        .ok()
+        .or_else(|| std::env::var("WCAHT_BATCHER_URL").ok())
+        .map(|raw| parse_batcher_bases(&raw))
+        .unwrap_or_default();
+    let shard_hosts = std::env::var("WCAHT_BATCHER_SHARD_HOSTS")
+        .ok()
+        .map(|raw| parse_batcher_bases(&raw))
+        .unwrap_or_default();
+    let shard_base_port = std::env::var("WCAHT_BATCHER_SHARD_BASE_PORT")
+        .ok()
+        .and_then(|raw| raw.parse::<u16>().ok())
+        .unwrap_or(9400);
+    if !shard_hosts.is_empty() && shard_base_port > u16::MAX - seal_core::BATCH_SHARD_COUNT {
+        return Err(anyhow!("batch shard port range exceeds 65535"));
+    }
+    let has_proof_source = !batcher_urls.is_empty() || !shard_hosts.is_empty();
+    let rpc_pool = if rpc_urls.is_empty() {
+        None
+    } else {
+        Some(Arc::new(crate::WcahtRpcPool::new(rpc_urls.clone())))
+    };
+    let sponsor = std::env::var("WCAHT_ANCHOR_ADDRESS").ok();
+    let strict_required = std::env::var("WCAHT_STRICT_CHAIN_GATE").is_ok_and(|v| v == "1");
+    let chain_gate = match (has_proof_source, rpc_pool.clone(), sponsor) {
+        (true, Some(rpcs), Some(expected)) => Some(StrictChainGate::new(
+            batcher_urls,
+            shard_hosts,
+            shard_base_port,
+            rpcs,
+            expected,
+        )),
+        _ => None,
+    };
+    if strict_required && chain_gate.is_none() {
+        return Err(anyhow!(
+            "strict chain gate requires batcher proof sources, WCAHT_RPC_URLS (or WCAHT_RPC), and WCAHT_ANCHOR_ADDRESS"
+        ));
+    }
+    let chain_rpcs = rpc_pool;
     // Strict mode: refuse to release a seal whose signed leaf we never saw. OFF by default so
     // deploying this binary cannot strand messages from clients that predate signed leaves.
     let require_signed_leaf = std::env::var("WCAHT_REQUIRE_SIGNED_LEAF").is_ok_and(|v| v == "1");
     if require_signed_leaf {
         println!("gateway: STRICT — a seal with no signed leaf will not be released");
     }
-    match (&anchor_signer, &chain_rpc) {
-        (Some(sg), Some(_)) => println!("gateway: anchoring ON from {}", sg.address()),
-        (Some(_), None) => println!("gateway: WCAHT_ANCHOR_SEED set but WCAHT_RPC is not — anchoring OFF"),
-        (None, _) => println!("gateway: WCAHT_ANCHOR_SEED unset — seals will not be anchored on-chain"),
-    }
-    match &chain_rpc {
-        Some(_) => println!("gateway: chain gate ON (WCAHT_RPC set) — finality and timelock both verified against the chain"),
-        None => println!(
-            "gateway: WCAHT_RPC unset — 'finalised' is TRUSTED FROM THE CALLER and the timelock              rests on the signed wall-clock window only. Set WCAHT_RPC in production."
+    match &chain_gate {
+        Some(gate) => println!(
+            "gateway: STRICT chain gate ON — release requires a verified batch proof and finalised WCAHT anchor ({} proof sources)",
+            gate.shard_hosts.len() + gate.batcher_bases.len()
         ),
+        None => println!("gateway: strict chain gate OFF — legacy caller-finalised mode"),
     }
 
     for mut req in server.incoming_requests() {
@@ -198,82 +399,106 @@ pub fn serve_gateway(addr: &str) -> Result<()> {
                 let _ = req.as_reader().read_to_string(&mut buf);
                 let mut window: Option<(i64, i64)> = None;
                 let mut rejected: Option<String> = None;
-                let mut leaf_hash_seen: Option<[u8; 32]> = None;
                 if !buf.trim().is_empty() {
                     match verify_window(&buf, &sid, &store) {
-                        Ok(Some(w)) => {
-                            window = Some(w);
-                            leaf_hash_seen = verified_leaf_hash(&buf);
-                        }
-                        Ok(None) => {}                      // no leaf supplied → no window
+                        Ok(Some(w)) => window = Some(w),
+                        Ok(None) => {} // no leaf supplied → no window
                         Err(e) => rejected = Some(e),
                     }
                 }
-                // "Finalised" used to be an unverified assertion: any caller could POST here
-                // and the gateway would release. With a node configured we check the chain
-                // ourselves — the seal's own slot floor must actually be finalised — and we
-                // require the signed leaf that carries it.
-                // Verify against the chain when we can. When a client sent no signed leaf there
-                // is no floor to check — refusing would break every older client, so by default
-                // we allow it (as before this binary) and only enforce when explicitly asked.
-                // Flip WCAHT_REQUIRE_SIGNED_LEAF=1 once every client is known to send one.
-                let chain_says_final = match (chain_rpc.as_ref(), store.lock().unwrap().floors.get(&sid).copied()) {
-                    (None, _) => true, // no node configured: legacy trust, logged at startup
-                    (Some(_), None) => !require_signed_leaf,
-                    (Some(rpc), Some(floor)) => rpc.finalized_slot().map(|fin| fin >= floor).unwrap_or(false),
-                };
                 if let Some(e) = rejected {
                     (400, err_json(&e))
-                } else if !chain_says_final {
-                    (425, err_json("chain has not finalised this seal — send the signed leaf and wait"))
                 } else {
                     {
                         let mut s = store.lock().unwrap();
-                        s.finalised.insert(sid.clone());
                         if let Some((r, d)) = window {
                             if r > 0 || d > 0 {
                                 s.windows.insert(sid.clone(), (r, d));
                             }
                         }
                     }
-                    // Anchor the verified leaf on-chain, once per seal. The leaf hash becomes
-                    // the transfer's recipient address, so the resulting transaction IS the
-                    // chain's attestation that this leaf existed — which the recipient can
-                    // verify itself with ss_verify_anchor.
-                    if let (Some(signer), Some(rpc), Some(lh)) =
-                        (anchor_signer.as_ref(), chain_rpc.as_ref(), leaf_hash_seen)
-                    {
-                        let already = store.lock().unwrap().anchors.contains_key(&sid);
-                        if !already {
-                            match anchor_leaf(signer, rpc, &lh, anchor_api_key.as_deref()) {
-                                Ok((sig, slot)) => {
-                                    store.lock().unwrap().anchors.insert(sid.clone(), (sig, slot));
-                                }
-                                Err(e) => eprintln!("gateway: anchoring {sid} failed: {e}"),
+
+                    if let Some(gate) = chain_gate.as_ref() {
+                        let held = store.lock().unwrap().shares.get(&sid).cloned().unwrap_or_default();
+                        match verify_chain_anchor(gate, &sid, &held) {
+                            Ok((sig, slot)) => {
+                                let mut s = store.lock().unwrap();
+                                s.chain_verified.insert(sid.clone());
+                                s.finalised.insert(sid.clone());
+                                s.anchors.insert(sid.clone(), (sig, slot));
+                                (200, r#"{"status":"finalised","authority":"wcaht"}"#.to_string())
                             }
+                            // Finalize is a notification, not an authority. A 202 keeps older
+                            // clients happy while `/release` remains locked and re-checks WCAHT.
+                            Err(e) => (
+                                202,
+                                serde_json::json!({ "status": "pending-chain", "message": e.to_string() }).to_string(),
+                            ),
+                        }
+                    } else {
+                        // Legacy mode exists for development only. Production sets
+                        // WCAHT_STRICT_CHAIN_GATE=1 and cannot start without the verifier.
+                        let chain_says_final = match store.lock().unwrap().floors.get(&sid).copied() {
+                            _ if chain_rpcs.is_none() => true,
+                            None => !require_signed_leaf,
+                            Some(floor) => chain_rpcs
+                                .as_ref()
+                                .and_then(|rpcs| rpcs.finalized_slot().ok())
+                                .is_some_and(|fin| fin >= floor),
+                        };
+                        if chain_says_final {
+                            store.lock().unwrap().finalised.insert(sid.clone());
+                            (200, r#"{"status":"finalised","authority":"legacy"}"#.to_string())
+                        } else {
+                            (425, err_json("chain has not finalised this seal"))
                         }
                     }
-                    (200, r#"{"status":"finalised"}"#.to_string())
                 }
             }
             (tiny_http::Method::Get, path) if path.starts_with("/release/") => {
                 let sid = &path["/release/".len()..];
+                // A release request is itself enough to drive verification. Clients do not
+                // need to win a race by calling `/finalize` again after the batch lands.
+                let mut chain_error: Option<String> = None;
+                if let Some(gate) = chain_gate.as_ref() {
+                    let already_verified = store.lock().unwrap().chain_verified.contains(sid);
+                    if !already_verified {
+                        let held = store.lock().unwrap().shares.get(sid).cloned().unwrap_or_default();
+                        match verify_chain_anchor(gate, sid, &held) {
+                            Ok((sig, slot)) => {
+                                let mut s = store.lock().unwrap();
+                                s.chain_verified.insert(sid.to_string());
+                                s.finalised.insert(sid.to_string());
+                                s.anchors.insert(sid.to_string(), (sig, slot));
+                            }
+                            Err(e) => chain_error = Some(e.to_string()),
+                        }
+                    }
+                }
                 // Chain-time gate: when this gateway can see a WCAHT node, the seal's signed
                 // slot floor is checked against REAL finality before anything is released, so
                 // the timelock does not rest on a system clock. Without a node configured we
                 // fall back to the wall-clock window alone (logged at startup).
-                let chain_floor_ok = match (chain_rpc.as_ref(), store.lock().unwrap().floors.get(sid).copied()) {
-                    (Some(rpc), Some(floor)) if floor > 0 => match rpc.finalized_slot() {
-                        Ok(fin) => fin >= floor,
-                        Err(_) => false, // cannot see the chain → refuse rather than release early
-                    },
+                let chain_floor_ok = match store.lock().unwrap().floors.get(sid).copied() {
+                    Some(floor) if floor > 0 => chain_rpcs
+                        .as_ref()
+                        .and_then(|rpcs| rpcs.finalized_slot().ok())
+                        .is_some_and(|fin| fin >= floor),
                     _ => true,
                 };
                 let mut s = store.lock().unwrap();
-                if !s.finalised.contains(sid) {
+                let release_authorized = if chain_gate.is_some() {
+                    s.chain_verified.contains(sid)
+                } else {
+                    s.finalised.contains(sid)
+                };
+                if let Some(e) = chain_error {
+                    (425, err_json(&format!("not finalised on WCAHT: {e}")))
+                } else if !release_authorized {
                     (425, err_json("not finalised — no early release")) // 425 Too Early
                 } else if !chain_floor_ok {
-                    (425, err_json("chain has not finalised past the seal's slot floor")) // 425
+                    (425, err_json("chain has not finalised past the seal's slot floor"))
+                // 425
                 } else if let Some(&(reveal_at, destroy_at)) = s.windows.get(sid) {
                     let now = now_unix();
                     if destroy_at > 0 && now >= destroy_at {
@@ -301,7 +526,11 @@ pub fn serve_gateway(addr: &str) -> Result<()> {
         };
 
         let header = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
-        let _ = req.respond(tiny_http::Response::from_string(body).with_status_code(code).with_header(header));
+        let _ = req.respond(
+            tiny_http::Response::from_string(body)
+                .with_status_code(code)
+                .with_header(header),
+        );
     }
     Ok(())
 }
@@ -320,25 +549,42 @@ impl GatewayClient {
     pub fn new(base_url: &str) -> Self {
         Self {
             base: base_url.trim_end_matches('/').to_string(),
-            http: reqwest::blocking::Client::builder().timeout(Duration::from_secs(10)).build().expect("http client"),
+            http: reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .expect("http client"),
         }
     }
 
     /// Sender: hand this gateway its key-share envelope.
     pub fn deposit(&self, env: &KeyShareEnvelope) -> Result<()> {
         let resp = self.http.post(format!("{}/deposit", self.base)).json(env).send()?;
-        if resp.status().is_success() { Ok(()) } else { Err(anyhow!("deposit failed: {}", resp.status())) }
+        if resp.status().is_success() {
+            Ok(())
+        } else {
+            Err(anyhow!("deposit failed: {}", resp.status()))
+        }
     }
 
     /// Signal the gateway that the seal finalised (production: it watches WCAHT itself).
     pub fn finalize(&self, seal_id: &[u8; 32]) -> Result<()> {
-        let resp = self.http.post(format!("{}/finalize/{}", self.base, hex::encode(seal_id))).send()?;
-        if resp.status().is_success() { Ok(()) } else { Err(anyhow!("finalize failed: {}", resp.status())) }
+        let resp = self
+            .http
+            .post(format!("{}/finalize/{}", self.base, hex::encode(seal_id)))
+            .send()?;
+        if resp.status().is_success() {
+            Ok(())
+        } else {
+            Err(anyhow!("finalize failed: {}", resp.status()))
+        }
     }
 
     /// Recipient: request the share. Empty until the gateway has seen finality.
     pub fn release(&self, seal_id: &[u8; 32]) -> Result<Vec<KeyShareEnvelope>> {
-        let resp = self.http.get(format!("{}/release/{}", self.base, hex::encode(seal_id))).send()?;
+        let resp = self
+            .http
+            .get(format!("{}/release/{}", self.base, hex::encode(seal_id)))
+            .send()?;
         if resp.status().as_u16() == 425 {
             return Ok(Vec::new());
         }
@@ -348,9 +594,40 @@ impl GatewayClient {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use seal_core::{seal_text_with_mode, SealMode};
     use seal_crypto as sc;
+
+    use super::*;
+
+    #[test]
+    fn canonical_batcher_list_is_ordered_trimmed_and_deduplicated() {
+        assert_eq!(
+            parse_batcher_bases(" http://n5:9300/,http://n6:9300,http://n5:9300 "),
+            vec!["http://n5:9300".to_string(), "http://n6:9300".to_string()]
+        );
+    }
+
+    #[test]
+    fn shard_routes_rotate_canonical_ownership_and_keep_legacy_fallbacks() {
+        let gate = StrictChainGate::new(
+            vec!["http://legacy:9300".into()],
+            vec!["http://n5".into(), "http://n6".into(), "http://n7".into()],
+            9400,
+            Arc::new(crate::WcahtRpcPool::new(vec!["http://rpc:8901".into()])),
+            "sponsor".into(),
+        );
+        let mut seal_id = [0u8; 32];
+        seal_id[7] = 5;
+        assert_eq!(
+            gate.proof_sources(&seal_id),
+            vec![
+                "http://n7:9405".to_string(),
+                "http://n5:9405".to_string(),
+                "http://n6:9405".to_string(),
+                "http://legacy:9300".to_string(),
+            ]
+        );
+    }
 
     /// Build a real sealed item so we have a genuinely signed leaf to work with.
     fn signed_item(reveal: u64, destroy: u64) -> (seal_core::SealedItem, [u8; 32]) {
@@ -359,8 +636,18 @@ mod tests {
         let bob = sc::DeviceKey::generate();
         let gw: Vec<[u8; 32]> = (0..3).map(|_| sc::random_32()).collect();
         let item = seal_text_with_mode(
-            b"x", &id, &dev, &bob.public(), sc::random_32(), &gw, 2, 100, 100_000,
-            SealMode::StrictSeal, reveal, destroy,
+            b"x",
+            &id,
+            &dev,
+            &bob.public(),
+            sc::random_32(),
+            &gw,
+            2,
+            100,
+            100_000,
+            SealMode::StrictSeal,
+            reveal,
+            destroy,
         )
         .unwrap();
         (item, id.public())
@@ -420,5 +707,37 @@ mod tests {
         let store = Arc::new(Mutex::new(GwStore::default()));
         let e = verify_window(&body(&item, &sc::SignId::generate().public()), &sid, &store).unwrap_err();
         assert!(e.contains("identity commitment"), "{e}");
+    }
+
+    #[test]
+    fn held_share_requires_a_real_merkle_binding_and_anchor_signature() {
+        let (item, _) = signed_item(0, 0);
+        let sid = item.signed_leaf.leaf.seal_id;
+        let leaf_hash = item.signed_leaf.leaf.leaf_hash();
+        let mut proof = SealProof {
+            seal_id: sid,
+            leaf_hash,
+            merkle_path: Vec::new(),
+            leaf_index: 0,
+            leaf_count: 1,
+            seal_root: seal_core::seal_batch_root(&[leaf_hash]),
+            finalized_slot: 123,
+            anchor_signature: "confirmed-signature".into(),
+            anchor_tx_hash: "confirmed-hash".into(),
+        };
+        assert!(verify_proof_binding(&sid, &item.share_envelopes[..1], &proof).is_ok());
+
+        proof.seal_root = [9u8; 32];
+        assert!(verify_proof_binding(&sid, &item.share_envelopes[..1], &proof)
+            .unwrap_err()
+            .to_string()
+            .contains("Merkle"));
+
+        proof.seal_root = seal_core::seal_batch_root(&[leaf_hash]);
+        proof.anchor_signature.clear();
+        assert!(verify_proof_binding(&sid, &item.share_envelopes[..1], &proof)
+            .unwrap_err()
+            .to_string()
+            .contains("signature"));
     }
 }

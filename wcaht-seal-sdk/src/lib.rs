@@ -20,8 +20,8 @@ use ed25519_dalek::{Signer, SigningKey};
 use seal_core::{SealChain, SealProof, SealStatus};
 use serde_json::{json, Value};
 
-pub mod directory;
 pub mod batcher;
+pub mod directory;
 pub mod gateway_service;
 pub mod relay;
 pub mod stats;
@@ -51,7 +51,12 @@ impl WcahtRpc {
     }
 
     fn get_json(&self, path: &str) -> Result<Value> {
-        Ok(self.http.get(format!("{}{}", self.base, path)).send()?.error_for_status()?.json()?)
+        Ok(self
+            .http
+            .get(format!("{}{}", self.base, path))
+            .send()?
+            .error_for_status()?
+            .json()?)
     }
 
     /// REAL WCAHT finality — the slot the chain has finalised (spec §9.3 FINALISED gate).
@@ -89,8 +94,15 @@ impl WcahtRpc {
     /// `(recent_blockhash_hex, last_valid_slot)` for signing an anchor tx.
     pub fn recent_blockhash(&self) -> Result<(String, u64)> {
         let v = self.get_json("/blockchain/recent_blockhash")?;
-        let bh = v.get("recent_blockhash").and_then(Value::as_str).ok_or_else(|| anyhow!("no recent_blockhash"))?.to_string();
-        let lvs = v.get("last_valid_slot").and_then(Value::as_u64).unwrap_or(0);
+        let bh = v
+            .get("recent_blockhash")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("no recent_blockhash"))?
+            .to_string();
+        let lvs = v
+            .get("last_valid_slot")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         Ok((bh, lvs))
     }
 
@@ -125,7 +137,11 @@ impl WcahtRpc {
         let body = serde_json::json!({
             "jsonrpc": "2.0", "id": 1, "method": "sendTransaction", "params": [tx_json],
         });
-        let resp = self.http.post(format!("{}/rpc", self.base)).json(&body).send()?;
+        let resp = self
+            .http
+            .post(format!("{}/rpc", self.base))
+            .json(&body)
+            .send()?;
         let status = resp.status();
         let out: Value = resp.json().unwrap_or(Value::Null);
         if !status.is_success() || out.get("error").is_some() {
@@ -139,6 +155,249 @@ impl WcahtRpc {
     pub fn transaction(&self, signature: &str) -> Result<Value> {
         self.get_json(&format!("/transaction/{signature}"))
     }
+}
+
+// ───────────────── dynamic permissionless validator discovery ────────────────
+
+struct RpcPoolState {
+    urls: Vec<String>,
+    refreshed_at: std::time::Instant,
+}
+
+/// A failover RPC pool whose membership follows WCAHT's gossip-backed validator set.
+///
+/// Configured URLs are bootstrap roots only. Every 30 seconds the pool asks one reachable
+/// member for `/api/cluster/validators`, admits only online voting validators whose own
+/// `/health` reports chain 7789, and removes validators no longer present. The last healthy
+/// snapshot remains available during a temporary discovery outage.
+pub struct WcahtRpcPool {
+    bootstrap: Vec<String>,
+    state: Mutex<RpcPoolState>,
+    discovery_http: reqwest::blocking::Client,
+}
+
+impl WcahtRpcPool {
+    pub fn new(urls: Vec<String>) -> Self {
+        let bootstrap = normalise_rpc_urls(urls);
+        let state_urls = bootstrap.clone();
+        Self {
+            bootstrap,
+            state: Mutex::new(RpcPoolState {
+                urls: state_urls,
+                // Force discovery on the first operation.
+                refreshed_at: std::time::Instant::now() - Duration::from_secs(31),
+            }),
+            discovery_http: reqwest::blocking::Client::builder()
+                .connect_timeout(Duration::from_secs(2))
+                .timeout(Duration::from_secs(3))
+                .build()
+                .expect("RPC discovery client"),
+        }
+    }
+
+    pub fn from_env() -> Option<Self> {
+        let raw = std::env::var("WCAHT_RPC_URLS")
+            .ok()
+            .or_else(|| std::env::var("WCAHT_RPC").ok())?;
+        let urls = raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        let pool = Self::new(urls);
+        if pool.bootstrap.is_empty() {
+            None
+        } else {
+            Some(pool)
+        }
+    }
+
+    pub fn urls(&self) -> Vec<String> {
+        let due = self
+            .state
+            .lock()
+            .map(|state| state.refreshed_at.elapsed() >= Duration::from_secs(30))
+            .unwrap_or(false);
+        if due {
+            self.refresh();
+        }
+        self.state
+            .lock()
+            .map(|state| state.urls.clone())
+            .unwrap_or_else(|_| self.bootstrap.clone())
+    }
+
+    pub fn finalized_slot(&self) -> Result<u64> {
+        self.try_each("finalized slot", |rpc| rpc.finalized_slot())
+    }
+
+    pub fn wall_clock_slot(&self) -> Result<u64> {
+        self.try_each("wall-clock slot", |rpc| rpc.wall_clock_slot())
+    }
+
+    pub fn balance(&self, address: &str) -> Result<u128> {
+        self.try_each("balance", |rpc| rpc.balance(address))
+    }
+
+    pub fn recent_blockhash(&self) -> Result<(String, u64)> {
+        self.try_each("recent blockhash", |rpc| rpc.recent_blockhash())
+    }
+
+    pub fn submit_tx(&self, tx: &Value, api_key: Option<&str>) -> Result<Value> {
+        self.try_each("transaction submission", |rpc| rpc.submit_tx(tx, api_key))
+    }
+
+    pub fn transaction(&self, signature: &str) -> Result<Value> {
+        self.try_each("transaction lookup", |rpc| rpc.transaction(signature))
+    }
+
+    fn try_each<T>(
+        &self,
+        operation: &str,
+        mut call: impl FnMut(&WcahtRpc) -> Result<T>,
+    ) -> Result<T> {
+        let mut errors = Vec::new();
+        for base in self.urls() {
+            let rpc = WcahtRpc::new(&base);
+            match call(&rpc) {
+                Ok(value) => return Ok(value),
+                Err(error) => errors.push(format!("{base}: {error}")),
+            }
+        }
+        Err(anyhow!(
+            "{operation} failed on every discovered validator: {}",
+            errors.join("; ")
+        ))
+    }
+
+    fn refresh(&self) {
+        let previous = self
+            .state
+            .lock()
+            .map(|state| state.urls.clone())
+            .unwrap_or_default();
+        let known = normalise_rpc_urls(
+            previous
+                .iter()
+                .cloned()
+                .chain(self.bootstrap.iter().cloned())
+                .collect(),
+        );
+        let mut advertised = Vec::new();
+        let mut received_membership = false;
+
+        for base in &known {
+            let response = self
+                .discovery_http
+                .get(format!("{base}/api/cluster/validators"))
+                .send()
+                .and_then(reqwest::blocking::Response::error_for_status);
+            let Ok(body) = response.and_then(|response| response.json::<Value>()) else {
+                continue;
+            };
+            advertised.push(base.clone()); // a source omits its own http_url
+            advertised.extend(cluster_rpc_urls(&body));
+            received_membership = true;
+            break;
+        }
+
+        let candidates = if received_membership {
+            normalise_rpc_urls(advertised)
+        } else {
+            known
+        };
+        // Bound the client pool while probing in parallel: a 200-validator committee must
+        // not turn one offline member into 200 sequential timeout windows.
+        let healthy: Vec<String> = std::thread::scope(|scope| {
+            let probes: Vec<_> = candidates
+                .into_iter()
+                .take(16)
+                .map(|base| {
+                    let check = base.clone();
+                    (base, scope.spawn(move || self.is_healthy_validator(&check)))
+                })
+                .collect();
+            probes
+                .into_iter()
+                .filter_map(|(base, probe)| probe.join().ok().is_some_and(|ok| ok).then_some(base))
+                .collect()
+        });
+
+        if let Ok(mut state) = self.state.lock() {
+            if !healthy.is_empty() {
+                state.urls = healthy;
+            }
+            state.refreshed_at = std::time::Instant::now();
+        }
+    }
+
+    fn is_healthy_validator(&self, base: &str) -> bool {
+        let health = self
+            .discovery_http
+            .get(format!("{base}/health"))
+            .send()
+            .and_then(reqwest::blocking::Response::error_for_status)
+            .and_then(|response| response.json::<Value>());
+        let Ok(health) = health else { return false };
+        health.get("status").and_then(Value::as_str) == Some("ok")
+            && health
+                .pointer("/consensus_clock/evm_chain_id")
+                .and_then(Value::as_u64)
+                == Some(7789)
+            && health
+                .pointer("/node/is_voting_validator")
+                .and_then(Value::as_bool)
+                == Some(true)
+            && health
+                .get("finalized_slot")
+                .and_then(Value::as_u64)
+                .is_some_and(|slot| slot > 0)
+    }
+}
+
+fn normalise_rpc_urls(values: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in values {
+        let raw = raw.trim().trim_end_matches('/');
+        let Ok(url) = reqwest::Url::parse(raw) else {
+            continue;
+        };
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            continue;
+        }
+        let Some(host) = url.host_str() else { continue };
+        let Some(port) = url.port() else { continue };
+        if port < 1024 {
+            continue;
+        }
+        let host = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.to_string()
+        };
+        let base = format!("{}://{}:{}", url.scheme(), host, port);
+        if !out.contains(&base) {
+            out.push(base);
+        }
+    }
+    out
+}
+
+fn cluster_rpc_urls(body: &Value) -> Vec<String> {
+    let values = body
+        .get("validators")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|validator| validator.get("is_online").and_then(Value::as_bool) == Some(true))
+        .filter_map(|validator| validator.get("http_url").and_then(Value::as_str))
+        .map(str::to_string)
+        .collect();
+    normalise_rpc_urls(values)
 }
 
 // ─────────────────────────── anchor transaction signer ──────────────────────
@@ -156,8 +415,16 @@ pub const ANCHOR_COMPUTE_UNITS: u64 = 5_000;
 pub const ANCHOR_MIN_FEE: u64 = 5_000;
 /// What an anchor actually moves. The destination is derived from a hash, so nobody holds its
 /// key and this amount is unspendable forever — it should be the least the chain will accept.
-/// Consensus asks only for `amount > 0` on a Transfer (`validation.rs`); there is no dust floor.
-pub const ANCHOR_AMOUNT_KAK: u128 = 1;
+/// That is the chain's account minimum: a smaller first payment to a new address is refused from
+/// slot 16,070,400 (`ACCOUNT_MINIMUM_KAK`, 0.001 WCAHT).
+pub const ANCHOR_AMOUNT_KAK: u128 = 1_000_000;
+/// What anchors sent before the chain's account minimum. Those transactions stay valid.
+pub const LEGACY_ANCHOR_AMOUNT_KAK: u64 = 1;
+
+/// Whether a transaction's amount is one an anchor sends.
+pub fn anchor_amount_is_valid(amount: u64) -> bool {
+    amount == ANCHOR_AMOUNT_KAK as u64 || amount == LEGACY_ANCHOR_AMOUNT_KAK
+}
 /// What one anchoring transaction costs the treasury, all in.
 pub const ANCHOR_TOTAL_COST_KAK: u128 = ANCHOR_MIN_FEE as u128 + ANCHOR_AMOUNT_KAK;
 
@@ -182,7 +449,15 @@ impl AnchorSigner {
         timestamp: u64,
         fee: u64,
     ) -> Result<Value> {
-        self.transfer_tx_with_cu(to_b58, amount, recent_blockhash_hex, last_valid_slot, timestamp, fee, 200_000)
+        self.transfer_tx_with_cu(
+            to_b58,
+            amount,
+            recent_blockhash_hex,
+            last_valid_slot,
+            timestamp,
+            fee,
+            200_000,
+        )
     }
 
     /// As `transfer_tx`, but declaring the compute budget explicitly.
@@ -206,7 +481,15 @@ impl AnchorSigner {
         let priority_fee: u64 = 0;
 
         let preimage = canonical_bytes_v2(
-            &rbh, &self.from_b58, to_b58, amount, fee, compute_units, priority_fee, last_valid_slot, timestamp,
+            &rbh,
+            &self.from_b58,
+            to_b58,
+            amount,
+            fee,
+            compute_units,
+            priority_fee,
+            last_valid_slot,
+            timestamp,
         );
         let signature = bs58::encode(self.sk.sign(&preimage).to_bytes()).into_string();
         let tx_hash = hex::encode(blake3::hash(&preimage).as_bytes());
@@ -354,7 +637,10 @@ pub struct WcahtSealChain {
 
 impl WcahtSealChain {
     pub fn new(base_url: &str) -> Self {
-        Self { rpc: WcahtRpc::new(base_url), anchors: Mutex::new(HashMap::new()) }
+        Self {
+            rpc: WcahtRpc::new(base_url),
+            anchors: Mutex::new(HashMap::new()),
+        }
     }
     pub fn rpc(&self) -> &WcahtRpc {
         &self.rpc
@@ -374,7 +660,7 @@ impl WcahtSealChain {
             Ok(v) => v,
             Err(_) => return Ok(None), // not found / not yet confirmed
         };
-        if v.get("status").and_then(|s| s.as_str()) != Some("confirmed") {
+        if !seal_core::anchor_status_has_landed(v.get("status").and_then(|s| s.as_str())) {
             return Ok(None);
         }
         let dest = v
@@ -393,7 +679,10 @@ impl WcahtSealChain {
     /// must equal `signed_leaf.leaf.leaf_hash()`.
     pub fn record_anchor(&self, seal_id: [u8; 32], leaf_hash: [u8; 32]) -> Result<()> {
         let baseline = self.rpc.finalized_slot()?;
-        self.anchors.lock().unwrap().insert(seal_id, (leaf_hash, baseline));
+        self.anchors
+            .lock()
+            .unwrap()
+            .insert(seal_id, (leaf_hash, baseline));
         Ok(())
     }
 
@@ -439,6 +728,8 @@ impl SealChain for WcahtSealChain {
             leaf_count: 1,
             seal_root: seal_core::seal_batch_root(&[leaf_hash]),
             finalized_slot: fin,
+            anchor_signature: String::new(),
+            anchor_tx_hash: String::new(),
         })
     }
 }
@@ -461,25 +752,57 @@ mod tests {
     /// drifts upward again it is a silent, permanent leak of one amount per batch.
     #[test]
     fn anchor_moves_the_least_the_chain_allows() {
-        assert_eq!(ANCHOR_AMOUNT_KAK, 1, "anchor amount must stay at the consensus minimum");
-        assert!(ANCHOR_AMOUNT_KAK > 0, "consensus rejects a zero-amount Transfer");
-        assert_eq!(ANCHOR_TOTAL_COST_KAK, 5_001);
+        assert_eq!(ANCHOR_AMOUNT_KAK, 1_000_000,
+            "anchor amount must stay at the consensus minimum"
+        );
+        assert!(
+            ANCHOR_AMOUNT_KAK > 0,
+            "consensus rejects a zero-amount Transfer"
+        );
+        assert_eq!(ANCHOR_TOTAL_COST_KAK, 1_005_000);
 
         let signer = AnchorSigner::from_seed(&[7u8; 32]);
-        let tx = signer.anchor_tx(&[4u8; 32], &hex::encode([2u8; 32]), 100, 42, ANCHOR_MIN_FEE).unwrap();
+        let tx = signer
+            .anchor_tx(&[4u8; 32], &hex::encode([2u8; 32]), 100, 42, ANCHOR_MIN_FEE)
+            .unwrap();
         assert_eq!(tx["amount"], serde_json::json!(ANCHOR_AMOUNT_KAK));
         assert_eq!(tx["fee"], serde_json::json!(ANCHOR_MIN_FEE));
         // the destination must still be the leaf hash itself — that IS the inclusion proof
-        assert_eq!(tx["to"], serde_json::json!(bs58::encode([4u8; 32]).into_string()));
+        assert_eq!(
+            tx["to"],
+            serde_json::json!(bs58::encode([4u8; 32]).into_string())
+        );
     }
 
     #[test]
     fn anchor_tx_has_required_fields() {
         let signer = AnchorSigner::from_seed(&[3u8; 32]);
-        let tx = signer.anchor_tx(&[9u8; 32], &hex::encode([1u8; 32]), 100, 42, 5000).unwrap();
-        for f in ["from", "to", "signature", "tx_hash", "recent_blockhash", "transaction_type"] {
+        let tx = signer
+            .anchor_tx(&[9u8; 32], &hex::encode([1u8; 32]), 100, 42, 5000)
+            .unwrap();
+        for f in [
+            "from",
+            "to",
+            "signature",
+            "tx_hash",
+            "recent_blockhash",
+            "transaction_type",
+        ] {
             assert!(tx.get(f).is_some(), "missing {f}");
         }
         assert_eq!(tx["transaction_type"], "Transfer");
+    }
+
+    #[test]
+    fn cluster_discovery_keeps_only_online_rpc_endpoints() {
+        let body = serde_json::json!({
+            "validators": [
+                { "is_online": true, "http_url": "http://203.0.113.10:8901/" },
+                { "is_online": false, "http_url": "http://203.0.113.11:8901" },
+                { "is_online": true, "http_url": null },
+                { "is_online": true, "http_url": "file:///tmp/not-an-rpc" }
+            ]
+        });
+        assert_eq!(cluster_rpc_urls(&body), vec!["http://203.0.113.10:8901"]);
     }
 }

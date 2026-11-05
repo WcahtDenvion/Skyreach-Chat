@@ -5,6 +5,21 @@
 use super::*;
 use seal_crypto as sc;
 
+#[test]
+fn batch_shard_is_stable_and_covers_the_fixed_range() {
+    let mut seen = [false; BATCH_SHARD_COUNT as usize];
+    for shard in 0..BATCH_SHARD_COUNT {
+        let mut seal_id = [0u8; 32];
+        seal_id[7] = shard as u8;
+        assert_eq!(batch_shard_for_seal_id(&seal_id), shard);
+        seen[shard as usize] = true;
+    }
+    assert!(seen.into_iter().all(|value| value));
+
+    let fixed = [0xabu8; 32];
+    assert_eq!(batch_shard_for_seal_id(&fixed), 11);
+}
+
 struct World {
     sender_identity: sc::SignId,
     sender_device: sc::SignId,
