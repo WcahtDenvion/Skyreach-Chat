@@ -149,18 +149,44 @@ fn main() -> Result<()> {
         parsed_proof.leaf_count,
         parsed_proof.finalized_slot
     );
-    let mut on_chain = 0;
-    for host in hosts {
-        let balance: Value = http.get(format!("http://{host}:8901/balance/{root_address}")).send()?.json()?;
-        if balance.as_u64().unwrap_or(0) > 0 {
-            on_chain += 1;
+    // Since the lane split (Nov 2026) a validator keeps only the accounts of its own lanes and
+    // answers any other account with a plain-text "not held by this validator: ask a holder"
+    // error. A non-JSON answer therefore means "not this validator's lane", not a failure.
+    // A credit to an account in another lane lands a block or two after the transfer itself,
+    // so the root's balance can read 0 for a few seconds after the anchor is final.
+    let credit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut on_chain;
+    let mut lane_holders;
+    loop {
+        on_chain = 0;
+        lane_holders = 0;
+        for host in hosts {
+            let Ok(answer) = http.get(format!("http://{host}:8901/balance/{root_address}")).send() else {
+                continue;
+            };
+            let Ok(balance) = answer.json::<Value>() else { continue };
+            lane_holders += 1;
+            if balance.as_u64().unwrap_or(0) > 0 {
+                on_chain += 1;
+            }
         }
+        if on_chain > 0 || std::time::Instant::now() > credit_deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
     }
-    println!("the root's address holds its anchor on {on_chain}/3 validators");
+    println!("the root's address holds its anchor on {on_chain} of the {lane_holders} validator(s) holding its lane");
     let signature = proof.get("anchor_signature").and_then(Value::as_str).unwrap_or_default();
     let mut transaction_seen = None;
     for host in hosts {
-        let answer: Value = http.get(format!("http://{host}:8901/transaction/{signature}")).send()?.json()?;
+        let Ok(answer) = http
+            .get(format!("http://{host}:8901/transaction/{signature}"))
+            .send()
+            .and_then(|r| r.json::<Value>())
+        else {
+            println!("transaction on {host}: no JSON answer");
+            continue;
+        };
         let destination = answer
             .pointer("/transaction/message/instructions/0/parsed/info/destination")
             .and_then(Value::as_str);
