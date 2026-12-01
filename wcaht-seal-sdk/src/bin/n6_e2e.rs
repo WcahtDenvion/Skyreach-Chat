@@ -4,33 +4,38 @@
 //! released shares -> opens with his device seed. If the last line prints PASS, a message
 //! sent on one device will show up + open on the other.
 //!
-//!   cargo run -p wcaht-seal-sdk --bin wcaht-seal-n6-e2e -- [host]   (default 51.79.176.134 = N6)
+//!   cargo run -p wcaht-seal-sdk --bin wcaht-seal-n6-e2e
+//!
+//! Each run anchors one real batch root on WCAHT (0.001005 WCAHT from the batcher's account).
 
 use anyhow::{anyhow, Result};
 use seal_core::*;
 use seal_crypto as sc;
 use serde_json::{json, Value};
 
+/// The chat servers (relays, gateways, batchers): the two RPC servers since 2026-12, so chat
+/// traffic never runs on a validator. Same layout as the apps' `Server` settings.
+const CHAT_HOSTS: [&str; 2] = ["139.99.144.207", "51.89.43.171"]; // RPC1, RPC2
+/// Any 2 of these 3 gateways open a message; RPC1 runs two of them.
+const GATEWAYS: [&str; 3] = [
+    "http://139.99.144.207:9201",
+    "http://51.89.43.171:9201",
+    "http://139.99.144.207:9202",
+];
+/// WCAHT validators, read only for the anchor's balance and transaction (chain data).
+const CHAIN_HOSTS: [&str; 3] = ["139.99.150.23", "51.79.176.134", "51.79.162.80"];
+
 fn main() -> Result<()> {
-    // Replicated relays, one per node — ship the ciphertext to ALL, read from ALL (merge).
-    let relays = [
-        "http://139.99.150.23:9200".to_string(), // N5
-        "http://51.79.176.134:9200".to_string(), // N6
-        "http://51.79.162.80:9200".to_string(),  // N7
-    ];
-    // 3 INDEPENDENT gateways, one per node (t=2 of 3) — the shares physically live on 3 machines.
-    let gateways = [
-        "http://139.99.150.23:9201".to_string(), // N5
-        "http://51.79.176.134:9201".to_string(), // N6
-        "http://51.79.162.80:9201".to_string(),  // N7
-    ];
-    println!("relays + gateways: N5 + N6 + N7 (relay replicated, gateways t=2 of 3)");
+    // Replicated relays, one per chat server — ship the ciphertext to ALL, read from ALL (merge).
+    let relays: Vec<String> = CHAT_HOSTS.iter().map(|h| format!("http://{h}:9200")).collect();
+    let gateways: Vec<String> = GATEWAYS.iter().map(|g| g.to_string()).collect();
+    println!("relays on {CHAT_HOSTS:?}, gateways {GATEWAYS:?} (any 2 of 3)");
     let http = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()?;
 
     let text = "meet at the safehouse, 9pm";
-    println!("== two-device transfer test against the N5/N6/N7 seal cluster ==");
+    println!("== two-device transfer test against the live chat servers ==");
 
     // --- Bob: the recipient (his device seed opens; his device pub is the address) ---
     let bob = Identity::generate("Bob");
@@ -86,7 +91,7 @@ fn main() -> Result<()> {
         "signed_leaf": serde_json::to_value(&item.signed_leaf)?,
         "sender_id_pub": hex::encode(sender_id.public()),
     });
-    let hosts = ["139.99.150.23", "51.79.176.134", "51.79.162.80"];
+    let hosts = CHAT_HOSTS;
     let shard = batch_shard_for_seal_id(&item.signed_leaf.leaf.seal_id) as usize;
     let batcher = (0..hosts.len())
         .map(|i| format!("http://{}:{}", hosts[(shard + i) % hosts.len()], 9400 + shard))
@@ -113,7 +118,10 @@ fn main() -> Result<()> {
             .send()?;
         finalize_status.push(answer.status().as_u16());
     }
-    println!("shipped: ciphertext -> {relay_ok}/3 relays, 3 shares -> gateways (finalize answered {finalize_status:?})");
+    println!(
+        "shipped: ciphertext -> {relay_ok}/{} relays, 3 shares -> gateways (finalize answered {finalize_status:?})",
+        relays.len()
+    );
 
     // --- The chain: the batch root anchored, the proof for this leaf, the transaction that commits it ---
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
@@ -160,7 +168,7 @@ fn main() -> Result<()> {
     loop {
         on_chain = 0;
         lane_holders = 0;
-        for host in hosts {
+        for host in CHAIN_HOSTS {
             let Ok(answer) = http.get(format!("http://{host}:8901/balance/{root_address}")).send() else {
                 continue;
             };
@@ -178,7 +186,7 @@ fn main() -> Result<()> {
     println!("the root's address holds its anchor on {on_chain} of the {lane_holders} validator(s) holding its lane");
     let signature = proof.get("anchor_signature").and_then(Value::as_str).unwrap_or_default();
     let mut transaction_seen = None;
-    for host in hosts {
+    for host in CHAIN_HOSTS {
         let Ok(answer) = http
             .get(format!("http://{host}:8901/transaction/{signature}"))
             .send()

@@ -295,7 +295,7 @@ private class Store(ctx: Context) {
     }
 
     // backend host (relay + gateways + directory)
-    fun serverHost(): String = p.getString("server_host", Server.DEFAULT_HOST) ?: Server.DEFAULT_HOST
+    fun serverHost(): String = Server.effectiveHost(p.getString("server_host", Server.DEFAULT_HOST) ?: Server.DEFAULT_HOST)
     fun saveServerHost(h: String) = p.edit().putString("server_host", h.trim()).apply()
 
     // received messages, persisted + deduped per mailbox tag (all my inbound share my tag).
@@ -442,22 +442,41 @@ private fun loadContacts(store: Store): List<Contact> {
 }
 
 // ── Configurable backend: relay + 3 gateways + directory all live on ONE host. ──
-// Default = WCAHT node N6 (reachable from any device). Override it in Settings — e.g.
-// "10.0.2.2" for services on the emulator's own host machine. Only a hostname/IP: the
+// Default = the live backbone below (RPC1 is the "default host"). Override it in Settings —
+// e.g. "10.0.2.2" for services on the emulator's own host machine. Only a hostname/IP: the
 // ports are fixed. Nothing here is secret; the servers only ever see ciphertext + hashes.
 object Server {
-    const val DEFAULT_HOST = "51.79.176.134" // N6
+    const val DEFAULT_HOST = "139.99.144.207" // RPC1
+    /** Where the chat services ran before they moved off the validators (2026-12). A saved
+     *  Settings value equal to one of these means "the default", not a machine the user pinned,
+     *  so phones that saved the old default follow the move instead of losing their backend. */
+    private val LEGACY_DEFAULT_HOSTS = setOf("51.79.176.134", "139.99.150.23", "51.79.162.80")
     private const val BATCH_SHARD_BASE_PORT = 9400
     @Volatile var host: String = DEFAULT_HOST
-    // The seal backbone runs on all 3 nodes (N5, N6, N7) so no single node is a point of failure.
-    val nodeHosts = listOf("139.99.150.23", "51.79.176.134", "51.79.162.80")
+    // The chat backbone runs on the two RPC servers (RPC1, RPC2), not on validators, so a chat
+    // bug or traffic spike can never slow block production. Either server can be down and
+    // messages still send and deliver.
+    val nodeHosts = listOf("139.99.144.207", "51.89.43.171")
+    // 3 gateways (any 2 of 3 open a message) on two machines, so RPC1 holds two of them. The key
+    // shares are encrypted to the recipient's device: no gateway, and no machine holding two,
+    // can read a message. What two-on-one-machine weakens is only the release rule (RPC1 alone
+    // could release a timed message early), and opening needs RPC1 up.
+    private val gatewayEndpoints = listOf(
+        "http://139.99.144.207:9201",
+        "http://51.89.43.171:9201",
+        "http://139.99.144.207:9202",
+    )
 
     /** Dynamic consensus/RPC membership; Skyreach service roles stay separately controlled. */
     val rpcUrls: List<String> get() =
         if (pinned) listOf("http://$host:8901") else ValidatorDiscovery.rpcUrls
 
+    /** A saved host, with the pre-move defaults read as today's default. */
+    fun effectiveHost(saved: String): String =
+        if (saved.trim() in LEGACY_DEFAULT_HOSTS) DEFAULT_HOST else saved
+
     fun configure(context: Context, configuredHost: String) {
-        host = configuredHost
+        host = effectiveHost(configuredHost)
         ValidatorDiscovery.start(context)
     }
 
@@ -471,16 +490,15 @@ object Server {
         listOf("http://$host:9200")
     } else {
         // Prefer the configured/default service host for reads. Writes still visit every relay,
-        // but a media download should not wait on an unhealthy N5 before trying healthy N6.
+        // but a media download should not wait on an unhealthy relay before trying a healthy one.
         (listOf(host) + nodeHosts).distinct().map { "http://$it:9200" }
     }
 
-    // 3 INDEPENDENT gateways, one per node (t=2 of 3): no single machine holds all key shares,
-    // and any one gateway can be down and messages still open. Pinned to one host they sit on
-    // consecutive ports — convenient for a local stack, but NOT independent, so dev only.
+    // 3 gateways (t=2 of 3), see gatewayEndpoints. Pinned to one host they sit on consecutive
+    // ports — convenient for a local stack, but NOT independent, so dev only.
     val gateways: List<String> get() =
         if (pinned) listOf("http://$host:9201", "http://$host:9202", "http://$host:9203")
-        else nodeHosts.map { "http://$it:9201" }
+        else gatewayEndpoints
     // Replicated directories (gossip + persist server-side): register to ALL, look up on ANY.
     val directories: List<String> get() = nodeHosts.map { "http://$it:9988" }
     // Sixteen fixed message shards. The shard chooses a port; rotating the host order spreads

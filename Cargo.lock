@@ -1534,6 +1534,7 @@ dependencies = [
  "reqwest",
  "seal-core",
  "seal-crypto",
+ "serde",
  "serde_json",
  "tiny_http",
 ]

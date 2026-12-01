@@ -62,6 +62,84 @@ struct BatcherStore {
     last_anchor_error: Option<String>,
     /// Leaves refused because the queue was full. Refusing is deliberate — see MAX_PENDING.
     dropped_overflow: u64,
+    /// Where the queue and the proofs are saved (`WCAHT_BATCHER_DATA`, one folder per shard).
+    /// `None` keeps everything in memory only (tests). With it set, a restart re-queues every
+    /// accepted leaf that has no proof yet and keeps serving every proof already published.
+    data_dir: Option<std::path::PathBuf>,
+}
+
+/// Accepted leaves, one JSON `SignedLeaf` per line, appended before `/leaf` answers "queued".
+/// Rewritten down to the still-unanchored queue after each anchored batch and at start-up.
+const LEAVES_LOG: &str = "leaves.jsonl";
+/// Published proofs, one JSON `SealProof` per line, appended once a batch is final.
+const PROOFS_LOG: &str = "proofs.jsonl";
+
+impl BatcherStore {
+    /// Load the saved proofs, re-queue every saved leaf that has no proof (in arrival order, each
+    /// once), and rewrite the leaf log to exactly that queue.
+    fn load(dir: std::path::PathBuf) -> Self {
+        let mut store = BatcherStore {
+            data_dir: Some(dir.clone()),
+            ..BatcherStore::default()
+        };
+        for line in crate::durable::read_lines(&dir.join(PROOFS_LOG)) {
+            if let Ok(proof) = serde_json::from_str::<SealProof>(&line) {
+                store.proofs.insert(hex::encode(proof.seal_id), proof);
+            }
+        }
+        let mut queued = std::collections::HashSet::new();
+        for line in crate::durable::read_lines(&dir.join(LEAVES_LOG)) {
+            let Ok(leaf) = serde_json::from_str::<SignedLeaf>(&line) else { continue };
+            let sid = hex::encode(leaf.leaf.seal_id);
+            if store.proofs.contains_key(&sid) || !queued.insert(sid) {
+                continue;
+            }
+            let leaf_hash = leaf.leaf.leaf_hash();
+            store.pending.push(Pending { leaf, leaf_hash });
+        }
+        if let Err(e) = store.rewrite_leaf_log() {
+            eprintln!("batcher: could not compact {LEAVES_LOG}: {e}");
+        }
+        store
+    }
+
+    /// Save a newly accepted leaf. Called before the leaf is acknowledged.
+    fn save_leaf(&self, leaf: &SignedLeaf) -> Result<(), String> {
+        let Some(dir) = self.data_dir.as_deref() else { return Ok(()) };
+        let line = serde_json::to_string(leaf).map_err(|e| e.to_string())?;
+        crate::durable::append_line(&dir.join(LEAVES_LOG), &line).map_err(|e| e.to_string())
+    }
+
+    /// Replace the leaf log with the current queue (nothing in flight may be dropped: callers
+    /// run this only when no batch is between submission and its saved proofs).
+    fn rewrite_leaf_log(&self) -> std::io::Result<()> {
+        let Some(dir) = self.data_dir.as_deref() else { return Ok(()) };
+        let mut out = String::new();
+        for p in &self.pending {
+            if let Ok(line) = serde_json::to_string(&p.leaf) {
+                out.push_str(&line);
+                out.push('\n');
+            }
+        }
+        crate::durable::write_atomic(&dir.join(LEAVES_LOG), out.as_bytes())
+    }
+
+    /// Save newly published proofs. Returns false if any could not be saved.
+    fn save_proofs(&self, sids: &[String]) -> bool {
+        let Some(dir) = self.data_dir.as_deref() else { return true };
+        let mut ok = true;
+        for sid in sids {
+            let Some(proof) = self.proofs.get(sid) else { continue };
+            let saved = serde_json::to_string(proof)
+                .map_err(|e| e.to_string())
+                .and_then(|line| crate::durable::append_line(&dir.join(PROOFS_LOG), &line).map_err(|e| e.to_string()));
+            if let Err(e) = saved {
+                eprintln!("batcher: could not save the proof for {}: {e}", &sid[..12.min(sid.len())]);
+                ok = false;
+            }
+        }
+        ok
+    }
 }
 
 /// Warn well before anchoring becomes impossible. Default leaves ~200k anchors of headroom;
@@ -294,10 +372,12 @@ fn flush_batch(
 
     let n = batch.len();
     let mut s = store.lock().unwrap();
+    let mut published = Vec::with_capacity(n);
     for (i, p) in batch.iter().enumerate() {
         let Some(path) = seal_batch_proof(&leaf_hashes, i) else {
             continue;
         };
+        published.push(hex::encode(p.leaf.leaf.seal_id));
         s.proofs.insert(
             hex::encode(p.leaf.leaf.seal_id),
             SealProof {
@@ -312,6 +392,14 @@ fn flush_batch(
                 anchor_tx_hash: tx_hash.clone(),
             },
         );
+    }
+    // Save the proofs, then shrink the leaf log to what is still queued. If a proof could not be
+    // saved, keep the log as it is: after a restart those leaves are re-anchored (one extra
+    // anchor) instead of being left with neither a proof nor a queue entry.
+    if s.save_proofs(&published) {
+        if let Err(e) = s.rewrite_leaf_log() {
+            eprintln!("batcher: could not compact {LEAVES_LOG}: {e}");
+        }
     }
     s.batches += 1;
     s.anchored += n as u64;
@@ -334,7 +422,21 @@ fn flush_batch(
 pub fn serve_batcher(addr: &str) -> Result<()> {
     let shard_id = configured_shard()?;
     let server = tiny_http::Server::http(addr).map_err(|e| anyhow!("batcher bind {addr}: {e}"))?;
-    let store = Arc::new(Mutex::new(BatcherStore::default()));
+    // Queue + proofs live under WCAHT_BATCHER_DATA (default ./batcher-data), one folder per
+    // shard so sixteen shard batchers on one host never share a file.
+    let data_dir = std::path::PathBuf::from(
+        std::env::var("WCAHT_BATCHER_DATA").unwrap_or_else(|_| "batcher-data".to_string()),
+    )
+    .join(shard_id.map_or_else(|| "legacy".to_string(), |n| format!("shard-{n}")));
+    std::fs::create_dir_all(&data_dir).map_err(|e| anyhow!("batcher data dir {}: {e}", data_dir.display()))?;
+    let loaded = BatcherStore::load(data_dir.clone());
+    println!(
+        "batcher: reloaded {} proof(s) and re-queued {} leaf/leaves from {}",
+        loaded.proofs.len(),
+        loaded.pending.len(),
+        data_dir.display()
+    );
+    let store = Arc::new(Mutex::new(loaded));
 
     let rpc = crate::WcahtRpcPool::from_env().map(Arc::new);
     let signer = std::env::var("WCAHT_BATCHER_SEED")
@@ -458,6 +560,11 @@ pub fn serve_batcher(addr: &str) -> Result<()> {
                                     // OOM; the message itself still gets delivered unbatched.
                                     s.dropped_overflow += 1;
                                     (503, err_json("batcher backlog full — leaf not queued"))
+                                } else if let Err(e) = s.save_leaf(&leaf) {
+                                    // Never acknowledge a leaf a restart would lose. The apps
+                                    // move on to the next batcher in their list.
+                                    eprintln!("batcher: could not save leaf {}: {e}", &seal_id[..12]);
+                                    (503, err_json("batcher could not save the leaf — try another batcher"))
                                 } else {
                                     s.pending.push(Pending { leaf, leaf_hash });
                                     (
@@ -692,5 +799,71 @@ mod tests {
         }
         // 9 messages, one root — that is the whole point
         assert_eq!(hashes.len(), 9);
+    }
+
+    fn proof_for(leaf: &SignedLeaf) -> SealProof {
+        let h = leaf.leaf.leaf_hash();
+        SealProof {
+            seal_id: leaf.leaf.seal_id,
+            leaf_hash: h,
+            merkle_path: Vec::new(),
+            leaf_index: 0,
+            leaf_count: 1,
+            seal_root: seal_batch_root(&[h]),
+            finalized_slot: 42,
+            anchor_signature: "sig".into(),
+            anchor_tx_hash: "hash".into(),
+        }
+    }
+
+    /// A restart re-queues every acknowledged leaf that has no proof, keeps serving every proof
+    /// already published, and queues nothing twice.
+    #[test]
+    fn a_restart_keeps_the_queue_and_the_published_proofs() {
+        let dir = crate::durable::test_dir("batcher-restart");
+        let (a, _) = a_leaf();
+        let (b, _) = a_leaf();
+        let (c, _) = a_leaf();
+        {
+            let mut s = BatcherStore::load(dir.clone());
+            for leaf in [&a, &b, &c, &b] {
+                s.save_leaf(leaf).unwrap(); // `b` twice: a client retry
+            }
+            // `a` was anchored before the restart
+            let sid_a = hex::encode(a.leaf.seal_id);
+            s.proofs.insert(sid_a.clone(), proof_for(&a));
+            assert!(s.save_proofs(&[sid_a]));
+        } // the old process is gone
+
+        let s = BatcherStore::load(dir.clone());
+        let queued: Vec<[u8; 32]> = s.pending.iter().map(|p| p.leaf.leaf.seal_id).collect();
+        assert_eq!(queued, vec![b.leaf.seal_id, c.leaf.seal_id], "in order, once each, without the anchored one");
+        assert_eq!(s.pending[0].leaf_hash, b.leaf.leaf_hash());
+        let proof = &s.proofs[&hex::encode(a.leaf.seal_id)];
+        assert_eq!(proof.finalized_slot, 42);
+        // the start-up compaction left exactly the queue in the log
+        assert_eq!(crate::durable::read_lines(&dir.join(LEAVES_LOG)).len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// After a batch's proofs are saved, the leaf log shrinks to the leaves still waiting.
+    #[test]
+    fn an_anchored_batch_leaves_only_the_waiting_leaves_in_the_log() {
+        let dir = crate::durable::test_dir("batcher-compact");
+        let (a, _) = a_leaf();
+        let (b, _) = a_leaf();
+        let mut s = BatcherStore::load(dir.clone());
+        s.save_leaf(&a).unwrap();
+        s.save_leaf(&b).unwrap();
+        // `a` went out in a batch and was anchored; `b` arrived meanwhile and still waits
+        s.pending.push(Pending { leaf_hash: b.leaf.leaf_hash(), leaf: b.clone() });
+        let sid_a = hex::encode(a.leaf.seal_id);
+        s.proofs.insert(sid_a.clone(), proof_for(&a));
+        assert!(s.save_proofs(&[sid_a]));
+        s.rewrite_leaf_log().unwrap();
+        let lines = crate::durable::read_lines(&dir.join(LEAVES_LOG));
+        assert_eq!(lines.len(), 1);
+        assert_eq!(serde_json::from_str::<SignedLeaf>(&lines[0]).unwrap().leaf.seal_id, b.leaf.seal_id);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

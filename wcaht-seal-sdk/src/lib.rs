@@ -22,6 +22,7 @@ use serde_json::{json, Value};
 
 pub mod batcher;
 pub mod directory;
+pub mod durable;
 pub mod gateway_service;
 pub mod relay;
 pub mod stats;

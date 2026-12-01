@@ -280,14 +280,21 @@ func qrImage(_ text: String) -> Image? {
 }
 
 // ── Configurable backend: relay + 3 gateways + directory all live on ONE host. ──
-// Default = WCAHT node N6 (reachable from any device). Override it in Settings — e.g.
+// Default = the live backbone (RPC1 is the "default host"). Override it in Settings — e.g.
 // "127.0.0.1" for services on the simulator's own Mac. Only a hostname/IP; ports are fixed.
 // The servers only ever see ciphertext + hashes, never keys or plaintext.
 // (http needs an NSAppTransportSecurity / NSAllowsLocalNetworking exception in Info.plist.)
 enum Server {
-    static let defaultHost = "51.79.176.134" // N6
+    static let defaultHost = "139.99.144.207" // RPC1
+    /// Where the chat services ran before they moved off the validators (2026-12). A saved
+    /// Settings value equal to one of these means "the default", not a machine the user pinned,
+    /// so phones that saved the old default follow the move instead of losing their backend.
+    static let legacyDefaultHosts: Set<String> = ["51.79.176.134", "139.99.150.23", "51.79.162.80"]
     static var host: String {
-        get { UserDefaults.standard.string(forKey: "server_host") ?? defaultHost }
+        get {
+            let saved = UserDefaults.standard.string(forKey: "server_host") ?? defaultHost
+            return legacyDefaultHosts.contains(saved.trimmingCharacters(in: .whitespaces)) ? defaultHost : saved
+        }
         set { UserDefaults.standard.set(newValue.trimmingCharacters(in: .whitespaces), forKey: "server_host") }
     }
 }
@@ -448,8 +455,19 @@ func directoryPublish(_ phone: String, _ card: String) async -> Bool {
     return ok
 }
 
-// The seal backbone runs on all 3 nodes (N5, N6, N7) so no single node is a point of failure.
-let nodeHosts = ["139.99.150.23", "51.79.176.134", "51.79.162.80"]
+// The chat backbone runs on the two RPC servers (RPC1, RPC2), not on validators, so a chat bug
+// or traffic spike can never slow block production. Either server can be down and messages
+// still send and deliver.
+let nodeHosts = ["139.99.144.207", "51.89.43.171"]
+// 3 gateways (any 2 of 3 open a message) on two machines, so RPC1 holds two of them. The key
+// shares are encrypted to the recipient's device: no gateway, and no machine holding two, can
+// read a message. What two-on-one-machine weakens is only the release rule (RPC1 alone could
+// release a timed message early), and opening needs RPC1 up.
+private let gatewayEndpoints = [
+    "http://139.99.144.207:9201",
+    "http://51.89.43.171:9201",
+    "http://139.99.144.207:9202",
+]
 /// True when Settings points us at one specific machine instead of the live backbone.
 private var serverPinned: Bool { !Server.host.isEmpty && Server.host != Server.defaultHost }
 
@@ -457,13 +475,12 @@ private var serverPinned: Bool { !Server.host.isEmpty && Server.host != Server.d
 // node outage as long as one relay that got the message is up.
 // Pinned to one host (dev/self-host), everything runs on that machine instead.
 var relayURLs: [String] { serverPinned ? ["http://\(Server.host):9200"] : nodeHosts.map { "http://\($0):9200" } }
-// 3 INDEPENDENT gateways, one per node (t=2 of 3): no single machine holds all key shares,
-// and any one gateway can be down and messages still open. Pinned to one host they sit on
-// consecutive ports — convenient for a local stack, but NOT independent, so dev only.
+// 3 gateways (t=2 of 3), see gatewayEndpoints. Pinned to one host they sit on consecutive
+// ports — convenient for a local stack, but NOT independent, so dev only.
 var gatewayURLs: [String] {
     serverPinned
         ? ["http://\(Server.host):9201", "http://\(Server.host):9202", "http://\(Server.host):9203"]
-        : nodeHosts.map { "http://\($0):9201" }
+        : gatewayEndpoints
 }
 
 // ───────────────────────── media blob transport ─────────────────────────────

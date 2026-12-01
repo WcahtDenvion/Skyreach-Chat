@@ -9,6 +9,7 @@ description = "Real WCAHT integration: read live finality + anchor seals as nati
 seal-core = { path = "../seal-core" }
 seal-crypto = { path = "../seal-crypto" }
 anyhow = "1"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.11", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 ed25519-dalek = "2"

@@ -39,6 +39,122 @@ struct GwStore {
     /// seal_id hex -> (anchor tx signature, slot). Served so a recipient can fetch the anchor
     /// and verify it against its OWN leaf, rather than taking this gateway's word for anything.
     anchors: HashMap<String, (String, u64)>,
+    /// Where held seals are saved (`WCAHT_GATEWAY_DATA`). `None` keeps everything in memory only
+    /// (tests, demos). With it set, a restart or host reboot no longer loses unopened messages,
+    /// and a seal's timelock window survives too, so a restart cannot release a share early.
+    data_dir: Option<std::path::PathBuf>,
+}
+
+/// Everything a gateway knows about one seal, as saved on disk (`seals/<ab>/<seal_id>.json`).
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct SealRecord {
+    shares: Vec<KeyShareEnvelope>,
+    #[serde(default)]
+    finalised: bool,
+    #[serde(default)]
+    chain_verified: bool,
+    #[serde(default)]
+    window: Option<(i64, i64)>,
+    #[serde(default)]
+    floor: Option<u64>,
+    #[serde(default)]
+    anchor: Option<(String, u64)>,
+}
+
+impl GwStore {
+    fn record_path(dir: &std::path::Path, sid: &str) -> std::path::PathBuf {
+        dir.join("seals").join(&sid[..2]).join(format!("{sid}.json"))
+    }
+
+    /// Save this seal's current state, or delete its file once no share is held any more.
+    ///
+    /// Only seals with held shares are kept on disk: a window or floor for a seal with no share
+    /// can never release anything, and keeping it would let anyone grow the disk with
+    /// self-signed leaves for made-up seal ids. Deleting the file when the shares go is also what
+    /// makes self-destruct real on disk, not just in memory.
+    fn persist(&self, sid: &str) {
+        let Some(dir) = self.data_dir.as_deref() else { return };
+        if !crate::durable::valid_seal_id_hex(sid) {
+            return;
+        }
+        let path = Self::record_path(dir, sid);
+        let shares = self.shares.get(sid).cloned().unwrap_or_default();
+        let result = if shares.is_empty() {
+            crate::durable::remove_if_exists(&path)
+        } else {
+            let record = SealRecord {
+                shares,
+                finalised: self.finalised.contains(sid),
+                chain_verified: self.chain_verified.contains(sid),
+                window: self.windows.get(sid).copied(),
+                floor: self.floors.get(sid).copied(),
+                anchor: self.anchors.get(sid).cloned(),
+            };
+            match serde_json::to_vec(&record) {
+                Ok(bytes) => crate::durable::write_atomic(&path, &bytes),
+                Err(e) => Err(std::io::Error::new(std::io::ErrorKind::Other, e)),
+            }
+        };
+        if let Err(e) = result {
+            eprintln!("gateway: could not save seal {}: {e}", &sid[..12]);
+        }
+    }
+
+    /// Load every saved seal from `dir`. Unreadable or foreign files are skipped and reported.
+    fn load(dir: std::path::PathBuf) -> Self {
+        let mut store = GwStore {
+            data_dir: Some(dir.clone()),
+            ..GwStore::default()
+        };
+        let Ok(buckets) = std::fs::read_dir(dir.join("seals")) else {
+            return store;
+        };
+        for bucket in buckets.flatten() {
+            let Ok(files) = std::fs::read_dir(bucket.path()) else { continue };
+            for file in files.flatten() {
+                let path = file.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                let Some(sid) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else {
+                    continue;
+                };
+                if !crate::durable::valid_seal_id_hex(&sid) {
+                    continue;
+                }
+                let record: SealRecord = match std::fs::read(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
+                {
+                    Ok(record) => record,
+                    Err(e) => {
+                        eprintln!("gateway: skipping unreadable seal file {}: {e}", path.display());
+                        continue;
+                    }
+                };
+                if record.shares.is_empty() {
+                    continue;
+                }
+                if record.finalised {
+                    store.finalised.insert(sid.clone());
+                }
+                if record.chain_verified {
+                    store.chain_verified.insert(sid.clone());
+                }
+                if let Some(w) = record.window {
+                    store.windows.insert(sid.clone(), w);
+                }
+                if let Some(f) = record.floor {
+                    store.floors.insert(sid.clone(), f);
+                }
+                if let Some(a) = record.anchor {
+                    store.anchors.insert(sid.clone(), a);
+                }
+                store.shares.insert(sid, record.shares);
+            }
+        }
+        store
+    }
 }
 
 /// Extract a timelock window from a `{signed_leaf, sender_id_pub}` body, but only if the leaf
@@ -303,7 +419,19 @@ fn now_unix() -> i64 {
 /// Run a gateway (blocking) on `addr`, e.g. `"0.0.0.0:9101"`.
 pub fn serve_gateway(addr: &str) -> Result<()> {
     let server = tiny_http::Server::http(addr).map_err(|e| anyhow!("gateway bind {addr}: {e}"))?;
-    let store = Arc::new(Mutex::new(GwStore::default()));
+    // Held seals are saved under WCAHT_GATEWAY_DATA (default ./gateway-data) and reloaded here,
+    // so a restart keeps every unopened message openable and every timelock window in force.
+    let data_dir = std::path::PathBuf::from(
+        std::env::var("WCAHT_GATEWAY_DATA").unwrap_or_else(|_| "gateway-data".to_string()),
+    );
+    std::fs::create_dir_all(&data_dir).map_err(|e| anyhow!("gateway data dir {}: {e}", data_dir.display()))?;
+    let loaded = GwStore::load(data_dir.clone());
+    println!(
+        "gateway: {} held seal(s) reloaded from {}",
+        loaded.shares.len(),
+        data_dir.display()
+    );
+    let store = Arc::new(Mutex::new(loaded));
     // In strict production mode the gateway obtains the per-message proof from the batcher,
     // verifies the Merkle path, and independently resolves its native anchor transaction.
     let rpc_urls = std::env::var("WCAHT_RPC_URLS")
@@ -379,12 +507,26 @@ pub fn serve_gateway(addr: &str) -> Result<()> {
                     match serde_json::from_str::<KeyShareEnvelope>(&buf) {
                         Ok(env) => {
                             let sid = hex::encode(env.seal_id);
-                            store.lock().unwrap().shares.entry(sid).or_default().push(env);
+                            let mut s = store.lock().unwrap();
+                            s.shares.entry(sid.clone()).or_default().push(env);
+                            s.persist(&sid);
                             (200, r#"{"status":"held"}"#.to_string())
                         }
                         Err(e) => (400, err_json(&format!("bad share: {e}"))),
                     }
                 }
+            }
+            (tiny_http::Method::Post, path)
+                if path.starts_with("/finalize/")
+                    && !crate::durable::valid_seal_id_hex(&path["/finalize/".len()..]) =>
+            {
+                (400, err_json("seal id must be 64 hex characters"))
+            }
+            (tiny_http::Method::Get, path)
+                if path.starts_with("/release/")
+                    && !crate::durable::valid_seal_id_hex(&path["/release/".len()..]) =>
+            {
+                (400, err_json("seal id must be 64 hex characters"))
             }
             (tiny_http::Method::Post, path) if path.starts_with("/finalize/") => {
                 let sid = path["/finalize/".len()..].to_string();
@@ -406,7 +548,7 @@ pub fn serve_gateway(addr: &str) -> Result<()> {
                         Err(e) => rejected = Some(e),
                     }
                 }
-                if let Some(e) = rejected {
+                let response = if let Some(e) = rejected {
                     (400, err_json(&e))
                 } else {
                     {
@@ -453,7 +595,9 @@ pub fn serve_gateway(addr: &str) -> Result<()> {
                             (425, err_json("chain has not finalised this seal"))
                         }
                     }
-                }
+                };
+                store.lock().unwrap().persist(&sid);
+                response
             }
             (tiny_http::Method::Get, path) if path.starts_with("/release/") => {
                 let sid = &path["/release/".len()..];
@@ -492,7 +636,7 @@ pub fn serve_gateway(addr: &str) -> Result<()> {
                 } else {
                     s.finalised.contains(sid)
                 };
-                if let Some(e) = chain_error {
+                let response = if let Some(e) = chain_error {
                     (425, err_json(&format!("not finalised on WCAHT: {e}")))
                 } else if !release_authorized {
                     (425, err_json("not finalised — no early release")) // 425 Too Early
@@ -513,7 +657,10 @@ pub fn serve_gateway(addr: &str) -> Result<()> {
                 } else {
                     let shares = s.shares.get(sid).cloned().unwrap_or_default();
                     (200, serde_json::to_string(&shares).unwrap_or_else(|_| "[]".into()))
-                }
+                };
+                // Saves a newly verified anchor, or deletes the file after a self-destruct.
+                s.persist(sid);
+                response
             }
             (tiny_http::Method::Get, path) if path.starts_with("/anchor/") => {
                 let sid = &path["/anchor/".len()..];
@@ -739,5 +886,68 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("signature"));
+    }
+
+    /// A restart must not lose an unopened message, nor forget its timelock window (a gateway
+    /// that forgot the window would release a "opens later" message early).
+    #[test]
+    fn a_restart_keeps_held_shares_their_window_and_their_proof() {
+        let dir = crate::durable::test_dir("gw-restart");
+        let (item, _) = signed_item(1_900_000_000, 1_950_000_000);
+        let sid = hex::encode(item.seal_id);
+        {
+            let mut s = GwStore::load(dir.clone());
+            s.shares.entry(sid.clone()).or_default().push(item.share_envelopes[0].clone());
+            s.windows.insert(sid.clone(), (1_900_000_000, 1_950_000_000));
+            s.floors.insert(sid.clone(), 1234);
+            s.chain_verified.insert(sid.clone());
+            s.finalised.insert(sid.clone());
+            s.anchors.insert(sid.clone(), ("sig".into(), 99));
+            s.persist(&sid);
+        } // the old process is gone
+
+        let s = GwStore::load(dir.clone());
+        assert_eq!(s.shares.get(&sid).map(Vec::len), Some(1));
+        assert_eq!(s.shares[&sid][0].share_commitment, item.share_envelopes[0].share_commitment);
+        assert_eq!(s.windows.get(&sid), Some(&(1_900_000_000, 1_950_000_000)));
+        assert_eq!(s.floors.get(&sid), Some(&1234));
+        assert!(s.chain_verified.contains(&sid) && s.finalised.contains(&sid));
+        assert_eq!(s.anchors.get(&sid), Some(&("sig".to_string(), 99)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Self-destruct removes the share from disk too, and a seal with no share leaves no file.
+    #[test]
+    fn a_destroyed_or_empty_seal_leaves_nothing_on_disk() {
+        let dir = crate::durable::test_dir("gw-destroy");
+        let (item, _) = signed_item(0, 1_950_000_000);
+        let sid = hex::encode(item.seal_id);
+        let path = GwStore::record_path(&dir, &sid);
+
+        let mut s = GwStore::load(dir.clone());
+        s.windows.insert(sid.clone(), (0, 1_950_000_000));
+        s.persist(&sid);
+        assert!(!path.exists(), "a window without a share is not worth a file");
+
+        s.shares.entry(sid.clone()).or_default().push(item.share_envelopes[1].clone());
+        s.persist(&sid);
+        assert!(path.exists());
+
+        s.shares.remove(&sid); // what /release does once destroy_at has passed
+        s.persist(&sid);
+        assert!(!path.exists(), "the destroyed share must be gone from disk");
+        assert!(GwStore::load(dir.clone()).shares.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Without a data dir (tests, demos) nothing touches the filesystem.
+    #[test]
+    fn a_store_without_a_data_dir_stays_in_memory() {
+        let (item, _) = signed_item(0, 0);
+        let sid = hex::encode(item.seal_id);
+        let mut s = GwStore::default();
+        s.shares.entry(sid.clone()).or_default().push(item.share_envelopes[2].clone());
+        s.persist(&sid); // must be a no-op, not a panic
+        assert!(s.data_dir.is_none());
     }
 }
