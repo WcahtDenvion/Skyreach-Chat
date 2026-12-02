@@ -522,14 +522,17 @@ func finalizeWindow(_ bundle: [String: Any]?) -> String {
 /// time. Done one after another (as before) a send cost about ten WAN round trips, several of
 /// them to the far server, before the message was fully out.
 @discardableResult
-func shipSeal(_ ship: [String: Any]) async -> Bool {
+func shipSeal(_ ship: [String: Any], leafQueued: Bool = false) async -> Bool {
     let tag = ship["mailbox_tag"] as? String ?? ""
     let sealId = ship["seal_id"] as? String ?? ""
     let bundle = ship["bundle"] as? [String: Any]
+    // sealed while typing: its batch proof may already be here (see CarriedProofs)
+    let carried = CarriedProofs.take(sealId).flatMap { (try? JSONSerialization.jsonObject(with: Data($0.utf8))) }
     // carry seal_id alongside the ciphertext so the recipient (who has neither) can collect shares.
     let itemJSON: String? = ship["bundle"]
         .flatMap { b -> Data? in
-            let item: [String: Any] = ["seal_id": sealId, "bundle": b]
+            var item: [String: Any] = ["seal_id": sealId, "bundle": b]
+            if let carried { item["anchor_proof"] = carried }
             return try? JSONSerialization.data(withJSONObject: item)
         }
         .flatMap { String(data: $0, encoding: .utf8) }
@@ -546,7 +549,8 @@ func shipSeal(_ ship: [String: Any]) async -> Bool {
     // Submit once to the canonical batcher. Later entries are failovers, not extra anchors.
     // Started first: the anchor (what the recipient waits for) cannot begin before the leaf.
     // (An empty bundle has no signed leaf, which submitLeafForBatching answers with false.)
-    async let batchAccepted: Bool = submitLeafForBatching(sealId, bundle ?? [:])
+    // A message sealed while its text was being typed (PreSeal) handed its leaf over then.
+    async let batchAccepted: Bool = queueLeafUnlessAlready(leafQueued, sealId, bundle ?? [:])
     // replicate to every relay so any one of them can serve the recipient.
     async let relayOk: Bool = withTaskGroup(of: Bool.self) { group in
         guard let s = itemJSON else { return false }
@@ -575,6 +579,10 @@ func shipSeal(_ ship: [String: Any]) async -> Bool {
     let threshold = max(1, leaf?["threshold_t"] as? Int ?? 2)
     let (b, r, d) = await (batchAccepted, relayOk, depositedShares)
     return r && b && d >= threshold
+}
+private func queueLeafUnlessAlready(_ queued: Bool, _ sealId: String, _ bundle: [String: Any]) async -> Bool {
+    if queued { return true }
+    return await submitLeafForBatching(sealId, bundle)
 }
 // ───────────────────────────── media send / receive ─────────────────────────
 //
@@ -719,33 +727,10 @@ func receiveMedia(_ deviceSeed: String, _ sealId: String, _ bundle: String, _ sh
     return (out.path, mime, info["caption"] as? String ?? "")
 }
 
-/// Fetch every {seal_id, bundle} item for a mailbox tag from ALL relays, merged + deduped by
-/// seal_id — the recipient finds its messages on whichever relay(s) happen to be up.
-func fetchInboxAll(_ tag: String) async -> [[String: Any]] {
-    var byId = [String: [String: Any]]()
-    var order = [String]()
-    // Replicas are independent: ask them all at once, so a poll costs one round trip to the
-    // slowest relay instead of the sum of all of them. Merge in the configured relay order.
-    let relays = relayURLs
-    let bodies: [Int: String] = await withTaskGroup(of: (Int, String?).self) { group in
-        for (i, r) in relays.enumerated() {
-            group.addTask {
-                let body = await httpGet("\(r)/inbox/\(tag)")
-                return (i, body)
-            }
-        }
-        var out = [Int: String]()
-        for await (i, body) in group { if let body { out[i] = body } }
-        return out
-    }
-    for i in relays.indices {
-        guard let body = bodies[i],
-              let arr = (try? JSONSerialization.jsonObject(with: Data(body.utf8))) as? [[String: Any]] else { continue }
-        for o in arr {
-            if let id = o["seal_id"] as? String, !id.isEmpty, byId[id] == nil { byId[id] = o; order.append(id) }
-        }
-    }
-    return order.compactMap { byId[$0] }
+/// Every {seal_id, bundle} item for my mailbox, merged + deduped by seal_id across the relays.
+/// Only what is new is downloaded (see InboxSync in FastText.swift); typing notes ride along.
+func fetchInboxAll(_ tag: String, _ myDevicePub: String) async -> [[String: Any]] {
+    await InboxSync.shared.fetch(tag, myDevicePub)
 }
 /// The chain's current finalised slot, read from a WCAHT node's /health. Sealing uses it to
 /// put a chain-time floor in the leaf. 0 means "couldn't reach a node" — the seal still carries
@@ -765,15 +750,15 @@ func finalizedSlot() async -> Int64 {
 /// Fetches the message's Merkle proof from a batcher and the named transaction from a WCAHT
 /// node, then verifies leaf -> proof -> batch root -> transaction in Rust. A batch transaction
 /// commits the root, not the individual leaf hash. 0 = not provable yet; -1 = contradictory.
-func verifiedAnchorSlot(_ sealId: String, _ bundle: String) async -> Int64 {
-    let permanentReasons: Set<String> = [
-        "proof is for a different leaf",
-        "proof/leaf seal_id mismatch",
-        "proof does not reconstruct the root",
-        "anchor transaction does not match proof signature",
-        "anchor commits a different batch root",
-        "proof slot does not match anchor transaction",
-    ]
+func verifiedAnchorSlot(_ sealId: String, _ bundle: String, carried: String? = nil) async -> Int64 {
+    // The sender's app fetched the batch proof while the user was still reading over the message
+    // and sent it along (see CarriedProofs). It proves nothing by itself: it is checked against
+    // the chain exactly like a proof from a batcher, and only saves asking a batcher that may sit
+    // on the other side of the world. A carried proof that does not check out is ignored.
+    if let carried {
+        let slot = await checkProof(bundle, carried)
+        if slot > 0 { return slot }
+    }
     // A proof may live on whichever shard host accepted the submission. Ask them all at once and
     // check each proof AS IT ARRIVES: it normally sits on one host, and waiting on the other
     // (possibly far) host first only added delay.
@@ -789,9 +774,27 @@ func verifiedAnchorSlot(_ sealId: String, _ bundle: String) async -> Int64 {
         cont.onTermination = { _ in task.cancel() }
     }
     for await answer in proofStream {
-        guard let proofJson = answer,
-              let proof = (try? JSONSerialization.jsonObject(with: Data(proofJson.utf8))) as? [String: Any],
-              let sig = proof["anchor_signature"] as? String, !sig.isEmpty else { continue }
+        guard let proofJson = answer else { continue }
+        let slot = await checkProof(bundle, proofJson)
+        if slot != 0 { return slot }
+    }
+    return 0
+}
+
+/// Check one batch proof against the chain: the anchor slot, 0 = not verifiable (yet), or -1 = a
+/// contradictory proof/transaction that must never be opened.
+func checkProof(_ bundle: String, _ proofJson: String) async -> Int64 {
+    let permanentReasons: Set<String> = [
+        "proof is for a different leaf",
+        "proof/leaf seal_id mismatch",
+        "proof does not reconstruct the root",
+        "anchor transaction does not match proof signature",
+        "anchor commits a different batch root",
+        "proof slot does not match anchor transaction",
+    ]
+    do {
+        guard let proof = (try? JSONSerialization.jsonObject(with: Data(proofJson.utf8))) as? [String: Any],
+              let sig = proof["anchor_signature"] as? String, !sig.isEmpty else { return 0 }
         for rpc in await chainRPCURLs() {
             // the transaction and the node's finality are independent reads: one round trip
             async let txRequest = httpGet("\(rpc)/transaction/\(sig)")
@@ -822,9 +825,11 @@ func submitLeafForBatching(_ sealId: String, _ bundle: [String: Any]) async -> B
     guard let d = try? JSONSerialization.data(withJSONObject: payload),
           let s = String(data: d, encoding: .utf8) else { return false }
     for b in batcherURLs(for: sealId) {
-        // /leaf can queue while anchoring is degraded; /health decides whether to fail over.
-        guard await httpGet("\(b)/health") != nil else { continue }
+        // /leaf can queue while anchoring is degraded; /health decides whether to fail over
+        // (checked ahead of time for a staged send, see batcherReady in FastText.swift).
+        guard await batcherReady(b) else { continue }
         if (200..<300).contains(await httpPost("\(b)/leaf", s)) { return true }
+        BatcherReady.forget(b)
     }
     return false
 }
@@ -990,7 +995,7 @@ struct ContentView: View {
         for o in Store.inbox(tag) { if let id = o["id"] as? String { seenGlobal.insert(id) } }
         while !Task.isCancelled {
             let deviceSeed = identity["device_seed"] as? String ?? ""
-            for item in await fetchInboxAll(tag) {
+            for item in await fetchInboxAll(tag, identity["device_pub"] as? String ?? "") {
                 // "A video is on its way": start pulling its locked pieces down now.
                 if item["prefetch"] != nil {
                     Prefetch.consider(item, myDevicePub: identity["device_pub"] as? String ?? "",
@@ -1641,6 +1646,14 @@ struct ConversationView: View {
     @State private var discardRecording = false
     /// Sends in progress from contacts (their pieces landing here), for the header line.
     @ObservedObject private var prefetchState = PrefetchState.shared
+    // ── Send while you type (FastText.swift) ──
+    @ObservedObject private var typingState = TypingState.shared
+    @State private var preseal = PreSeal()
+    @State private var presealTask: Task<Void, Never>?
+    @State private var typingNoteAt = Date.distantPast
+    /// Seals whose anchor is not provable yet and that were already in the mailbox at startup
+    /// (say, one whose anchor never landed): retried with a growing pause, not on every poll.
+    @State private var anchorRetry: [String: (attempts: Int, at: Date)] = [:]
     /// Wall-clock seconds, ticking once a second: drives reveal countdowns and destroy deadlines.
     @State private var nowSecs: Int64 = Int64(Date().timeIntervalSince1970)
     private let tick = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
@@ -1658,6 +1671,8 @@ struct ConversationView: View {
                     // Send-before-Send, receiving end: their video is already landing here.
                     if let coming = prefetchState.incoming[chat.identityPub] {
                         Text("Sending you something · \(mbLabel(coming)) here").font(.system(size: 12)).foregroundColor(.dvGreen)
+                    } else if typingState.isTyping(chat.identityPub, at: Date(timeIntervalSince1970: TimeInterval(nowSecs))) {
+                        Text("typing…").font(.system(size: 12)).foregroundColor(.dvGreen)
                     } else {
                         Text("Online").font(.system(size: 12)).foregroundColor(.dvGreen)
                     }
@@ -1705,6 +1720,7 @@ struct ConversationView: View {
         // Load the picked item's raw bytes and seal them. Videos come back as a movie
         // transferable; images as Data.
         .onReceive(tick) { _ in nowSecs = Int64(Date().timeIntervalSince1970) }
+        .onChange(of: draft) { _, value in draftChanged(value) }
         .onChange(of: pickedItem) { _, item in
             guard let item else { return }
             Task {
@@ -1727,6 +1743,8 @@ struct ConversationView: View {
         }
         // Leaving the chat abandons whatever was staged but never sent.
         .onDisappear {
+            presealTask?.cancel()
+            preseal.reset()
             if let p = pendingPre { Task { await p.cancel() } }
             if let p = recordingPre { Task { await p.cancel() } }
             pendingPre = nil
@@ -1770,9 +1788,10 @@ struct ConversationView: View {
                         ))
                     }
                 }
+                // every 1.5 s, every 0.4 s while the other person is typing to us
                 while !Task.isCancelled {
                     await poll()
-                    try? await Task.sleep(nanoseconds: CONVERSATION_POLL_NANOS)
+                    try? await Task.sleep(nanoseconds: typingState.isHot(chat.identityPub) ? HOT_POLL_NANOS : CONVERSATION_POLL_NANOS)
                 }
             } else if messages.isEmpty {
                 messages = seedThread()
@@ -1914,7 +1933,7 @@ struct ConversationView: View {
         guard real, !myTag.isEmpty, !polling else { return }
         polling = true
         defer { polling = false }
-        let inbox = await fetchInboxAll(myTag)
+        let inbox = await fetchInboxAll(myTag, myDevicePub)
         // (The chain slot used to be read once per pass and handed to the open calls. It is no
         // longer passed — a slot behind the seal's finality floor made the open fail outright,
         // see the note below — so the read is dropped rather than left as dead work.)
@@ -1930,9 +1949,22 @@ struct ConversationView: View {
                   let bd = try? JSONSerialization.data(withJSONObject: bundle),
                   let bundleStr = String(data: bd, encoding: .utf8) else { continue }
             let sender = (item["bundle"] as? [String: Any])?["sender_id_pub"] as? String ?? ""
-            let anchorSlot = await verifiedAnchorSlot(sealId, bundleStr)
+            if let r = anchorRetry[sealId], Date() < r.at { continue }
+            let carried = item["anchor_proof"].flatMap { try? JSONSerialization.data(withJSONObject: $0) }
+                .flatMap { String(data: $0, encoding: .utf8) }
+            let anchorSlot = await verifiedAnchorSlot(sealId, bundleStr, carried: carried)
             if anchorSlot < 0 { seen.insert(sealId); continue }
-            if anchorSlot == 0 { continue } // proof/transaction still pending; retry next pass
+            if anchorSlot == 0 {
+                // proof/transaction still pending. A message that just arrived is retried on the
+                // next pass; one that was already here at startup backs off (3 s … 30 s).
+                if !InboxSync.shared.arrivedWithin(sealId, 60) {
+                    let n = (anchorRetry[sealId]?.attempts ?? 0) + 1
+                    let pause = min(30.0, 3.0 * pow(2.0, Double(min(4, max(0, n - 3)))))
+                    anchorRetry[sealId] = (n, Date().addingTimeInterval(pause))
+                }
+                continue
+            }
+            anchorRetry[sealId] = nil
             let shares = await collectShares(sealId, bundle: item["bundle"] as? [String: Any])
 
             // Media arrives as a manifest, not as bytes: open the manifest, pull the chunks
@@ -1959,6 +1991,7 @@ struct ConversationView: View {
                 }
                 if let got = await receiveMedia(myDeviceSeed, sealId, bundleStr, shares, 0) {
                     seen.insert(sealId)
+                    typingState.stop(sender)
                     let label = got.2.isEmpty ? (got.1.hasPrefix("video") ? "Video" : "Photo") : got.2
                     // carry the destroy deadline across: the recipient's copy must burn too,
                     // otherwise "self-destruct" only ever removed the sender's side.
@@ -2006,6 +2039,7 @@ struct ConversationView: View {
             if let r = (try? JSONSerialization.jsonObject(with: Data(openStr.utf8))) as? [String: Any],
                (r["ok"] as? Bool) == true, let plain = r["plaintext"] as? String {
                 seen.insert(sealId)
+                typingState.stop(sender) // their message is here: no longer "typing…"
                 // Carry the destroy deadline across, exactly as the media path above does.
                 // Without it the recipient's copy of a self-destructing TEXT lands with
                 // destroyAt = 0 and never burns — the countdown only ever ran on the sender.
@@ -2053,17 +2087,58 @@ struct ConversationView: View {
         }
     }
 
-    /// Stage a picked photo/video in the composer. A video starts going out right away.
+    /// Stage a picked photo/video in the composer. It starts going out right away, while the
+    /// caption is typed: the other phone has the locked pieces before Send.
     private func stageMedia(_ url: URL, _ mime: String) {
         if let old = pendingPre { Task { await old.cancel() } }
         pendingPre = nil
         pending = (url, mime)
-        guard real, mime.hasPrefix("video") else { return }
+        guard real else { return }
         let pre = PreSend(peerDevicePub: chat.devicePub, myIdentitySeed: myIdentitySeed)
         pendingPre = pre
+        let isVideo = mime.hasPrefix("video")
         Task {
             await pre.start()
-            VideoShrinker.feed(url, pre, original: false)
+            // the composer still shows `url`, so a staged photo keeps its source file
+            if isVideo { VideoShrinker.feed(url, pre, original: false) } else { await feedPhoto(url, mime, pre, keepSource: true) }
+        }
+    }
+
+    /// Resize a photo and hand it to `pre`. What is attached is what gets sealed, previewed and
+    /// kept, so both ends hold the same picture.
+    private func feedPhoto(_ src: URL, _ mime: String, _ pre: PreSend, keepSource: Bool) async {
+        if let shrunk = compressForSend(src, isVideo: false) {
+            if !keepSource { try? FileManager.default.removeItem(at: src) }
+            await pre.attach(shrunk, mime: "image/jpeg") // a re-encoded photo ships as JPEG
+        } else {
+            await pre.attach(src, mime: mime)
+        }
+        await pre.sourceReady()
+    }
+
+    /// The draft changed: tell the other phone we are typing, and after a pause seal the draft
+    /// so its chain record is made before Send (FastText.swift).
+    private func draftChanged(_ value: String) {
+        presealTask?.cancel()
+        let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard real, !text.isEmpty else { return }
+        let seed = myIdentitySeed, card = myCard, peer = chat.devicePub
+        if Date().timeIntervalSince(typingNoteAt) > TYPING_NOTE_EVERY {
+            typingNoteAt = Date()
+            Task.detached { await sendTypingNote(seed, peer) }
+        }
+        // A caption travels inside the photo/video; a timelocked message needs the chain slot
+        // at Send. Neither is sealed ahead.
+        guard pending == nil, revealAt == 0 else { return }
+        let fast = fastMode, dz = destroyAt
+        let pre = preseal
+        presealTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: PRESEAL_PAUSE_NANOS) // restarted by every keystroke
+            if Task.isCancelled { return }
+            let wait = pre.waitBeforeNext()
+            if wait > 0 { try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000)) }
+            if Task.isCancelled { return }
+            pre.prepare(text, fast: fast, destroyAt: dz) { await presealText(seed, card, peer, text, fast, dz) }
         }
     }
 
@@ -2096,14 +2171,7 @@ struct ConversationView: View {
                 if isVideo {
                     VideoShrinker.feed(src, first, original: false)
                 } else {
-                    // `body` is what gets sealed, previewed and kept, so both ends hold the same picture.
-                    if let shrunk = compressForSend(src, isVideo: false) {
-                        try? FileManager.default.removeItem(at: src)
-                        await first.attach(shrunk, mime: "image/jpeg") // a re-encoded photo ships as JPEG
-                    } else {
-                        await first.attach(src, mime: mime)
-                    }
-                    await first.sourceReady()
+                    await feedPhoto(src, mime, first, keepSource: false)
                 }
             }
         }
@@ -2171,6 +2239,10 @@ struct ConversationView: View {
         guard !text.isEmpty else { return }
         let fast = fastMode
         let rv = revealAt, dz = destroyAt // capture the one-shot timelock for THIS message
+        // Sealed during a pause in typing? Then its chain record is already being made.
+        presealTask?.cancel()
+        var early: (task: Task<String?, Never>, aheadMs: Int)?
+        if rv == 0 { early = preseal.take(text, fast: fast, destroyAt: dz) } else { preseal.reset() }
         messages.append(Msg(text: text, incoming: false, time: nowTime(), state: .sealing, mode: fast ? "FAST" : "STRICT", revealAt: rv, destroyAt: dz))
         // persist the outgoing message immediately so it survives leaving/reopening the chat.
         if real { Store.addThreadMsg(chat.identityPub, "out-\(UUID().uuidString)", text, false) }
@@ -2181,10 +2253,21 @@ struct ConversationView: View {
                 // seal + SHIP over the relay + gateways; the recipient's device polls + opens.
                 // `ok` now means the RELAY actually accepted the ciphertext (real delivery signal).
                 var ok = false
-                let slot: Int64 = rv > 0 ? await finalizedSlot() : 0 // only needed for a reveal floor
-                let shipStr = SealCore.sealShippable(myIdentitySeed, myCard, chat.devicePub, text, fast, rv, dz, slot)
-                if let ship = (try? JSONSerialization.jsonObject(with: Data(shipStr.utf8))) as? [String: Any], (ship["ok"] as? Bool) == true {
-                    ok = await shipSeal(ship)
+                var ship: [String: Any]?
+                var queued = false
+                if let e = early, let s = await e.task.value,
+                   let pre = (try? JSONSerialization.jsonObject(with: Data(s.utf8))) as? [String: Any],
+                   (pre["ok"] as? Bool) == true {
+                    ship = pre
+                    queued = (pre["leaf_queued"] as? Bool) == true
+                    print("FastText: SENT text \((pre["seal_id"] as? String ?? "").prefix(12)): sealed \(e.aheadMs) ms before Send, chain record started=\(queued)")
+                } else {
+                    let slot: Int64 = rv > 0 ? await finalizedSlot() : 0 // only needed for a reveal floor
+                    let shipStr = SealCore.sealShippable(myIdentitySeed, myCard, chat.devicePub, text, fast, rv, dz, slot)
+                    ship = (try? JSONSerialization.jsonObject(with: Data(shipStr.utf8))) as? [String: Any]
+                }
+                if let ship, (ship["ok"] as? Bool) == true {
+                    ok = await shipSeal(ship, leafQueued: queued)
                 }
                 try? await Task.sleep(nanoseconds: fast ? 400_000_000 : 800_000_000)
                 if messages.indices.contains(idx) {

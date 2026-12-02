@@ -622,7 +622,7 @@ fn media_stream_begin_json() -> String {
 /// piece once the file holds all of it; the short last piece is left to `finish`.
 /// Returns `{ok, index, hash, path, size}`, or `{ok, index, hash, unchanged:true}` when the
 /// same bytes were already encrypted (nothing new to upload).
-fn media_stream_chunk_json(stream: &str, in_path: &str, index: i64, out_dir: &str) -> String {
+fn media_stream_chunk_json(stream: &str, in_path: &str, index: i64, out_dir: &str, last: bool) -> String {
     let Ok(index) = u32::try_from(index) else {
         return json!({ "ok": false, "error": "bad piece index" }).to_string();
     };
@@ -639,7 +639,10 @@ fn media_stream_chunk_json(stream: &str, in_path: &str, index: i64, out_dir: &st
         Ok(p) => p,
         Err(e) => return json!({ "ok": false, "error": format!("cannot read media: {e}") }).to_string(),
     };
-    if piece.len() != cs as usize {
+    // A short piece is taken only as the LAST piece of a file the caller says is complete, so a
+    // photo (smaller than one piece) and the end of a finished video go ahead too. finish()
+    // checks every piece against the final file again, so a wrong `last` only costs a redo.
+    if piece.is_empty() || (piece.len() != cs as usize && !last) {
         return json!({ "ok": false, "error": "piece not complete yet" }).to_string();
     }
     encrypt_piece(state, index, &piece, out_dir)
@@ -1295,6 +1298,7 @@ pub extern "C" fn ss_media_stream_begin() -> *mut c_char {
 }
 
 /// Encrypt one full piece of a (possibly still growing) file: `{ ok, index, hash, path, size }`.
+/// `last` != 0: the file is complete and this is its last piece, which may be short.
 ///
 /// # Safety
 /// All string arguments must be null or valid NUL-terminated C strings.
@@ -1304,8 +1308,9 @@ pub unsafe extern "C" fn ss_media_stream_chunk(
     in_path: *const c_char,
     index: i64,
     out_dir: *const c_char,
+    last: i32,
 ) -> *mut c_char {
-    to_c(media_stream_chunk_json(&cstr(stream), &cstr(in_path), index, &cstr(out_dir)))
+    to_c(media_stream_chunk_json(&cstr(stream), &cstr(in_path), index, &cstr(out_dir), last != 0))
 }
 
 /// Seal a streamed item from its final file. Same shape as `ss_seal_media_file`, plus
@@ -1809,11 +1814,12 @@ pub extern "system" fn Java_com_denvion_splitseal_SealCore_nativeMediaStreamChun
     in_path: JString<'local>,
     index: jni::sys::jlong,
     out_dir: JString<'local>,
+    last: jni::sys::jboolean,
 ) -> jstring {
     let st = jstr(&mut env, &stream);
     let ip = jstr(&mut env, &in_path);
     let od = jstr(&mut env, &out_dir);
-    ret(env, media_stream_chunk_json(&st, &ip, index as i64, &od))
+    ret(env, media_stream_chunk_json(&st, &ip, index as i64, &od, last != 0))
 }
 
 #[no_mangle]
@@ -2493,15 +2499,15 @@ mod tests {
         // recording: the file grows; each FULL piece is encrypted as soon as it exists
         let mut video: Vec<u8> = (0..(2 * mib + 500)).map(|i| (i % 253) as u8).collect();
         std::fs::write(&src, &video[..mib + 10]).unwrap();
-        let p0: Value = serde_json::from_str(&media_stream_chunk_json(&stream, &src, 0, &out)).unwrap();
+        let p0: Value = serde_json::from_str(&media_stream_chunk_json(&stream, &src, 0, &out, false)).unwrap();
         assert_eq!(p0["ok"], true, "{p0}");
         let early_piece0 = p0["hash"].as_str().unwrap().to_string();
-        let short: Value = serde_json::from_str(&media_stream_chunk_json(&stream, &src, 1, &out)).unwrap();
+        let short: Value = serde_json::from_str(&media_stream_chunk_json(&stream, &src, 1, &out, false)).unwrap();
         assert_eq!(short["ok"], false, "a piece that is not complete yet must wait");
         std::fs::write(&src, &video[..2 * mib + 1]).unwrap();
-        let p1: Value = serde_json::from_str(&media_stream_chunk_json(&stream, &src, 1, &out)).unwrap();
+        let p1: Value = serde_json::from_str(&media_stream_chunk_json(&stream, &src, 1, &out, false)).unwrap();
         assert_eq!(p1["ok"], true, "{p1}");
-        let again: Value = serde_json::from_str(&media_stream_chunk_json(&stream, &src, 1, &out)).unwrap();
+        let again: Value = serde_json::from_str(&media_stream_chunk_json(&stream, &src, 1, &out, false)).unwrap();
         assert_eq!(again["unchanged"], true, "same bytes are not encrypted twice");
 
         // recording stops: the writer patches its header (piece 0) and the file ends
@@ -2557,8 +2563,62 @@ mod tests {
         assert!(!std::path::Path::new(&format!("{got}.partial")).exists());
 
         // sealing forgot the key: the stream handle is gone
-        let after: Value = serde_json::from_str(&media_stream_chunk_json(&stream, &src, 0, &out)).unwrap();
+        let after: Value = serde_json::from_str(&media_stream_chunk_json(&stream, &src, 0, &out, false)).unwrap();
         assert_eq!(after["ok"], false);
+    }
+
+    #[test]
+    fn small_photo_goes_ahead_whole_as_its_last_piece() {
+        let tmp = Tmp::new("photo");
+        let alice: Value = serde_json::from_str(&new_identity_json("Alice")).unwrap();
+        let bob: Value = serde_json::from_str(&new_identity_json("Bob")).unwrap();
+        let begun: Value = serde_json::from_str(&media_stream_begin_json()).unwrap();
+        let stream = begun["stream"].as_str().unwrap().to_string();
+        let out = tmp.join("out");
+        let src = tmp.join("p.jpg");
+        let photo: Vec<u8> = (0..300_000).map(|i| (i % 241) as u8).collect();
+        std::fs::write(&src, &photo).unwrap();
+        // smaller than one piece: refused while the file may still grow...
+        let early: Value = serde_json::from_str(&media_stream_chunk_json(&stream, &src, 0, &out, false)).unwrap();
+        assert_eq!(early["ok"], false);
+        // ...taken as the last piece once the caller says the file is complete
+        let tail: Value = serde_json::from_str(&media_stream_chunk_json(&stream, &src, 0, &out, true)).unwrap();
+        assert_eq!(tail["ok"], true, "{tail}");
+        // nothing past the end
+        let none: Value = serde_json::from_str(&media_stream_chunk_json(&stream, &src, 1, &out, true)).unwrap();
+        assert_eq!(none["ok"], false);
+        let sealed: Value = serde_json::from_str(&media_stream_finish_json(
+            &stream,
+            alice["identity_seed"].as_str().unwrap(),
+            alice["card"].as_str().unwrap(),
+            bob["device_pub"].as_str().unwrap(),
+            &src,
+            "image/jpeg",
+            "image",
+            "caption typed after the photo left",
+            "",
+            &out,
+            false,
+            0,
+            0,
+            0,
+        ))
+        .unwrap();
+        assert_eq!(sealed["ok"], true, "{sealed}");
+        assert_eq!(sealed["uploads"], 0, "the photo was already sent ahead");
+        assert_eq!(sealed["chunks"][0]["hash"], tail["hash"]);
+        let got = tmp.join("got.jpg");
+        let opened: Value = serde_json::from_str(&open_media_file_json(
+            bob["device_seed"].as_str().unwrap(),
+            &sealed["bundle"].to_string(),
+            &sealed["shares"].to_string(),
+            &out,
+            &got,
+            0,
+        ))
+        .unwrap();
+        assert_eq!(opened["ok"], true, "{opened}");
+        assert_eq!(std::fs::read(&got).unwrap(), photo);
     }
 
     #[test]
@@ -2568,11 +2628,11 @@ mod tests {
         let stream = begun["stream"].as_str().unwrap().to_string();
         let src = tmp.join("a.bin");
         std::fs::write(&src, vec![7u8; 1024 * 1024]).unwrap();
-        let p: Value = serde_json::from_str(&media_stream_chunk_json(&stream, &src, 0, &tmp.join("o"))).unwrap();
+        let p: Value = serde_json::from_str(&media_stream_chunk_json(&stream, &src, 0, &tmp.join("o"), false)).unwrap();
         assert_eq!(p["ok"], true);
         let a: Value = serde_json::from_str(&media_stream_abort_json(&stream)).unwrap();
         assert_eq!(a["removed"], true);
-        let p: Value = serde_json::from_str(&media_stream_chunk_json(&stream, &src, 0, &tmp.join("o"))).unwrap();
+        let p: Value = serde_json::from_str(&media_stream_chunk_json(&stream, &src, 0, &tmp.join("o"), false)).unwrap();
         assert_eq!(p["ok"], false, "no key, no more pieces");
     }
 

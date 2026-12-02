@@ -32,7 +32,7 @@ object SealCore {
     private external fun nativeVerifyBatchedAnchor(bundle: String, proofJson: String, txJson: String, chainFinalizedSlot: Long): String
     private external fun nativeOpenMediaFile(deviceSeed: String, bundle: String, shares: String, chunkDir: String, outPath: String, currentSlot: Long): String
     private external fun nativeMediaStreamBegin(): String
-    private external fun nativeMediaStreamChunk(stream: String, inPath: String, index: Long, outDir: String): String
+    private external fun nativeMediaStreamChunk(stream: String, inPath: String, index: Long, outDir: String, last: Boolean): String
     private external fun nativeMediaStreamFinish(
         stream: String, identitySeed: String, senderCard: String, devicePub: String, inPath: String,
         mime: String, kind: String, caption: String, previewPath: String, outDir: String,
@@ -155,9 +155,10 @@ object SealCore {
      * Encrypt the FULL piece at `index` of a file that may still be growing:
      * `{ok, index, hash, path, size}`, or `{ok, index, hash, unchanged:true}` when those bytes
      * were already encrypted, or `{ok:false, error}` ("piece not complete yet" means wait).
+     * `last` = the file is complete and this is its last piece, which may be short.
      */
-    fun mediaStreamChunk(stream: String, inPath: String, index: Long, outDir: String): String =
-        nativeMediaStreamChunk(stream, inPath, index, outDir)
+    fun mediaStreamChunk(stream: String, inPath: String, index: Long, outDir: String, last: Boolean = false): String =
+        nativeMediaStreamChunk(stream, inPath, index, outDir, last)
 
     /**
      * Seal the item from its FINAL file. Same shape as [sealMediaFile], and each chunk carries

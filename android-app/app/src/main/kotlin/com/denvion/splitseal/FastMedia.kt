@@ -211,6 +211,9 @@ internal class PreSend(
         }
         outDir.mkdirs()
         announced = scope.async { announce() }
+        // Keep this send's batcher checked while the user composes, so Send only hands over
+        // the leaf. Ends with the send (finish/cancel cancel the scope); 30 min at most.
+        scope.launch { repeat(180) { warmBatcherFor(sealId); delay(10_000) } }
         repeat(3) {
             workers += scope.launch { for ((i, h, f) in queue) uploadOne(i, h, f) }
         }
@@ -270,7 +273,19 @@ internal class PreSend(
                 if (!r.optBoolean("unchanged")) queue.send(Triple(next.toInt(), r.optString("hash"), File(r.optString("path"))))
                 next++
             }
-            if (finalNow) return
+            if (finalNow) {
+                // The file is complete: its last, short piece goes ahead too. A photo is usually
+                // ONE such piece, so without this nothing of it left before Send.
+                if (failure == null && file.length() > next * PIECE_BYTES) {
+                    val r = runCatching {
+                        JSONObject(SealCore.mediaStreamChunk(stream, file.path, next, outDir.path, last = true))
+                    }.getOrNull()
+                    if (r != null && r.optBoolean("ok") && !r.optBoolean("unchanged")) {
+                        queue.send(Triple(next.toInt(), r.optString("hash"), File(r.optString("path"))))
+                    }
+                }
+                return
+            }
             delay(150)
         }
     }
@@ -351,9 +366,16 @@ internal class PreSend(
             failure = "upload"
             return@withContext fail()
         }
-        addToPending(todo.map { it.optString("hash") }, done = true)
         val piecesDone = SystemClock.elapsedRealtime()
-        if (!shipSeal(sealed)) {
+        // "All pieces are in" goes to the relays alongside the message, not before it: posting
+        // it to the far relay first held every Send up by a third of a second.
+        val shipped = coroutineScope {
+            val done = async { addToPending(todo.map { it.optString("hash") }, done = true) }
+            val ok = shipSeal(sealed)
+            done.await()
+            ok
+        }
+        if (!shipped) {
             failure = "ship"
             return@withContext fail()
         }

@@ -137,9 +137,11 @@ enum SealCore {
     /// Encrypt the FULL piece at `index` of a file that may still be growing:
     /// `{ok, index, hash, path, size}`, or `{ok, index, hash, unchanged:true}` when those bytes
     /// were already encrypted, or `{ok:false, error}` ("piece not complete yet" means wait).
-    static func mediaStreamChunk(_ stream: String, _ inPath: String, _ index: Int64, _ outDir: String) -> String {
+    /// `last`: the file is complete and this is its last piece, which may be short.
+    static func mediaStreamChunk(_ stream: String, _ inPath: String, _ index: Int64, _ outDir: String,
+                                 last: Bool = false) -> String {
         stream.withCString { s in inPath.withCString { p in outDir.withCString { o in
-            copy(ss_media_stream_chunk(s, p, index, o))
+            copy(ss_media_stream_chunk(s, p, index, o, last ? 1 : 0))
         } } }
     }
 

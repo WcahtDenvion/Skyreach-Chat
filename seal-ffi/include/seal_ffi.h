@@ -109,7 +109,7 @@ char *ss_open_media_file(const char *device_seed, const char *bundle, const char
  *             ss_seal_media_file plus `upload` per chunk (upload only those with upload:true)
  *   abort  -> forget the key; whatever was uploaded can never be opened. */
 char *ss_media_stream_begin(void);
-char *ss_media_stream_chunk(const char *stream, const char *in_path, long long index, const char *out_dir);
+char *ss_media_stream_chunk(const char *stream, const char *in_path, long long index, const char *out_dir, int last);
 char *ss_media_stream_finish(const char *stream, const char *identity_seed, const char *sender_card,
                              const char *device_pub, const char *in_path, const char *mime,
                              const char *kind, const char *caption, const char *preview_path,

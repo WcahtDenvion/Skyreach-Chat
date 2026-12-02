@@ -203,6 +203,7 @@ actor PreSend {
     private var uploadedBytes: Int64 = 0
     private var announceTask: Task<Void, Never>?
     private var pumpTask: Task<Void, Never>?
+    private var warmTask: Task<Void, Never>?
     private var workers: [Task<Void, Never>] = []
     private var cancelled = false
     private var onCancel: (() -> Void)?
@@ -229,6 +230,16 @@ actor PreSend {
         }
         try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
         announceTask = Task { await self.announce() }
+        // Keep this send's batcher checked while the user composes, so Send only hands over the
+        // leaf. Ends with the send (finish/cancel stop it); 30 min at most.
+        let sid = sealId
+        warmTask = Task.detached {
+            for _ in 0..<180 {
+                if Task.isCancelled { return }
+                await warmBatcherFor(sid)
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
+            }
+        }
         for _ in 0..<3 {
             workers.append(Task { await self.workLoop() })
         }
@@ -289,7 +300,17 @@ actor PreSend {
                 }
                 next += 1
             }
-            if finalNow { return }
+            if finalNow {
+                // The file is complete: its last, short piece goes ahead too. A photo is usually
+                // ONE such piece, so without this nothing of it left before Send.
+                if sourceState == .ready, fileSize(file) > next * PIECE_BYTES,
+                   let r = jparse(SealCore.mediaStreamChunk(stream, file.path, next, outDir.path, last: true)),
+                   (r["ok"] as? Bool) == true, (r["unchanged"] as? Bool) != true,
+                   let h = r["hash"] as? String, let p = r["path"] as? String {
+                    queue.append(Piece(index: next, hash: h, file: URL(fileURLWithPath: p)))
+                }
+                return
+            }
             try? await Task.sleep(nanoseconds: 150_000_000)
         }
     }
@@ -383,8 +404,12 @@ actor PreSend {
             failure = "upload"
             return fail()
         }
-        await addToPending(todo, done: true)
         let piecesDone = Date()
+        // "All pieces are in" goes to the relays alongside the message, not before it: posting
+        // it to the far relay first held every Send up by a third of a second.
+        let doneHashes = todo
+        Task { await self.addToPending(doneHashes, done: true) }
+        warmTask?.cancel()
         guard await shipSeal(sealed) else {
             failure = "ship"
             return fail()
@@ -408,6 +433,7 @@ actor PreSend {
     func cancel(keepSource: Bool = false) {
         if cancelled { return }
         cancelled = true
+        warmTask?.cancel()
         onCancel?()
         if sourceState == .pending { sourceState = .failed }
         pumpTask?.cancel()

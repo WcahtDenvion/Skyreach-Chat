@@ -10,6 +10,8 @@
 //!   GET  /mailbox/<hex mailbox_tag>   → JSON array of EncryptedEnvelope
 //!   POST /inbox/<hex tag>             body = {seal_id, ...} JSON (gossiped to peers)
 //!   GET  /inbox/<hex tag>             → JSON array of everything posted there
+//!   GET  /inbox-since/<hex tag>/<n>   → {next, total, items: [item n onward], typing: [notes]}
+//!   POST /typing/<hex tag>            a signed "is typing" note, kept in memory for 15 s only
 //!   PUT  /blob/<hash>                 one encrypted media piece (copied to peers)
 //!   GET  /blob/<hash>                 the piece (fetched from a peer if not here yet)
 //!   POST /pending/<seal_id>           {token, add, done, cancel}: pieces of a send in progress
@@ -47,7 +49,18 @@ struct Relay {
     replicate: Mutex<std::sync::mpsc::Sender<String>>,
     /// Send-before-Send: seal id -> the pieces of a send that is still being made.
     pending: Mutex<HashMap<String, PendingList>>,
+    /// "Is typing" notes, mailbox tag -> (arrived, note). Memory only: never logged, never
+    /// copied to peers (the sender posts to every relay), gone after [`TYPING_KEEP`].
+    typing: Mutex<HashMap<String, Vec<(Instant, String)>>>,
 }
+
+/// How long a typing note is handed out. The sender repeats it every few seconds while typing.
+const TYPING_KEEP: Duration = Duration::from_secs(15);
+/// A typing note is a small signed JSON object; anything bigger is not one.
+const MAX_TYPING_NOTE: usize = 1024;
+/// Notes kept per mailbox, and in total: a flood can cost at most a few tens of MB.
+const MAX_TYPING_PER_TAG: usize = 8;
+const MAX_TYPING_TAGS: usize = 50_000;
 
 /// The pieces a sender has uploaded so far for a send that is still being recorded or shrunk.
 /// The recipient's phone follows this list to download the locked pieces before Send.
@@ -140,6 +153,7 @@ pub fn serve_relay(addr: &str) -> Result<()> {
             .ok(),
         replicate: Mutex::new(replicate_tx),
         pending: Mutex::new(HashMap::new()),
+        typing: Mutex::new(HashMap::new()),
     });
 
     // Copy new blobs to the peers, two at a time, off the request path.
@@ -159,6 +173,11 @@ pub fn serve_relay(addr: &str) -> Result<()> {
             let mut minute = 0u64;
             loop {
                 expire_pending(&relay);
+                relay
+                    .typing
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .retain(|_, v| v.iter().any(|(at, _)| at.elapsed() < TYPING_KEEP));
                 if minute % 60 == 0 {
                     sweep_old_blobs(&relay.blob_dir, Duration::from_secs(blob_days * 86_400));
                 }
@@ -332,6 +351,64 @@ fn handle_request(relay: &Relay, mut req: tiny_http::Request) {
             let tag = &path["/inbox/".len()..];
             let items = relay.inbox.lock().unwrap().get(tag).cloned().unwrap_or_default();
             (200, format!("[{}]", items.join(",")))
+        }
+        // Only what is new since item <n> (a phone remembers how far it has read on each relay),
+        // plus anyone typing to this mailbox right now. A poll no longer downloads the whole
+        // mailbox history every time, so it can run often while a message is on its way.
+        (tiny_http::Method::Get, path) if path.starts_with("/inbox-since/") => {
+            let rest = &path["/inbox-since/".len()..];
+            match rest.split_once('/').and_then(|(t, n)| n.parse::<usize>().ok().map(|n| (t, n))) {
+                None => (400, json_err("use /inbox-since/<tag>/<n>")),
+                Some((tag, from)) => {
+                    let (total, items) = {
+                        let ib = relay.inbox.lock().unwrap();
+                        let all = ib.get(tag).map(|v| v.as_slice()).unwrap_or(&[]);
+                        (all.len(), all.get(from.min(all.len())..).unwrap_or(&[]).join(","))
+                    };
+                    let typing = relay
+                        .typing
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(tag)
+                        .map(|v| {
+                            v.iter()
+                                .filter(|(at, _)| at.elapsed() < TYPING_KEEP)
+                                .map(|(_, n)| n.as_str())
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        })
+                        .unwrap_or_default();
+                    (200, format!(r#"{{"next":{total},"total":{total},"items":[{items}],"typing":[{typing}]}}"#))
+                }
+            }
+        }
+        (tiny_http::Method::Post, path) if path.starts_with("/typing/") => {
+            let tag = path["/typing/".len()..].to_string();
+            match read_json_body(&mut req) {
+                Err(e) => (400, json_err(&e)),
+                Ok(buf) if buf.len() > MAX_TYPING_NOTE || tag.len() != 64 => (400, json_err("not a typing note")),
+                Ok(buf) => match serde_json::from_str::<Value>(&buf) {
+                    Ok(v) if v.is_object() => {
+                        let note = v.to_string(); // re-encoded: only well-formed JSON is ever handed out
+                        let mut map = relay.typing.lock().unwrap_or_else(|p| p.into_inner());
+                        if map.len() >= MAX_TYPING_TAGS && !map.contains_key(&tag) {
+                            map.retain(|_, v| v.iter().any(|(at, _)| at.elapsed() < TYPING_KEEP));
+                        }
+                        if map.len() >= MAX_TYPING_TAGS && !map.contains_key(&tag) {
+                            (503, json_err("busy"))
+                        } else {
+                            let list = map.entry(tag).or_default();
+                            list.retain(|(at, n)| at.elapsed() < TYPING_KEEP && *n != note);
+                            if list.len() >= MAX_TYPING_PER_TAG {
+                                list.remove(0);
+                            }
+                            list.push((Instant::now(), note));
+                            (200, r#"{"status":"ok"}"#.to_string())
+                        }
+                    }
+                    _ => (400, json_err("not a typing note")),
+                },
+            }
         }
         // Send-before-Send: the sender records each uploaded piece; the recipient follows.
         (tiny_http::Method::Post, path) if path.starts_with("/pending/") => {

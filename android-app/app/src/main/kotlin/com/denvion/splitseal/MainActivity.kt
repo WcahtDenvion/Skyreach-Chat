@@ -621,15 +621,19 @@ private fun sendReadReceipts(peerDevicePub: String, sealIds: Collection<String>,
  *  The batcher, the relays and the gateways are independent, so they are contacted at the same
  *  time. Done one after another (as before) a send cost about ten WAN round trips, several of
  *  them to the far server, before the message was fully out. */
-internal suspend fun shipSeal(ship: JSONObject): Boolean = coroutineScope {
+internal suspend fun shipSeal(ship: JSONObject, leafQueued: Boolean = false): Boolean = coroutineScope {
     val tag = ship.optString("mailbox_tag")
     val sealId = ship.optString("seal_id")
     // carry seal_id alongside the ciphertext so the recipient (who has neither) can collect shares.
-    val item = JSONObject().put("seal_id", sealId).put("bundle", ship.getJSONObject("bundle")).toString()
+    val item = JSONObject().put("seal_id", sealId).put("bundle", ship.getJSONObject("bundle")).apply {
+        // sealed while typing: its batch proof may already be here (see CarriedProofs)
+        CarriedProofs.take(sealId)?.let { proof -> runCatching { put("anchor_proof", JSONObject(proof)) } }
+    }.toString()
     val bundle = ship.getJSONObject("bundle")
     // Submit once to the canonical batcher. Later entries are failovers, not extra anchors.
     // Started first: the anchor (what the recipient waits for) cannot begin before the leaf.
-    val batcher = async(Dispatchers.IO) { submitLeafForBatching(sealId, bundle) }
+    // A message sealed while its text was being typed (PreSeal) handed its leaf over then.
+    val batcher = async(Dispatchers.IO) { leafQueued || submitLeafForBatching(sealId, bundle) }
     // replicate the ciphertext to every relay so any one of them can serve the recipient.
     val relays = Server.relays.map { r -> async(Dispatchers.IO) { httpPost("$r/inbox/$tag", item) in 200..299 } }
     val shares = ship.getJSONArray("shares")
@@ -664,13 +668,41 @@ internal suspend fun shipSeal(ship: JSONObject): Boolean = coroutineScope {
 /** Hand this message's signed leaf to the batchers so it gets committed under a SEAL_ROOT.
  *  The ordered list is canonical-first. Stop after the first accepted submission so one message
  *  produces one anchor; try the remaining entries only when an earlier batcher is unavailable. */
-private suspend fun submitLeafForBatching(sealId: String, bundle: JSONObject): Boolean {
+internal suspend fun submitLeafForBatching(sealId: String, bundle: JSONObject): Boolean {
     val body = JSONObject()
         .put("signed_leaf", bundle.opt("signed_leaf"))
         .put("sender_id_pub", bundle.optString("sender_id_pub"))
         .toString()
     val expectedShard = SealCore.batchShard(sealId)
     for (b in Server.batchersForSeal(sealId)) {
+        if (!batcherReady(b, expectedShard)) continue
+        val status = withContext(Dispatchers.IO) { runCatching { httpPost("$b/leaf", body) }.getOrDefault(-1) }
+        if (status in 200..299) {
+            android.util.Log.i("SealSend", "queued ${sealId.take(12)} on shard $expectedShard at $b")
+            return true
+        }
+        batcherReadyAt.remove(b)
+    }
+    android.util.Log.e("SealSend", "no healthy batcher accepted ${sealId.take(12)} on shard $expectedShard")
+    return false
+}
+
+/** Batchers that passed the readiness check below: url -> when (SystemClock). */
+private val batcherReadyAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+/** A passed check is trusted this long, so a send prepared ahead (a staged photo or video) only
+ *  has to hand over its leaf at Send. Kept short: a batcher can go bad. */
+private const val BATCHER_READY_FOR_MS = 15_000L
+
+/** Check this seal's batcher now, while the user is still composing (see PreSend.start). */
+internal suspend fun warmBatcherFor(sealId: String) {
+    val b = Server.batchersForSeal(sealId).firstOrNull() ?: return
+    batcherReady(b, SealCore.batchShard(sealId))
+}
+
+private suspend fun batcherReady(b: String, expectedShard: Int): Boolean {
+    val at = batcherReadyAt[b]
+    if (at != null && android.os.SystemClock.elapsedRealtime() - at < BATCHER_READY_FOR_MS) return true
+    run {
         // /leaf accepts into a queue before it needs the chain. A batcher whose last successful
         // treasury/RPC check is stale can therefore return 200 and then fail immediately while
         // fetching a recent blockhash. Require fresh service-owned anchoring telemetry before
@@ -701,38 +733,18 @@ private suspend fun submitLeafForBatching(sealId: String, bundle: JSONObject): B
                 "SealSend",
                 "skipping shard $expectedShard batcher $b: anchoring telemetry is stale or degraded",
             )
-            continue
+            batcherReadyAt.remove(b)
+            return false
         }
-        val status = withContext(Dispatchers.IO) { runCatching { httpPost("$b/leaf", body) }.getOrDefault(-1) }
-        if (status in 200..299) {
-            android.util.Log.i("SealSend", "queued ${sealId.take(12)} on shard $expectedShard at $b")
-            return true
-        }
+        batcherReadyAt[b] = android.os.SystemClock.elapsedRealtime()
+        return true
     }
-    android.util.Log.e("SealSend", "no healthy batcher accepted ${sealId.take(12)} on shard $expectedShard")
-    return false
 }
 
-/** Fetch every {seal_id,bundle} item for a mailbox tag from ALL relays, merged + deduped by
- *  seal_id — the recipient finds its messages on whichever relay(s) happen to be up. */
-private suspend fun fetchInboxAll(tag: String): List<JSONObject> = coroutineScope {
-    val byId = LinkedHashMap<String, JSONObject>()
-    // Replicas are independent. Waiting for them serially made every poll inherit the sum of
-    // three WAN round trips (or timeouts); await them together and still merge every answer.
-    val bodies = Server.relays.map { r ->
-        async(Dispatchers.IO) { httpGet("$r/inbox/$tag") }
-    }.awaitAll()
-    for (body in bodies) {
-        if (body == null) continue
-        val arr = runCatching { JSONArray(body) }.getOrNull() ?: continue
-        for (i in 0 until arr.length()) {
-            val o = arr.optJSONObject(i) ?: continue
-            val id = o.optString("seal_id")
-            if (id.isNotEmpty() && !byId.containsKey(id)) byId[id] = o
-        }
-    }
-    byId.values.toList()
-}
+/** Every {seal_id,bundle} item for my mailbox, merged + deduped by seal_id across the relays.
+ *  Only what is new is downloaded (see InboxSync in FastText.kt); typing notes ride along. */
+private suspend fun fetchInboxAll(tag: String, myDevicePub: String): List<JSONObject> =
+    InboxSync.fetch(tag, myDevicePub)
 
 /** The chain's current finalised slot, read from a WCAHT node's /health.
  *  Sealing uses it to put a chain-time floor in the leaf: the slot the chain must finalise
@@ -934,14 +946,18 @@ private const val CHAT_LIST_POLL_MILLIS = 2_000L
  *  seconds after it was sent, and any wait added on top shows up directly as delivery delay. */
 private const val FRESH_SEAL_MILLIS = 60_000L
 
-private fun nextAnchorRetry(previous: AnchorRetry?): AnchorRetry {
+private fun nextAnchorRetry(previous: AnchorRetry?, sealId: String): AnchorRetry {
     val now = System.currentTimeMillis()
     val attempts = (previous?.attempts ?: 0) + 1
     val firstSeen = previous?.firstSeenMillis ?: now
     // A fresh message is retried on the next poll. The old schedule backed off by attempt count
     // (3, 3, 6, 12, 24 s), so an anchor that took ~10 s to land showed up after ~30 s. Only an
-    // old/orphaned seal backs off, so it cannot consume every poll.
-    val delay = if (now - firstSeen < FRESH_SEAL_MILLIS) 0L else {
+    // old/orphaned seal backs off, so it cannot consume every poll. "Fresh" = it arrived in the
+    // mailbox while the app was running, under a minute ago: a message that was already there
+    // when the app started (say, one whose anchor never landed) used to be retried on every
+    // poll for the first minute of every chat opened, slowing every check.
+    val fresh = InboxSync.arrivedWithin(sealId, FRESH_SEAL_MILLIS) && now - firstSeen < FRESH_SEAL_MILLIS
+    val delay = if (fresh) 0L else {
         minOf(30_000L, 3_000L * (1L shl (attempts - 3).coerceIn(0, 4)))
     }
     return AnchorRetry(attempts, now + delay, firstSeen)
@@ -962,7 +978,28 @@ private fun signedRevealAt(bundle: JSONObject): Long =
  * commits the root, not the individual leaf hash. 0 = no verifiable anchor yet; -1 = a
  * contradictory proof/transaction that must never be opened.
  */
-private suspend fun verifiedAnchorSlot(sealId: String, bundle: String): Long {
+private suspend fun verifiedAnchorSlot(sealId: String, bundle: String, carried: String? = null): Long {
+    // The sender's app fetched the batch proof while the user was still reading over the message
+    // and sent it along (see CarriedProofs). It proves nothing by itself: it is checked against
+    // the chain exactly like a proof from a batcher. It only saves asking a batcher that may sit
+    // on the other side of the world. A carried proof that does not check out is ignored.
+    if (carried != null) {
+        val slot = checkProof(bundle, carried)
+        if (slot > 0) return slot
+    }
+    val proofUrls = Server.batchersForSeal(sealId).map { "$it/proof/$sealId" }
+    val proofs = answersAsTheyArrive(proofUrls)
+    repeat(proofUrls.size) {
+        val proofJson = proofs.receive() ?: return@repeat
+        val slot = checkProof(bundle, proofJson)
+        if (slot != 0L) return slot
+    }
+    return 0L
+}
+
+/** Check one batch proof against the chain: the anchor slot, 0 = not verifiable (yet), or -1 =
+ *  a contradictory proof/transaction that must never be opened. */
+private suspend fun checkProof(bundle: String, proofJson: String): Long {
     val permanentReasons = setOf(
         "proof is for a different leaf",
         "proof/leaf seal_id mismatch",
@@ -971,15 +1008,11 @@ private suspend fun verifiedAnchorSlot(sealId: String, bundle: String): Long {
         "anchor commits a different batch root",
         "proof slot does not match anchor transaction",
     )
-    // A proof may live on whichever shard host accepted the failover submission. Query those
-    // independent stores together and check each answer AS IT ARRIVES: the proof normally
-    // sits on one host, and waiting for the other (possibly far) host too only added delay.
-    val proofUrls = Server.batchersForSeal(sealId).map { "$it/proof/$sealId" }
-    val proofs = answersAsTheyArrive(proofUrls)
-    repeat(proofUrls.size) {
-        val proofJson = proofs.receive() ?: return@repeat
+    // (A proof may live on whichever shard host accepted the failover submission: the caller
+    // asks those independent stores together and checks each answer AS IT ARRIVES.)
+    run {
         val sig = runCatching { JSONObject(proofJson).optString("anchor_signature") }.getOrNull().orEmpty()
-        if (sig.isBlank()) return@repeat
+        if (sig.isBlank()) return 0L
         for (rpc in Server.rpcUrls) {
             val (txJson, healthJson) = coroutineScope {
                 val txRequest = async(Dispatchers.IO) { httpGet("$rpc/transaction/$sig") }
@@ -1136,7 +1169,7 @@ private fun App(proto: String) {
         if (openChat != null || myTag.isBlank()) return@LaunchedEffect
         store.inbox(myTag).let { s -> for (i in 0 until s.length()) seenGlobal.add(s.getJSONObject(i).optString("id")) }
         while (openChat == null) {
-            val items = withContext(Dispatchers.IO) { fetchInboxAll(myTag) }
+            val items = withContext(Dispatchers.IO) { fetchInboxAll(myTag, identity.optString("device_pub")) }
             for (item in items) {
                 val sealId = item.optString("seal_id")
                 // A read receipt, not a message: no bundle, nothing to open. Mark OUR sent
@@ -1165,14 +1198,14 @@ private fun App(proto: String) {
                 val retry = anchorRetriesGlobal[sealId]
                 if (retry != null && System.currentTimeMillis() < retry.retryAtMillis) continue
                 val anchorSlot = verifiedAnchorsGlobal[sealId]
-                    ?: withContext(Dispatchers.IO) { verifiedAnchorSlot(sealId, bundle.toString()) }
+                    ?: withContext(Dispatchers.IO) { verifiedAnchorSlot(sealId, bundle.toString(), item.optJSONObject("anchor_proof")?.toString()) }
                 if (anchorSlot < 0) {
                     seenGlobal.add(sealId)
                     android.util.Log.w("SealPoll", "rejecting ${sealId.take(12)}: invalid chain anchor")
                     continue
                 }
                 if (anchorSlot == 0L) {
-                    anchorRetriesGlobal[sealId] = nextAnchorRetry(retry)
+                    anchorRetriesGlobal[sealId] = nextAnchorRetry(retry, sealId)
                     continue // proof/transaction still pending; retry with bounded backoff
                 }
                 verifiedAnchorsGlobal[sealId] = anchorSlot
@@ -2149,7 +2182,7 @@ private fun ConversationScreen(
         if (!real || myTag.isBlank()) return
         if (!polling.compareAndSet(false, true)) return
         try {
-            val items = withContext(Dispatchers.IO) { fetchInboxAll(myTag) }
+            val items = withContext(Dispatchers.IO) { fetchInboxAll(myTag, myDevicePub) }
             android.util.Log.i("SealPoll", "poll: ${items.size} items in mailbox, seen=${seen.size}, onScreen=${messages.size}")
             // (The chain slot used to be read once per pass and handed to the open calls. It is
             // no longer passed — a slot behind the seal's finality floor made the open fail
@@ -2183,7 +2216,7 @@ private fun ConversationScreen(
                 if (retry != null && System.currentTimeMillis() < retry.retryAtMillis) continue
                 android.util.Log.i("SealPoll", "processing ${sealId.take(12)}")
                 val anchorSlot = verifiedAnchors[sealId]
-                    ?: withContext(Dispatchers.IO) { verifiedAnchorSlot(sealId, bundle.toString()) }
+                    ?: withContext(Dispatchers.IO) { verifiedAnchorSlot(sealId, bundle.toString(), item.optJSONObject("anchor_proof")?.toString()) }
                 // No plaintext path runs until this device independently verifies the finalized
                 // transaction that committed the batch root containing this exact leaf.
                 if (anchorSlot < 0) {
@@ -2192,7 +2225,7 @@ private fun ConversationScreen(
                     continue
                 }
                 if (anchorSlot == 0L) {
-                    anchorRetries[sealId] = nextAnchorRetry(retry)
+                    anchorRetries[sealId] = nextAnchorRetry(retry, sealId)
                     continue // not finalized/provable yet; retry with bounded backoff
                 }
                 verifiedAnchors[sealId] = anchorSlot
@@ -2255,6 +2288,7 @@ private fun ConversationScreen(
                     // Was this photo sitting behind a countdown a moment ago? Has to be read
                     // BEFORE the placeholder is dropped, and it is what earns the reveal halo.
                     val cameOutOfLock = got != null && messages.any { it.lockedSealId == sealId }
+                    if (got != null) InboxSync.stopTyping(bundle.optString("sender_id_pub"))
                     if (got != null) {
                         // replace the locked placeholder, if one is on screen
                         messages.indexOfFirst { it.lockedSealId == sealId }.takeIf { it >= 0 }?.let { messages.removeAt(it) }
@@ -2339,6 +2373,7 @@ private fun ConversationScreen(
                     seen.add(sealId)
                     val text = opened.optString("plaintext")
                     val sender = bundle.optString("sender_id_pub") // sender's stable identity_pub
+                    InboxSync.stopTyping(sender) // their message is here: no longer "typing…"
                     // Carry the destroy deadline across, exactly as the media path above does.
                     // Without this the recipient's copy of a self-destructing TEXT message lands
                     // with destroyAt = 0 and never burns — the countdown only ever ran on the
@@ -2416,9 +2451,13 @@ private fun ConversationScreen(
         }
     }
 
-    // live receive: poll every 1.5 s while the conversation is open
+    // live receive: poll every 1.5 s while the conversation is open, every 0.4 s while the
+    // other person is typing to us (their message is about to land)
     LaunchedEffect(myTag, real) {
-        if (real && myTag.isNotBlank()) while (true) { poll(); delay(CONVERSATION_POLL_MILLIS) }
+        if (real && myTag.isNotBlank()) while (true) {
+            poll()
+            delay(if (InboxSync.isHot(chat.identityPub)) HOT_POLL_MS else CONVERSATION_POLL_MILLIS)
+        }
     }
 
     // ── Send-before-Send (FastMedia.kt) ──
@@ -2426,6 +2465,8 @@ private fun ConversationScreen(
     // its encrypted pieces upload, and the recipient's phone pulls them down, before Send.
     // Send then only seals what is already on its way.
     var pendingPre by remember { mutableStateOf<PreSend?>(null) }
+    // whether `pendingPre` was made full size; flipping "Full size" afterwards rebuilds it at Send
+    var stagedOriginal by remember { mutableStateOf(false) }
     var recordingPre by remember { mutableStateOf<PreSend?>(null) }
     var showCamera by remember { mutableStateOf(false) }
     var discardRecording by remember { mutableStateOf(false) }
@@ -2439,17 +2480,40 @@ private fun ConversationScreen(
 
     fun newPreSend(): PreSend = PreSend(ctx, chat.devicePub, myIdentitySeed).start()
 
-    /** Stage a picked photo/video in the composer. A video starts going out right away. */
+    /** Resize a photo (unless full size) and hand it to [pre], off the main thread. */
+    fun feedPhoto(pre: PreSend, uri: android.net.Uri, mime: String, original: Boolean) {
+        scope.launch(Dispatchers.IO) {
+            val src = cacheFromUri(ctx, uri, "pick-${System.nanoTime()}")
+            if (src == null) {
+                pre.sourceFailed("unreadable")
+                return@launch
+            }
+            // `body` is what gets sealed, previewed and kept, so both ends hold the same picture.
+            val shrunk = if (original) null else compressForSend(ctx, src, false)
+            if (shrunk != null) {
+                src.delete()
+                pre.attach(shrunk, "image/jpeg") // a re-encoded photo ships as JPEG
+            } else {
+                pre.attach(src, mime)
+            }
+            pre.sourceReady()
+        }
+    }
+
+    /** Stage a picked photo/video in the composer. It starts going out right away, while the
+     *  caption is typed: the other phone has the locked pieces before Send. */
     fun stageMedia(uri: android.net.Uri) {
         pendingPre?.cancel()
         pendingPre = null
         pending = uri
+        stagedOriginal = pendingOriginal
+        if (!real) return
         val mime = ctx.contentResolver.getType(uri).orEmpty()
-        if (!real || !mime.startsWith("video")) return
         val pre = newPreSend()
         if (!pre.ok) return
         pendingPre = pre
-        VideoShrinker.feed(ctx, uri, pre, original = pendingOriginal)
+        if (mime.startsWith("video")) VideoShrinker.feed(ctx, uri, pre, original = pendingOriginal)
+        else feedPhoto(pre, uri, mime.ifBlank { "image/jpeg" }, pendingOriginal)
     }
 
     /**
@@ -2560,26 +2624,7 @@ private fun ConversationScreen(
         val isVideo = mime.startsWith("video")
         val label = caption.ifBlank { if (isVideo) "Video" else "Photo" }
         val pre = staged ?: newPreSend().also { p ->
-            if (isVideo) {
-                VideoShrinker.feed(ctx, uri, p, original)
-            } else {
-                scope.launch(Dispatchers.IO) {
-                    val src = cacheFromUri(ctx, uri, "pick-${System.nanoTime()}")
-                    if (src == null) {
-                        p.sourceFailed("unreadable")
-                        return@launch
-                    }
-                    // `body` is what gets sealed, previewed and kept, so both ends hold the same picture.
-                    val shrunk = if (original) null else compressForSend(ctx, src, false)
-                    if (shrunk != null) {
-                        src.delete()
-                        p.attach(shrunk, "image/jpeg") // a re-encoded photo ships as JPEG
-                    } else {
-                        p.attach(src, mime)
-                    }
-                    p.sourceReady()
-                }
-            }
+            if (isVideo) VideoShrinker.feed(ctx, uri, p, original) else feedPhoto(p, uri, mime, original)
         }
         val retry: (() -> PreSend?)? =
             if (isVideo) ({ newPreSend().also { VideoShrinker.sendAsIs(ctx, uri, it, mime) } }) else null
@@ -2610,7 +2655,39 @@ private fun ConversationScreen(
     // The camera writes into files/capture, the one other place the FileProvider exposes.
     var captureUri by remember { mutableStateOf<android.net.Uri?>(null) }
     val takePhoto = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
-        if (ok) captureUri?.let { pending = it }
+        if (ok) captureUri?.let { stageMedia(it) }
+    }
+
+    // ── Send while you type (FastText.kt) ──
+    // Typing tells the other phone to check its mailbox quickly; a pause in typing seals the
+    // draft and hands its leaf to the batcher, so the chain record exists by the time of Send.
+    val preseal = remember(chat.identityPub) {
+        PreSeal(scope) { text, fast, dz ->
+            val ship = JSONObject(SealCore.sealShippable(myIdentitySeed, myCard, chat.devicePub, text, fast, 0L, dz, 0L))
+            if (!ship.optBoolean("ok")) null else {
+                val queued = submitLeafForBatching(ship.optString("seal_id"), ship.getJSONObject("bundle"))
+                android.util.Log.i("FastText", "pre-sealed ${ship.optString("seal_id").take(12)} (${text.length} chars), chain record started=$queued")
+                sendTypingNote(myIdentitySeed, chat.devicePub) // keep their app checking quickly
+                if (queued) CarriedProofs.fetchSoon(scope, ship.optString("seal_id"))
+                ship.put("leaf_queued", queued)
+            }
+        }
+    }
+    val typingNoteAt = remember { longArrayOf(0L) }
+    LaunchedEffect(draft) {
+        val text = draft.trim()
+        if (!real || text.isEmpty()) return@LaunchedEffect
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - typingNoteAt[0] > TYPING_NOTE_EVERY_MS) {
+            typingNoteAt[0] = now
+            scope.launch(Dispatchers.IO) { sendTypingNote(myIdentitySeed, chat.devicePub) }
+        }
+        // A caption travels inside the photo/video; a timelocked message needs the chain slot
+        // at Send. Neither is sealed ahead.
+        if (pending != null || revealAt > 0L) return@LaunchedEffect
+        delay(PRESEAL_PAUSE_MS) // restarted by every keystroke: this runs only after a pause
+        delay(preseal.waitBeforeNext())
+        preseal.prepare(text, fastMode, destroyAt)
     }
 
     fun send() {
@@ -2619,7 +2696,9 @@ private fun ConversationScreen(
         pending?.let { uri ->
             val caption = draft.trim()
             val asIs = pendingOriginal
-            val staged = pendingPre // already uploading (Send-before-Send); handed over, not cancelled
+            // already uploading (Send-before-Send); handed over, not cancelled. If "Full size"
+            // changed since it was staged, it is the wrong version: start again.
+            val staged = pendingPre?.takeIf { stagedOriginal == asIs } ?: run { pendingPre?.cancel(); null }
             draft = ""
             pending = null
             pendingPre = null
@@ -2631,6 +2710,8 @@ private fun ConversationScreen(
         if (text.isEmpty()) return
         val fast = fastMode
         val rv = revealAt; val dz = destroyAt // capture the one-shot timelock for THIS message
+        // Sealed during a pause in typing? Then its chain record is already being made.
+        val early = if (rv == 0L) preseal.take(text, fast, dz) else { preseal.reset(); null }
         messages.add(Msg(System.nanoTime(), text, false, now(), state = State.SEALING, mode = if (fast) "FAST" else "STRICT", revealAt = rv, destroyAt = dz))
         val idx = messages.lastIndex
         draft = ""; revealAt = 0L; destroyAt = 0L // reset the timelock after each send
@@ -2645,11 +2726,21 @@ private fun ConversationScreen(
                 var sentSealId = ""
                 val ok = runCatching {
                     withContext(Dispatchers.IO) {
-                        val slot = if (rv > 0) finalizedSlot() else 0L // only needed for a reveal floor
-                        val ship = JSONObject(SealCore.sealShippable(myIdentitySeed, myCard, chat.devicePub, text, fast, rv, dz, slot))
+                        val pre = early?.first?.await()?.takeIf { it.optBoolean("ok") }
+                        val ship = pre ?: run {
+                            val slot = if (rv > 0) finalizedSlot() else 0L // only needed for a reveal floor
+                            JSONObject(SealCore.sealShippable(myIdentitySeed, myCard, chat.devicePub, text, fast, rv, dz, slot))
+                        }
                         if (!ship.optBoolean("ok")) return@withContext false
                         sentSealId = ship.optString("seal_id")
-                        shipSeal(ship)
+                        val queued = pre?.optBoolean("leaf_queued") == true
+                        android.util.Log.i(
+                            "FastText",
+                            "SENT text ${sentSealId.take(12)}: " +
+                                if (pre != null) "sealed ${early?.second} ms before Send, chain record started=$queued"
+                                else "sealed at Send",
+                        )
+                        shipSeal(ship, leafQueued = queued)
                     }
                 }.getOrDefault(false)
                 if (real && sentSealId.isNotBlank()) {
@@ -2684,8 +2775,17 @@ private fun ConversationScreen(
                 // Send-before-Send, receiving end: their video is already landing here.
                 val incoming by Prefetch.incoming.collectAsState()
                 val coming = incoming[chat.identityPub]
+                val typingNow by InboxSync.typing.collectAsState()
+                // nowSecs ticks every second, so "typing…" also goes away on its own
+                val peerTyping = nowSecs > 0 && typingNow[chat.identityPub]?.let {
+                    android.os.SystemClock.elapsedRealtime() - it < TYPING_SHOWN_MS
+                } == true
                 Text(
-                    if (coming != null) "Sending you something · ${mbLabel(coming)} here" else "Online",
+                    when {
+                        coming != null -> "Sending you something · ${mbLabel(coming)} here"
+                        peerTyping -> "typing…"
+                        else -> "Online"
+                    },
                     color = Green, fontSize = 12.sp,
                 )
             }
