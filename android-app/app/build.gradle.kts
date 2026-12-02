@@ -54,4 +54,17 @@ dependencies {
     // "Scan document" in the attach sheet: camera capture with edge detection, returning a PDF.
     // Runs in Play services, so the pages never pass through this app before they are sealed.
     implementation("com.google.android.gms:play-services-mlkit-document-scanner:16.0.0-beta1")
+    // In-app camera: records video straight at 720p so its pieces can upload while filming.
+    val camerax = "1.3.4"
+    implementation("androidx.camera:camera-core:$camerax")
+    implementation("androidx.camera:camera-camera2:$camerax")
+    implementation("androidx.camera:camera-lifecycle:$camerax")
+    implementation("androidx.camera:camera-video:$camerax")
+    implementation("androidx.camera:camera-view:$camerax")
+    // Shrinks a picked video to 720p before (and while) it is sent. 1.4.x is the last line
+    // that builds against compileSdk 34.
+    val media3 = "1.4.1"
+    implementation("androidx.media3:media3-transformer:$media3")
+    implementation("androidx.media3:media3-effect:$media3")
+    implementation("androidx.media3:media3-common:$media3")
 }

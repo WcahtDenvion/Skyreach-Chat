@@ -576,7 +576,7 @@ private fun qrBitmap(text: String, size: Int = 480): androidx.compose.ui.graphic
 }
 
 // Delivery services (see Server above). Ship ciphertext to the relay + shares to gateways.
-private fun httpPost(url: String, body: String): Int = try {
+internal fun httpPost(url: String, body: String): Int = try {
     val conn = (java.net.URL(url).openConnection() as java.net.HttpURLConnection).apply {
         requestMethod = "POST"; doOutput = true; connectTimeout = 4000; readTimeout = 4000
         setRequestProperty("Content-Type", "application/json")
@@ -585,7 +585,7 @@ private fun httpPost(url: String, body: String): Int = try {
     conn.responseCode
 } catch (e: Exception) { -1 }
 
-private fun httpGet(url: String): String? = try {
+internal fun httpGet(url: String): String? = try {
     val conn = (java.net.URL(url).openConnection() as java.net.HttpURLConnection).apply { connectTimeout = 4000; readTimeout = 4000 }
     if (conn.responseCode == 200) conn.inputStream.bufferedReader().use { it.readText() } else null
 } catch (e: Exception) { null }
@@ -621,7 +621,7 @@ private fun sendReadReceipts(peerDevicePub: String, sealIds: Collection<String>,
  *  The batcher, the relays and the gateways are independent, so they are contacted at the same
  *  time. Done one after another (as before) a send cost about ten WAN round trips, several of
  *  them to the far server, before the message was fully out. */
-private suspend fun shipSeal(ship: JSONObject): Boolean = coroutineScope {
+internal suspend fun shipSeal(ship: JSONObject): Boolean = coroutineScope {
     val tag = ship.optString("mailbox_tag")
     val sealId = ship.optString("seal_id")
     // carry seal_id alongside the ciphertext so the recipient (who has neither) can collect shares.
@@ -747,43 +747,12 @@ private fun finalizedSlot(): Long {
     return 0
 }
 
-/** Upload one encrypted media chunk to EVERY relay, addressed by its ciphertext hash.
- *  The relay verifies the hash matches the bytes, so it cannot substitute a chunk — and it
- *  holds no key, so it can never open one. True if at least one relay stored it. */
-private fun uploadBlob(hashHex: String, bytes: ByteArray): Boolean {
-    var ok = false
-    for (r in Server.relays) {
-        try {
-            val conn = (java.net.URL("$r/blob/$hashHex").openConnection() as java.net.HttpURLConnection).apply {
-                requestMethod = "PUT"; doOutput = true
-                connectTimeout = 8000; readTimeout = 60000 // uploads are not 4-second work
-                setRequestProperty("Content-Type", "application/octet-stream")
-                setFixedLengthStreamingMode(bytes.size) // stream it; don't buffer a second copy
-            }
-            conn.outputStream.use { it.write(bytes) }
-            if (conn.responseCode in 200..299) ok = true
-        } catch (_: Exception) { /* try the next relay */ }
-    }
-    return ok
-}
-
-/** Fetch one encrypted chunk from whichever relay still has it. */
-private fun downloadBlob(hashHex: String): ByteArray? {
-    for (r in Server.relays) {
-        try {
-            val conn = (java.net.URL("$r/blob/$hashHex").openConnection() as java.net.HttpURLConnection).apply {
-                connectTimeout = 8000; readTimeout = 60000
-            }
-            if (conn.responseCode == 200) return conn.inputStream.use { it.readBytes() }
-        } catch (_: Exception) { /* try the next relay */ }
-    }
-    return null
-}
-
 // ───────────────────────────── media send / receive ─────────────────────────
 //
 // The picked file is copied into the app cache, sealed by Rust into encrypted chunks on
 // disk, and only those chunks are uploaded. The readable original never leaves the device.
+// Uploading and downloading the chunks lives in FastMedia.kt (Pieces, PreSend, Prefetch):
+// each chunk goes to ONE relay and the relays copy it between themselves.
 
 /**
  * What an opened media seal turned out to be.
@@ -792,13 +761,6 @@ private fun downloadBlob(hashHex: String): ByteArray? {
  * deliberately AS a document has an image mime but must still arrive as a file, untouched.
  */
 private data class GotMedia(val path: String, val mime: String, val caption: String, val kind: String)
-
-/**
- * The core refuses to seal anything larger in one item (seal-ffi's MAX_MEDIA_BYTES): it holds
- * the plaintext in memory while chunking. Streaming is the follow-up that lifts this — until
- * then the sheet must not advertise a limit the core will reject.
- */
-private const val MAX_SEAL_BYTES = 64L * 1024 * 1024
 
 /** The name the picker shows for a content:// item, for a document bubble. */
 private fun displayName(ctx: Context, uri: android.net.Uri): String {
@@ -907,38 +869,30 @@ private fun uprightCopy(src: java.io.File, bmp: android.graphics.Bitmap): androi
     )
 } catch (_: Exception) { bmp }
 
-/** Upload every encrypted chunk listed by `sealMediaFile`, then delete the local copies. */
-private fun uploadChunks(sealed: JSONObject): Boolean {
-    val chunks = sealed.optJSONArray("chunks") ?: return false
-    for (i in 0 until chunks.length()) {
-        val c = chunks.getJSONObject(i)
-        val f = java.io.File(c.optString("path"))
-        val bytes = runCatching { f.readBytes() }.getOrNull() ?: return false
-        if (!uploadBlob(c.optString("hash"), bytes)) return false
-        f.delete() // the relay has it now; no need to keep ciphertext on the sender
-    }
-    return true
-}
-
 /**
- * Receive one media seal: open the manifest, fetch every chunk the relay is holding, then
- * decrypt and reassemble. Returns (localPath, mime), or null while it is still locked or
- * the chunks have not all arrived — the caller simply retries on the next poll.
+ * Receive one media seal: open the manifest, fetch every chunk not already here, then decrypt
+ * and reassemble. Returns (localPath, mime), or null while it is still locked or the chunks
+ * have not all arrived — the caller simply retries on the next poll.
+ *
+ * With Send-before-Send the chunks are usually here already: [Prefetch] pulled them into the
+ * same `chunks/<sealId>` folder while the sender was still recording, so opening is local.
  */
-private fun receiveMedia(ctx: Context, deviceSeed: String, sealId: String, bundle: String, shares: String, slot: Long): GotMedia? {
+private suspend fun receiveMedia(ctx: Context, deviceSeed: String, sealId: String, bundle: String, shares: String, slot: Long): GotMedia? {
     val previewPath = java.io.File(ctx.cacheDir, "pv-$sealId.jpg").path
     val info = runCatching { JSONObject(SealCore.openMediaInfo(deviceSeed, bundle, shares, previewPath, slot)) }.getOrNull() ?: return null
     if (!info.optBoolean("ok")) return null // locked, or not enough shares released yet
 
     val chunkDir = java.io.File(ctx.cacheDir, "chunks/$sealId").apply { mkdirs() }
     val hashes = info.optJSONArray("chunks") ?: return null
-    for (i in 0 until hashes.length()) {
-        val h = hashes.getString(i)
-        val f = java.io.File(chunkDir, h)
-        if (f.exists()) continue // resume: never re-download a chunk we already hold
-        val bytes = downloadBlob(h) ?: return null
-        f.writeBytes(bytes)
-    }
+    val all = (0 until hashes.length()).map { hashes.getString(it) }
+    val missing = all.filter { !java.io.File(chunkDir, it).exists() } // resume: never fetch one twice
+    val t0 = android.os.SystemClock.elapsedRealtime()
+    if (missing.isNotEmpty() && !Pieces.fetchAll(chunkDir, missing)) return null
+    android.util.Log.i(
+        "FastMedia",
+        "receive ${sealId.take(12)}: ${all.size - missing.size} of ${all.size} piece(s) were already here; " +
+            "fetched ${missing.size} in ${android.os.SystemClock.elapsedRealtime() - t0} ms",
+    )
 
     val mime = info.optString("mime_type", "application/octet-stream")
     val caption = info.optString("caption")
@@ -956,7 +910,13 @@ private fun receiveMedia(ctx: Context, deviceSeed: String, sealId: String, bundl
     val done = runCatching {
         JSONObject(SealCore.openMediaFile(deviceSeed, bundle, shares, chunkDir.path, out.path, slot))
     }.getOrNull() ?: return null
-    if (!done.optBoolean("ok")) return null
+    if (!done.optBoolean("ok")) {
+        // A stored chunk that is not the one the manifest names (a bad relay or a damaged
+        // file) would otherwise be skipped as "already here" on every retry, forever.
+        val bad = Regex("chunk (\\d+) does not match").find(done.optString("reason"))?.groupValues?.get(1)?.toIntOrNull()
+        if (bad != null && bad in all.indices) java.io.File(chunkDir, all[bad]).delete()
+        return null
+    }
     chunkDir.deleteRecursively() // plaintext is assembled; the ciphertext copies are dead weight
     return GotMedia(out.path, mime, caption, info.optString("kind"))
 }
@@ -1192,6 +1152,14 @@ private fun App(proto: String) {
                     }
                 }
                 if (item.has("receipt")) continue
+                // "A video is on its way": start pulling its locked pieces down now.
+                if (item.has("prefetch")) {
+                    Prefetch.consider(
+                        ctx, item, identity.optString("device_pub"),
+                        contacts.map { it.identityPub }.toSet(),
+                    ) { it in seenGlobal }
+                    continue
+                }
                 val bundle = item.optJSONObject("bundle") ?: continue
                 if (sealId.isBlank() || sealId in seenGlobal) continue
                 val retry = anchorRetriesGlobal[sealId]
@@ -2155,6 +2123,8 @@ private fun ConversationScreen(
     // A picked photo/video waiting in the composer. It is NOT sent until the user taps send,
     // so a caption can be typed alongside it.
     var pending by remember { mutableStateOf<android.net.Uri?>(null) }
+    // "Full size" stages exactly like Photos does but skips the resize on the way out.
+    var pendingOriginal by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) { if (messages.isNotEmpty()) listState.scrollToItem(messages.lastIndex) }
 
@@ -2199,6 +2169,14 @@ private fun ConversationScreen(
                     }
                 }
                 if (item.has("receipt")) continue
+                // "A video is on its way": start pulling its locked pieces down now.
+                if (item.has("prefetch")) {
+                    Prefetch.consider(
+                        ctx, item, myDevicePub,
+                        loadContacts(store).map { it.identityPub }.toSet(),
+                    ) { it in seen }
+                    continue
+                }
                 val bundle = item.optJSONObject("bundle") ?: continue
                 if (sealId.isBlank() || sealId in seen) continue
                 val retry = anchorRetries[sealId]
@@ -2443,17 +2421,108 @@ private fun ConversationScreen(
         if (real && myTag.isNotBlank()) while (true) { poll(); delay(CONVERSATION_POLL_MILLIS) }
     }
 
+    // ── Send-before-Send (FastMedia.kt) ──
+    // A staged video starts going out the moment it is picked, or while it is being recorded:
+    // its encrypted pieces upload, and the recipient's phone pulls them down, before Send.
+    // Send then only seals what is already on its way.
+    var pendingPre by remember { mutableStateOf<PreSend?>(null) }
+    var recordingPre by remember { mutableStateOf<PreSend?>(null) }
+    var showCamera by remember { mutableStateOf(false) }
+    var discardRecording by remember { mutableStateOf(false) }
+    DisposableEffect(Unit) {
+        onDispose {
+            // Leaving the chat abandons whatever was staged but never sent.
+            pendingPre?.cancel()
+            recordingPre?.cancel()
+        }
+    }
+
+    fun newPreSend(): PreSend = PreSend(ctx, chat.devicePub, myIdentitySeed).start()
+
+    /** Stage a picked photo/video in the composer. A video starts going out right away. */
+    fun stageMedia(uri: android.net.Uri) {
+        pendingPre?.cancel()
+        pendingPre = null
+        pending = uri
+        val mime = ctx.contentResolver.getType(uri).orEmpty()
+        if (!real || !mime.startsWith("video")) return
+        val pre = newPreSend()
+        if (!pre.ok) return
+        pendingPre = pre
+        VideoShrinker.feed(ctx, uri, pre, original = pendingOriginal)
+    }
+
     /**
-     * Seal and ship a picked photo/video. The readable file is copied into our cache only so
-     * Rust can chunk-encrypt it; ONLY the encrypted chunks are uploaded, and they go to the
-     * relay addressed by ciphertext hash. The sender's own copy stays local for the bubble.
+     * Seal and ship one media item through a [PreSend] (which may already be uploading), with
+     * a SEALING bubble until it is out. `retry` rebuilds the item from the untouched original
+     * when shrinking a video failed.
      */
+    fun shipMedia(
+        pre: PreSend,
+        label: String,
+        bubble: Kind,
+        sealKind: String,
+        sealCaption: String,
+        ext: String,
+        asFile: Boolean,
+        withPreview: Boolean,
+        retry: (() -> PreSend?)? = null,
+    ) {
+        val fast = fastMode
+        val rv = revealAt; val dz = destroyAt
+        messages.add(
+            Msg(
+                System.nanoTime(), label, false, now(), kind = bubble, state = State.SEALING,
+                mode = if (fast) "FAST" else "STRICT", revealAt = rv, destroyAt = dz,
+            )
+        )
+        val idx = messages.lastIndex
+        revealAt = 0L; destroyAt = 0L
+        scope.launch {
+            listState.animateScrollToItem(messages.lastIndex)
+            var item = pre
+            var result: Triple<String, String, Long>? = null
+            for (attempt in 0..1) {
+                val current = item
+                result = withContext(Dispatchers.IO) {
+                    val src = current.awaitSource() ?: return@withContext null
+                    val slot = if (rv > 0) finalizedSlot() else 0L // only needed for a reveal floor
+                    val preview = if (withPreview) buildPreview(ctx, src, sealKind == "video") else null
+                    val size = src.length()
+                    val sealed = current.finish(myCard, sealKind, sealCaption, preview?.path ?: "", fast, rv, dz, slot)
+                    preview?.delete()
+                    if (sealed == null) return@withContext null
+                    val sid = sealed.optString("seal_id")
+                    // keep OUR readable copy so the sent bubble can open it
+                    val mediaDir = java.io.File(ctx.filesDir, "media").apply { mkdirs() }
+                    val mine = java.io.File(mediaDir, "sent-$sid$ext")
+                    Triple(if (current.keepSourceAs(mine)) mine.path else "", sid, size)
+                }
+                if (result != null || current.failure != "shrink" || retry == null) break
+                item = retry() ?: break // shrinking failed: send the original instead
+            }
+            val r = result
+            if (r != null) {
+                messages[idx] = messages[idx].copy(
+                    state = State.OPENED, sealedFor = chat.name, mediaPath = r.first, mediaMime = item.mime,
+                    mediaSize = r.third, sealId = r.second, read = false,
+                )
+                store.addThreadMsg(chat.identityPub, r.second, label, false, media = r.first, mime = item.mime, destroyAt = dz, asFile = asFile)
+            } else {
+                messages.removeAt(idx)
+                val why = if (item.failure == "too_big") "$label is over the 512 MB limit for one item"
+                else "Couldn't send $label — check the server"
+                android.widget.Toast.makeText(ctx, why, android.widget.Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
     /**
      * Seal and send an arbitrary file, byte for byte — no resize, no re-encode.
      *
      * Goes out immediately rather than staging in the composer: there is no thumbnail to show
-     * and nothing useful to caption. The core already understands `ContentKind::File`, so the
-     * only new thing here is the bubble at each end.
+     * and nothing useful to caption. Its pieces upload several at a time, and the recipient's
+     * phone starts pulling them down while the rest are still going up.
      */
     fun sendFile(uri: android.net.Uri) {
         if (!real) {
@@ -2462,153 +2531,66 @@ private fun ConversationScreen(
         }
         val mime = ctx.contentResolver.getType(uri) ?: "application/octet-stream"
         val name = displayName(ctx, uri)
-        val fast = fastMode
-        val rv = revealAt; val dz = destroyAt
-        messages.add(
-            Msg(
-                System.nanoTime(), name, false, now(), kind = Kind.FILE, state = State.SEALING,
-                mode = if (fast) "FAST" else "STRICT", revealAt = rv, destroyAt = dz, mediaMime = mime,
-            )
-        )
-        val idx = messages.lastIndex
-        revealAt = 0L; destroyAt = 0L
-        var sentSealId = ""
-        var sentSize = 0L
-        scope.launch {
-            listState.animateScrollToItem(messages.lastIndex)
-            val result = withContext(Dispatchers.IO) {
-                val src = cacheFromUri(ctx, uri, "doc-${System.nanoTime()}") ?: return@withContext null
-                // Refuse here rather than letting the core reject it after the copy: the error it
-                // returns is opaque, and the user deserves to know which limit they hit.
-                if (src.length() > MAX_SEAL_BYTES) { src.delete(); return@withContext "TOO_BIG" }
-                sentSize = src.length()
-                val chunkDir = java.io.File(ctx.cacheDir, "out-${System.nanoTime()}")
-                val slot = if (rv > 0) finalizedSlot() else 0L
-                val sealed = runCatching {
-                    JSONObject(
-                        SealCore.sealMediaFile(
-                            myIdentitySeed, myCard, chat.devicePub, src.path, mime,
-                            "file", fileCaption(name, ""), "", chunkDir.path, fast, rv, dz, slot,
-                        )
-                    )
-                }.getOrNull()
-                if (sealed == null || !sealed.optBoolean("ok")) {
-                    chunkDir.deleteRecursively(); src.delete()
-                    return@withContext null
-                }
-                val up = uploadChunks(sealed)
-                chunkDir.deleteRecursively()
-                if (!up) { src.delete(); return@withContext null }
-                if (!shipSeal(sealed)) { src.delete(); return@withContext null }
-                sentSealId = sealed.optString("seal_id")
-                // keep OUR readable copy so the sent bubble can open it
-                val mediaDir = java.io.File(ctx.filesDir, "media").apply { mkdirs() }
-                val mine = java.io.File(mediaDir, "sent-$sentSealId-$name")
-                src.copyTo(mine, overwrite = true); src.delete()
-                mine.path
-            }
-            if (result == "TOO_BIG") {
-                messages.removeAt(idx)
-                android.widget.Toast.makeText(
-                    ctx, "$name is over the 64 MB limit for one seal", android.widget.Toast.LENGTH_LONG,
-                ).show()
-            } else if (result != null) {
-                messages[idx] = messages[idx].copy(
-                    state = State.OPENED, sealedFor = chat.name, mediaPath = result, mediaMime = mime,
-                    mediaSize = sentSize, sealId = sentSealId, read = false,
-                )
-                if (sentSealId.isNotBlank()) {
-                    store.addThreadMsg(chat.identityPub, sentSealId, name, false, media = result, mime = mime, destroyAt = dz, asFile = true)
-                }
-            } else {
-                messages.removeAt(idx)
-                android.widget.Toast.makeText(ctx, "Couldn't send $name — check the server", android.widget.Toast.LENGTH_SHORT).show()
+        val pre = newPreSend()
+        scope.launch(Dispatchers.IO) {
+            val src = cacheFromUri(ctx, uri, "doc-${System.nanoTime()}")
+            when {
+                src == null -> pre.sourceFailed("unreadable")
+                // Refuse here rather than after the upload: the user deserves to know which
+                // limit they hit.
+                src.length() > MAX_STREAM_BYTES -> { src.delete(); pre.sourceFailed("too_big") }
+                else -> { pre.attach(src, mime); pre.sourceReady() }
             }
         }
+        shipMedia(pre, name, Kind.FILE, "file", fileCaption(name, ""), "-$name", asFile = true, withPreview = false)
     }
 
-    fun sendMedia(uri: android.net.Uri, caption: String, original: Boolean = false) {
+    /**
+     * Seal and ship a photo or video. A staged video arrives with its [PreSend] already
+     * uploading; anything else gets one here. Photos are resized first (see compressForSend),
+     * videos shrunk to 720p (see VideoShrinker) unless "full size" was chosen.
+     */
+    fun sendMedia(uri: android.net.Uri, caption: String, original: Boolean = false, staged: PreSend? = null) {
         if (!real) {
+            staged?.cancel()
             android.widget.Toast.makeText(ctx, "Add this person as a contact first", android.widget.Toast.LENGTH_SHORT).show()
             return
         }
         val mime = ctx.contentResolver.getType(uri) ?: "image/jpeg"
         val isVideo = mime.startsWith("video")
         val label = caption.ifBlank { if (isVideo) "Video" else "Photo" }
-        val fast = fastMode
-        val rv = revealAt; val dz = destroyAt
-        messages.add(
-            Msg(
-                System.nanoTime(), label, false, now(), kind = Kind.IMAGE, state = State.SEALING,
-                mode = if (fast) "FAST" else "STRICT", revealAt = rv, destroyAt = dz,
-            )
-        )
-        val idx = messages.lastIndex
-        revealAt = 0L; destroyAt = 0L
-        var sentSealId = "" // captured inside the IO block so the receipt can match this photo
-        var sentMime = mime // a re-encoded photo ships as JPEG whatever the original was
-        scope.launch {
-            listState.animateScrollToItem(messages.lastIndex)
-            val result = withContext(Dispatchers.IO) {
-                val src = cacheFromUri(ctx, uri, "pick-${System.nanoTime()}") ?: return@withContext null
-                // Send a resized copy rather than the camera original — see compressForSend.
-                // `body` is what actually gets sealed, previewed and kept locally, so both ends
-                // hold the same picture.
-                val shrunk = if (original) null else compressForSend(ctx, src, isVideo)
-                val body = shrunk ?: src
-                sentMime = if (shrunk != null) "image/jpeg" else mime
-                val cleanup = { if (shrunk != null) src.delete(); body.delete() }
-                val preview = buildPreview(ctx, body, isVideo)
-                val chunkDir = java.io.File(ctx.cacheDir, "out-${System.nanoTime()}")
-                val slot = if (rv > 0) finalizedSlot() else 0L // only needed for a reveal floor
-                val sealed = runCatching {
-                    JSONObject(
-                        SealCore.sealMediaFile(
-                            myIdentitySeed, myCard, chat.devicePub, body.path, sentMime,
-                            if (isVideo) "video" else "image", caption,
-                            preview?.path ?: "", chunkDir.path, fast, rv, dz, slot,
-                        )
-                    )
-                }.getOrNull()
-                preview?.delete()
-                if (sealed == null || !sealed.optBoolean("ok")) {
-                    chunkDir.deleteRecursively(); cleanup()
-                    return@withContext null
-                }
-                // upload the opaque chunks, then the manifest bundle + key shares
-                val up = uploadChunks(sealed)
-                chunkDir.deleteRecursively()
-                if (!up) { cleanup(); return@withContext null }
-                if (!shipSeal(sealed)) { cleanup(); return@withContext null }
-                sentSealId = sealed.optString("seal_id")
-                // keep OUR readable copy locally so the sent bubble can render it
-                val mediaDir = java.io.File(ctx.filesDir, "media").apply { mkdirs() }
-                val mine = java.io.File(mediaDir, "sent-${sealed.optString("seal_id")}.${if (isVideo) "mp4" else "jpg"}")
-                body.copyTo(mine, overwrite = true); cleanup()
-                mine.path
-            }
-            if (result != null) {
-                // Store under the SEAL ID, like text does: a read receipt names the seal, and
-                // that is the only identifier both devices share. Under a local counter a photo
-                // could never be matched to its receipt, so its R stayed grey forever.
-                messages[idx] = messages[idx].copy(
-                    state = State.OPENED, sealedFor = chat.name, mediaPath = result, mediaMime = sentMime,
-                    sealId = sentSealId, read = false,
-                )
-                if (sentSealId.isNotBlank()) {
-                    store.addThreadMsg(chat.identityPub, sentSealId, label, false, media = result, mime = sentMime, destroyAt = dz)
-                }
+        val pre = staged ?: newPreSend().also { p ->
+            if (isVideo) {
+                VideoShrinker.feed(ctx, uri, p, original)
             } else {
-                messages.removeAt(idx)
-                android.widget.Toast.makeText(ctx, "Couldn't send $label — check the server", android.widget.Toast.LENGTH_SHORT).show()
+                scope.launch(Dispatchers.IO) {
+                    val src = cacheFromUri(ctx, uri, "pick-${System.nanoTime()}")
+                    if (src == null) {
+                        p.sourceFailed("unreadable")
+                        return@launch
+                    }
+                    // `body` is what gets sealed, previewed and kept, so both ends hold the same picture.
+                    val shrunk = if (original) null else compressForSend(ctx, src, false)
+                    if (shrunk != null) {
+                        src.delete()
+                        p.attach(shrunk, "image/jpeg") // a re-encoded photo ships as JPEG
+                    } else {
+                        p.attach(src, mime)
+                    }
+                    p.sourceReady()
+                }
             }
         }
+        val retry: (() -> PreSend?)? =
+            if (isVideo) ({ newPreSend().also { VideoShrinker.sendAsIs(ctx, uri, it, mime) } }) else null
+        shipMedia(
+            pre, label, Kind.IMAGE, if (isVideo) "video" else "image", caption,
+            if (isVideo) ".mp4" else ".jpg", asFile = false, withPreview = true, retry = retry,
+        )
     }
 
-    val pickMedia = rememberMediaPicker { uri -> pending = uri } // stage it; the user captions + sends
+    val pickMedia = rememberMediaPicker { uri -> stageMedia(uri) } // stage it; the user captions + sends
     var showAttach by remember { mutableStateOf(false) }
-    // "Full size" stages exactly like Photos does but skips the resize on the way out.
-    var pendingOriginal by remember { mutableStateOf(false) }
     // A document goes straight out: there is nothing to preview and nothing to caption.
     var pickedDoc by remember { mutableStateOf<android.net.Uri?>(null) }
     var showDocSheet by remember { mutableStateOf(false) }
@@ -2637,10 +2619,12 @@ private fun ConversationScreen(
         pending?.let { uri ->
             val caption = draft.trim()
             val asIs = pendingOriginal
+            val staged = pendingPre // already uploading (Send-before-Send); handed over, not cancelled
             draft = ""
             pending = null
+            pendingPre = null
             pendingOriginal = false
-            sendMedia(uri, caption, original = asIs)
+            sendMedia(uri, caption, original = asIs, staged = staged)
             return
         }
         val text = draft.trim()
@@ -2697,7 +2681,13 @@ private fun ConversationScreen(
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
                 Text(chat.name, color = Ink, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-                Text("Online", color = Green, fontSize = 12.sp)
+                // Send-before-Send, receiving end: their video is already landing here.
+                val incoming by Prefetch.incoming.collectAsState()
+                val coming = incoming[chat.identityPub]
+                Text(
+                    if (coming != null) "Sending you something · ${mbLabel(coming)} here" else "Online",
+                    color = Green, fontSize = 12.sp,
+                )
             }
             // subtle seal-mode toggle
             IconButton(onClick = { fastMode = !fastMode }) {
@@ -2739,13 +2729,60 @@ private fun ConversationScreen(
             onAttach = { pickMedia.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) },
             onSend = ::send,
             attachment = pending,
-            onClearAttachment = { pending = null; pendingOriginal = false },
+            onClearAttachment = { pendingPre?.cancel(); pendingPre = null; pending = null; pendingOriginal = false },
+            attachmentNote = pendingPre?.status?.collectAsState()?.value,
         )
     }
 
     // A picked document goes out on its own, so it is handled here rather than in send().
     LaunchedEffect(pickedDoc) {
         pickedDoc?.let { sendFile(it); pickedDoc = null }
+    }
+
+    // In-app camera: tap for a photo; record a video and it uploads while you film.
+    if (showCamera) androidx.compose.ui.window.Dialog(
+        onDismissRequest = { discardRecording = true; showCamera = false },
+        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        CameraScreen(
+            onPhoto = { f ->
+                showCamera = false
+                stageMedia(androidx.core.content.FileProvider.getUriForFile(ctx, "${ctx.packageName}.files", f))
+            },
+            onVideoStarted = { f ->
+                recordingPre?.cancel()
+                recordingPre = if (real) newPreSend().takeIf { it.ok }?.also {
+                    it.attach(f, "video/mp4")
+                    it.status.value = "Sending ahead while you record…"
+                } else null
+            },
+            onVideoStopped = { f, ok ->
+                val pre = recordingPre
+                recordingPre = null
+                showCamera = false
+                if (!ok || discardRecording) {
+                    pre?.cancel()
+                    f.delete()
+                    if (!ok) android.widget.Toast.makeText(ctx, "The recording didn't save", android.widget.Toast.LENGTH_SHORT).show()
+                } else {
+                    pre?.status?.value = "Ready"
+                    pre?.sourceReady()
+                    pendingPre?.cancel()
+                    pending = androidx.core.content.FileProvider.getUriForFile(ctx, "${ctx.packageName}.files", f)
+                    pendingPre = pre
+                }
+            },
+            onUnavailable = {
+                // No usable camera through CameraX: fall back to the system camera app (photo).
+                showCamera = false
+                val dir = java.io.File(ctx.filesDir, "capture").apply { mkdirs() }
+                val f = java.io.File(dir, "cam-${System.nanoTime()}.jpg")
+                val u = androidx.core.content.FileProvider.getUriForFile(ctx, "${ctx.packageName}.files", f)
+                captureUri = u
+                takePhoto.launch(u)
+            },
+            onClose = { discardRecording = true; showCamera = false },
+        )
     }
 
     if (showAttach) AttachSheet(
@@ -2756,15 +2793,12 @@ private fun ConversationScreen(
         },
         onCamera = {
             showAttach = false
-            val dir = java.io.File(ctx.filesDir, "capture").apply { mkdirs() }
-            val f = java.io.File(dir, "cam-${System.nanoTime()}.jpg")
-            val u = androidx.core.content.FileProvider.getUriForFile(ctx, "${ctx.packageName}.files", f)
-            captureUri = u
-            takePhoto.launch(u)
+            discardRecording = false
+            showCamera = true
         },
         onDocument = { showAttach = false; showDocSheet = true },
         // Tapping the roll stages the picture exactly as the picker does.
-        onPickRecent = { u -> showAttach = false; pending = u },
+        onPickRecent = { u -> showAttach = false; stageMedia(u) },
         fullSize = pendingOriginal,
         onFullSize = { pendingOriginal = it },
     )
@@ -2947,7 +2981,7 @@ private fun AttachSheet(
  * The second sheet, behind Document.
  *
  * The limit in the subtitle is the real one the core enforces, not a round marketing number —
- * see MAX_SEAL_BYTES.
+ * see MAX_STREAM_BYTES (FastMedia.kt) and seal-ffi's MAX_STREAM_MEDIA_BYTES.
  */
 @Composable
 @OptIn(ExperimentalMaterial3Api::class)
@@ -2963,7 +2997,7 @@ private fun DocumentSheet(
                 Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
                     Text("Choose document", color = Ink, fontSize = 21.sp, fontWeight = FontWeight.Bold)
                     Spacer(Modifier.height(5.dp))
-                    Text("Send original files up to 64 MB.", color = Sub, fontSize = 15.sp)
+                    Text("Send original files up to ${MAX_STREAM_BYTES / (1024 * 1024)} MB.", color = Sub, fontSize = 15.sp)
                 }
                 Box(
                     Modifier.align(Alignment.TopEnd).size(38.dp).clip(CircleShape)
@@ -3678,6 +3712,8 @@ private fun Composer(
     onSend: () -> Unit,
     attachment: android.net.Uri? = null,
     onClearAttachment: () -> Unit = {},
+    /** What a staged video is doing right now ("Sending ahead · 4.2 MB"), or null. */
+    attachmentNote: String? = null,
 ) {
   val ctx = LocalContext.current
   Column(Modifier.fillMaxWidth().background(Color.White)) {
@@ -3734,7 +3770,7 @@ private fun Composer(
             Spacer(Modifier.width(12.dp))
             Column {
                 Text("Ready to seal", color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                Text("Add a caption, then send", color = Sub, fontSize = 11.sp)
+                Text(attachmentNote?.let { "$it · add a caption, then send" } ?: "Add a caption, then send", color = Sub, fontSize = 11.sp)
             }
         }
     }

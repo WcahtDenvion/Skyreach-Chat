@@ -484,35 +484,8 @@ var gatewayURLs: [String] {
 }
 
 // ───────────────────────── media blob transport ─────────────────────────────
-
-/// Upload one encrypted media chunk to EVERY relay, addressed by its ciphertext hash.
-/// The relay verifies the hash matches the bytes, so it cannot substitute a chunk — and it
-/// holds no key, so it can never open one. True if at least one relay stored it.
-func uploadBlob(_ hashHex: String, _ bytes: Data) async -> Bool {
-    var ok = false
-    for r in relayURLs {
-        guard let url = URL(string: "\(r)/blob/\(hashHex)") else { continue }
-        var req = URLRequest(url: url)
-        req.httpMethod = "PUT"
-        req.timeoutInterval = 60 // uploads are not 4-second work
-        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-        if let (_, resp) = try? await URLSession.shared.upload(for: req, from: bytes),
-           (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? -1) { ok = true }
-    }
-    return ok
-}
-
-/// Fetch one encrypted chunk from whichever relay still has it.
-func downloadBlob(_ hashHex: String) async -> Data? {
-    for r in relayURLs {
-        guard let url = URL(string: "\(r)/blob/\(hashHex)") else { continue }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 60
-        if let (data, resp) = try? await URLSession.shared.data(for: req),
-           (resp as? HTTPURLResponse)?.statusCode == 200 { return data }
-    }
-    return nil
-}
+// Upload/download of encrypted pieces lives in FastMedia.swift (Pieces, PreSend, Prefetch):
+// each piece goes to ONE relay (the nearest) and the relays copy it between themselves.
 
 @discardableResult
 func httpPost(_ urlStr: String, _ body: String) async -> Int {
@@ -670,19 +643,6 @@ func compressForSend(_ src: URL, isVideo: Bool) -> URL? {
     return out
 }
 
-/// Upload every encrypted chunk listed by `sealMediaFile`, then delete the local copies.
-func uploadChunks(_ sealed: [String: Any]) async -> Bool {
-    guard let chunks = sealed["chunks"] as? [[String: Any]] else { return false }
-    for c in chunks {
-        guard let path = c["path"] as? String, let hash = c["hash"] as? String,
-              let bytes = FileManager.default.contents(atPath: path) else { return false }
-        let stored = await uploadBlob(hash, bytes)
-        if !stored { return false }
-        try? FileManager.default.removeItem(atPath: path) // the relay has it; don't keep ciphertext
-    }
-    return true
-}
-
 /// A video picked from the library, delivered as a FILE rather than as `Data` — a 40 MB
 /// clip loaded as `Data` would sit in memory in full, and Rust wants a path anyway.
 struct PickedMovie: Transferable {
@@ -730,21 +690,31 @@ func receiveMedia(_ deviceSeed: String, _ sealId: String, _ bundle: String, _ sh
           (info["ok"] as? Bool) == true,
           let hashes = info["chunks"] as? [String] else { return nil } // locked, or shares pending
 
+    // With Send-before-Send the chunks are usually here already: Prefetch (FastMedia.swift)
+    // pulled them into this same folder while the sender was still recording.
     let chunkDir = cacheDir.appendingPathComponent("chunks/\(sealId)")
     try? FileManager.default.createDirectory(at: chunkDir, withIntermediateDirectories: true)
-    for h in hashes {
-        let f = chunkDir.appendingPathComponent(h)
-        if FileManager.default.fileExists(atPath: f.path) { continue } // resume: never refetch
-        guard let bytes = await downloadBlob(h) else { return nil }
-        try? bytes.write(to: f)
-    }
+    let missing = hashes.filter { !FileManager.default.fileExists(atPath: chunkDir.appendingPathComponent($0).path) }
+    if !missing.isEmpty, !(await Pieces.fetchAll(chunkDir, missing)) { return nil }
+    print("FastMedia: receive \(sealId.prefix(12)): \(hashes.count - missing.count) of \(hashes.count) piece(s) were already here")
 
     let mime = info["mime_type"] as? String ?? "application/octet-stream"
     let ext = mime.hasPrefix("video") ? "mp4" : (mime.contains("png") ? "png" : "jpg")
     let out = mediaDir.appendingPathComponent("\(sealId).\(ext)")
     let doneStr = SealCore.openMediaFile(deviceSeed, bundle, shares, chunkDir.path, out.path, slot)
     guard let done = (try? JSONSerialization.jsonObject(with: Data(doneStr.utf8))) as? [String: Any],
-          (done["ok"] as? Bool) == true else { return nil }
+          (done["ok"] as? Bool) == true else {
+        // A stored chunk that is not the one the manifest names (a bad relay or a damaged file)
+        // would otherwise be skipped as "already here" on every retry, forever.
+        let reason = ((try? JSONSerialization.jsonObject(with: Data(doneStr.utf8))) as? [String: Any])?["reason"] as? String ?? ""
+        if let r = reason.range(of: #"chunk (\d+) does not match"#, options: .regularExpression) {
+            let digits = reason[r].split(separator: " ")[1]
+            if let bad = Int(digits), hashes.indices.contains(bad) {
+                try? FileManager.default.removeItem(at: chunkDir.appendingPathComponent(hashes[bad]))
+            }
+        }
+        return nil
+    }
     try? FileManager.default.removeItem(at: chunkDir) // plaintext assembled; ciphertext is dead weight
     return (out.path, mime, info["caption"] as? String ?? "")
 }
@@ -1021,6 +991,12 @@ struct ContentView: View {
         while !Task.isCancelled {
             let deviceSeed = identity["device_seed"] as? String ?? ""
             for item in await fetchInboxAll(tag) {
+                // "A video is on its way": start pulling its locked pieces down now.
+                if item["prefetch"] != nil {
+                    Prefetch.consider(item, myDevicePub: identity["device_pub"] as? String ?? "",
+                                      contactIds: Set(contacts.map { $0.identityPub }), alreadyOpened: seenGlobal)
+                    continue
+                }
                 guard let sealId = item["seal_id"] as? String, !sealId.isEmpty, !seenGlobal.contains(sealId),
                       let bundle = item["bundle"],
                       let bd = try? JSONSerialization.data(withJSONObject: bundle),
@@ -1655,6 +1631,16 @@ struct ConversationView: View {
     /// A picked photo/video waiting in the composer. It is NOT sent until the user taps send,
     /// so a caption can be typed alongside it.
     @State private var pending: (url: URL, mime: String)?
+    // ── Send-before-Send (FastMedia.swift) ──
+    // A staged video starts going out the moment it is picked, or while it is being recorded:
+    // its encrypted pieces upload, and the recipient's phone pulls them down, before Send.
+    // Send then only seals what is already on its way.
+    @State private var pendingPre: PreSend?
+    @State private var recordingPre: PreSend?
+    @State private var showRecorder = false
+    @State private var discardRecording = false
+    /// Sends in progress from contacts (their pieces landing here), for the header line.
+    @ObservedObject private var prefetchState = PrefetchState.shared
     /// Wall-clock seconds, ticking once a second: drives reveal countdowns and destroy deadlines.
     @State private var nowSecs: Int64 = Int64(Date().timeIntervalSince1970)
     private let tick = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
@@ -1669,7 +1655,12 @@ struct ConversationView: View {
                 Avatar(chat.name, 40)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(chat.name).font(.system(size: 16, weight: .semibold)).foregroundColor(.dvInk)
-                    Text("Online").font(.system(size: 12)).foregroundColor(.dvGreen)
+                    // Send-before-Send, receiving end: their video is already landing here.
+                    if let coming = prefetchState.incoming[chat.identityPub] {
+                        Text("Sending you something · \(mbLabel(coming)) here").font(.system(size: 12)).foregroundColor(.dvGreen)
+                    } else {
+                        Text("Online").font(.system(size: 12)).foregroundColor(.dvGreen)
+                    }
                 }
                 Spacer()
                 Button(action: { fastMode.toggle() }) {
@@ -1728,11 +1719,18 @@ struct ConversationView: View {
                     src = f
                 }
                 await MainActor.run {
-                    if let src { pending = (src, isVideo ? "video/mp4" : "image/jpeg") }
+                    if let src { stageMedia(src, isVideo ? VideoShrinker.mimeOf(src) : "image/jpeg") }
                     else { mediaError = "Couldn't read that item" }
                     pickedItem = nil
                 }
             }
+        }
+        // Leaving the chat abandons whatever was staged but never sent.
+        .onDisappear {
+            if let p = pendingPre { Task { await p.cancel() } }
+            if let p = recordingPre { Task { await p.cancel() } }
+            pendingPre = nil
+            recordingPre = nil
         }
         .alert("Media", isPresented: Binding(get: { mediaError != nil }, set: { if !$0 { mediaError = nil } })) {
             Button("OK", role: .cancel) { mediaError = nil }
@@ -1802,7 +1800,11 @@ struct ConversationView: View {
                         }
                         .frame(width: 64, height: 64).clipped()
                         .clipShape(RoundedRectangle(cornerRadius: 10))
-                        Button(action: { withAnimation(.easeInOut(duration: 0.2)) { pending = nil } }) {
+                        Button(action: {
+                            if let pre = pendingPre { Task { await pre.cancel() } }
+                            pendingPre = nil
+                            withAnimation(.easeInOut(duration: 0.2)) { pending = nil }
+                        }) {
                             Image(systemName: "xmark").font(.system(size: 10, weight: .bold))
                                 .foregroundColor(.white).frame(width: 22, height: 22)
                                 .background(Color.dvInk.opacity(0.75)).clipShape(Circle())
@@ -1811,7 +1813,11 @@ struct ConversationView: View {
                     }
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Ready to seal").font(.system(size: 13, weight: .semibold)).foregroundColor(.dvInk)
-                        Text("Add a caption, then send").font(.system(size: 11)).foregroundColor(.dvSub)
+                        if let pre = pendingPre {
+                            PreSendNote(status: pre.status) // "Sending ahead · 4.2 MB · add a caption…"
+                        } else {
+                            Text("Add a caption, then send").font(.system(size: 11)).foregroundColor(.dvSub)
+                        }
                     }
                     Spacer()
                 }
@@ -1837,7 +1843,51 @@ struct ConversationView: View {
                 }
                 // PhotosPicker needs no photo-library permission for the items the user picks.
                 PhotosPicker(selection: $pickedItem, matching: .any(of: [.images, .videos])) {
+                    Image(systemName: "photo.on.rectangle").font(.system(size: 20)).foregroundColor(.dvSub)
+                }
+                // In-app camera: tap for a photo; record a video and it uploads while you film.
+                Button(action: { discardRecording = false; showRecorder = true }) {
                     Image(systemName: "camera.fill").font(.system(size: 20)).foregroundColor(.dvSub)
+                }
+                .fullScreenCover(isPresented: $showRecorder) {
+                    CameraRecorderView(
+                        onPhoto: { url in
+                            showRecorder = false
+                            stageMedia(url, "image/jpeg")
+                        },
+                        onVideoStarted: { url in
+                            if let old = recordingPre { Task { await old.cancel() } }
+                            recordingPre = nil
+                            guard real else { return }
+                            let pre = PreSend(peerDevicePub: chat.devicePub, myIdentitySeed: myIdentitySeed)
+                            recordingPre = pre
+                            pre.status.set("Sending ahead while you record…")
+                            Task {
+                                await pre.start()
+                                await pre.attach(url, mime: VideoShrinker.mimeOf(url))
+                            }
+                        },
+                        onVideoStopped: { url, ok in
+                            let pre = recordingPre
+                            recordingPre = nil
+                            showRecorder = false
+                            if !ok || discardRecording {
+                                if let pre { Task { await pre.cancel() } }
+                                try? FileManager.default.removeItem(at: url)
+                                if !ok { mediaError = "The recording didn't save" }
+                                return
+                            }
+                            if let old = pendingPre { Task { await old.cancel() } }
+                            pending = (url, VideoShrinker.mimeOf(url))
+                            pendingPre = pre
+                            if let pre {
+                                pre.status.set("Ready")
+                                Task { await pre.sourceReady() }
+                            }
+                        },
+                        onClose: { discardRecording = true; showRecorder = false }
+                    )
+                    .ignoresSafeArea()
                 }
                 HStack(spacing: 8) {
                     Image(systemName: "face.smiling").foregroundColor(.dvSub).font(.system(size: 20))
@@ -1869,6 +1919,12 @@ struct ConversationView: View {
         // longer passed — a slot behind the seal's finality floor made the open fail outright,
         // see the note below — so the read is dropped rather than left as dead work.)
         for item in inbox {
+            // "A video is on its way": start pulling its locked pieces down now.
+            if item["prefetch"] != nil {
+                Prefetch.consider(item, myDevicePub: myDevicePub,
+                                  contactIds: Set(loadContacts().map { $0.identityPub }), alreadyOpened: seen)
+                continue
+            }
             guard let sealId = item["seal_id"] as? String, !sealId.isEmpty, !seen.contains(sealId),
                   let bundle = item["bundle"],
                   let bd = try? JSONSerialization.data(withJSONObject: bundle),
@@ -1997,11 +2053,29 @@ struct ConversationView: View {
         }
     }
 
-    /// Seal and ship a picked photo/video. The readable file is written to our cache only so
-    /// Rust can chunk-encrypt it; ONLY the encrypted chunks are uploaded, addressed by
-    /// ciphertext hash. Our own copy stays local so the sent bubble can render it.
-    private func sendMedia(_ src: URL, _ mime: String, _ caption: String) {
-        guard real else { return }
+    /// Stage a picked photo/video in the composer. A video starts going out right away.
+    private func stageMedia(_ url: URL, _ mime: String) {
+        if let old = pendingPre { Task { await old.cancel() } }
+        pendingPre = nil
+        pending = (url, mime)
+        guard real, mime.hasPrefix("video") else { return }
+        let pre = PreSend(peerDevicePub: chat.devicePub, myIdentitySeed: myIdentitySeed)
+        pendingPre = pre
+        Task {
+            await pre.start()
+            VideoShrinker.feed(url, pre, original: false)
+        }
+    }
+
+    /// Seal and ship a photo/video through a `PreSend`. A staged video arrives with its
+    /// `PreSend` already uploading; anything else gets one here. Photos are resized first (see
+    /// compressForSend), videos shrunk to 720p (see VideoShrinker). ONLY encrypted pieces are
+    /// uploaded; our own copy stays local so the sent bubble can render it.
+    private func sendMedia(_ src: URL, _ mime: String, _ caption: String, staged: PreSend? = nil) {
+        guard real else {
+            if let s = staged { Task { await s.cancel() } }
+            return
+        }
         let isVideo = mime.hasPrefix("video")
         let label = caption.isEmpty ? (isVideo ? "Video" : "Photo") : caption
         let fast = fastMode
@@ -2011,61 +2085,74 @@ struct ConversationView: View {
                             revealAt: rv, destroyAt: dz))
         let idx = messages.count - 1
         revealAt = 0; destroyAt = 0
+        let peer = chat.devicePub, seed = myIdentitySeed
+        let first: PreSend
+        if let s = staged {
+            first = s
+        } else {
+            first = PreSend(peerDevicePub: peer, myIdentitySeed: seed)
+            Task {
+                await first.start()
+                if isVideo {
+                    VideoShrinker.feed(src, first, original: false)
+                } else {
+                    // `body` is what gets sealed, previewed and kept, so both ends hold the same picture.
+                    if let shrunk = compressForSend(src, isVideo: false) {
+                        try? FileManager.default.removeItem(at: src)
+                        await first.attach(shrunk, mime: "image/jpeg") // a re-encoded photo ships as JPEG
+                    } else {
+                        await first.attach(src, mime: mime)
+                    }
+                    await first.sourceReady()
+                }
+            }
+        }
         Task {
-            // Send a resized copy rather than the camera original — see compressForSend.
-            // `body` is what actually gets sealed, previewed and kept locally, so both ends
-            // hold the same picture. A re-encoded photo ships as JPEG whatever the original was.
-            let shrunk = compressForSend(src, isVideo: isVideo)
-            let body = shrunk ?? src
-            let sendMime = shrunk != nil ? "image/jpeg" : mime
-            let cleanup = {
-                if shrunk != nil { try? FileManager.default.removeItem(at: src) }
-                try? FileManager.default.removeItem(at: body)
+            var item = first
+            var result: (path: String, sealId: String, mime: String)?
+            for _ in 0..<2 {
+                result = await shipStreamed(item, isVideo: isVideo, caption: caption, fast: fast, rv: rv, dz: dz)
+                if result != nil { break }
+                // Shrinking failed: send the untouched original instead (it is still on disk).
+                guard isVideo, await item.failure == "shrink", FileManager.default.fileExists(atPath: src.path) else { break }
+                let fresh = PreSend(peerDevicePub: peer, myIdentitySeed: seed)
+                await fresh.start()
+                await VideoShrinker.sendAsIs(src, fresh)
+                item = fresh
             }
-            let preview = buildPreview(body, isVideo: isVideo)
-            let chunkDir = cacheDir.appendingPathComponent("out-\(UUID().uuidString)")
-
-            let sealedStr = SealCore.sealMediaFile(
-                myIdentitySeed, myCard, chat.devicePub, body.path, sendMime,
-                isVideo ? "video" : "image", caption, preview?.path ?? "", chunkDir.path, fast, rv, dz,
-                rv > 0 ? await finalizedSlot() : 0
-            )
-            if let p = preview { try? FileManager.default.removeItem(at: p) }
-            guard let sealed = (try? JSONSerialization.jsonObject(with: Data(sealedStr.utf8))) as? [String: Any],
-                  (sealed["ok"] as? Bool) == true else {
-                try? FileManager.default.removeItem(at: chunkDir)
-                cleanup()
-                await MainActor.run { failMedia(idx, label) }
-                return
-            }
-            // upload the opaque chunks, then the manifest bundle + key shares
-            let up = await uploadChunks(sealed)
-            try? FileManager.default.removeItem(at: chunkDir)
-            let shipped = up ? await shipSeal(sealed) : false
-            guard shipped else {
-                cleanup()
-                await MainActor.run { failMedia(idx, label) }
-                return
-            }
-            // keep OUR readable copy locally so the sent bubble can render it
-            let mine = mediaDir.appendingPathComponent("sent-\(sealed["seal_id"] as? String ?? UUID().uuidString).\(isVideo ? "mp4" : "jpg")")
-            try? FileManager.default.removeItem(at: mine)
-            try? FileManager.default.moveItem(at: body, to: mine)
-            if shrunk != nil { try? FileManager.default.removeItem(at: src) }
+            let why = await item.failure
             await MainActor.run {
                 guard idx < messages.count else { return }
+                guard let r = result else {
+                    messages.remove(at: idx)
+                    mediaError = why == "too_big" ? "\(label) is over the 512 MB limit for one item"
+                        : "Couldn't send \(label) — check the server"
+                    return
+                }
                 messages[idx].state = .opened
                 messages[idx].sealedFor = chat.name
-                messages[idx].mediaPath = mine.path
-                messages[idx].mediaMime = sendMime
-                Store.addThreadMsg(chat.identityPub, "out-\(UUID().uuidString)", label, false, media: mine.path, mime: sendMime, destroyAt: dz)
+                messages[idx].mediaPath = r.path
+                messages[idx].mediaMime = r.mime
+                messages[idx].sealId = r.sealId
+                Store.addThreadMsg(chat.identityPub, r.sealId, label, false, media: r.path, mime: r.mime, destroyAt: dz)
             }
         }
     }
 
-    @MainActor private func failMedia(_ idx: Int, _ label: String) {
-        if idx < messages.count { messages.remove(at: idx) }
-        mediaError = "Couldn't send \(label) — check the server"
+    /// Seal one `PreSend` (waiting for its file and its pieces), ship it, and keep our copy.
+    private func shipStreamed(_ pre: PreSend, isVideo: Bool, caption: String, fast: Bool, rv: Int64, dz: Int64) async
+        -> (path: String, sealId: String, mime: String)? {
+        guard let src = await pre.awaitSource() else { return nil }
+        let slot: Int64 = rv > 0 ? await finalizedSlot() : 0 // only needed for a reveal floor
+        let preview = buildPreview(src, isVideo: isVideo)
+        let sealed = await pre.finish(myCard: myCard, kind: isVideo ? "video" : "image", caption: caption,
+                                      previewPath: preview?.path ?? "", fast: fast, revealAt: rv, destroyAt: dz, slot: slot)
+        if let p = preview { try? FileManager.default.removeItem(at: p) }
+        guard let sealed, let sid = sealed["seal_id"] as? String else { return nil }
+        let mine = mediaDir.appendingPathComponent("sent-\(sid).\(isVideo ? "mp4" : "jpg")")
+        let kept = await pre.keepSource(as: mine)
+        let m = await pre.mime
+        return (kept ? mine.path : "", sid, m)
     }
 
     private func send() {
@@ -2073,9 +2160,11 @@ struct ConversationView: View {
         // travel as ONE item rather than a picture followed by a stray message.
         if let p = pending {
             let caption = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+            let staged = pendingPre // already uploading (Send-before-Send); handed over, not cancelled
             draft = ""
             pending = nil
-            sendMedia(p.url, p.mime, caption)
+            pendingPre = nil
+            sendMedia(p.url, p.mime, caption, staged: staged)
             return
         }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)

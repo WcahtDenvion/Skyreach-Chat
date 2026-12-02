@@ -2,6 +2,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- Sound for videos recorded in the in-app camera. Refused = the video records silent. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- Only so the attach sheet can show the camera roll inline. Picking a photo through the
          system picker still needs none of this; this is the cost of the WhatsApp-style grid. -->
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />

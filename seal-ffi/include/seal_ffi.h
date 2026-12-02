@@ -100,6 +100,28 @@ char *ss_open_media_info(const char *device_seed, const char *bundle, const char
 char *ss_open_media_file(const char *device_seed, const char *bundle, const char *shares,
                          const char *chunk_dir, const char *out_path, long long current_slot);
 
+/* Send-before-Send: seal a media item piece by piece while it is still being made.
+ * The content key stays inside Rust; the app holds only the opaque `stream` handle.
+ *   begin  -> { ok, stream, seal_id, chunk_size }
+ *   chunk  -> encrypt the FULL piece at `index` of a (growing) file:
+ *             { ok, index, hash, path, size } or { ok, index, hash, unchanged:true }
+ *   finish -> re-read the final file, redo only changed pieces, seal: same shape as
+ *             ss_seal_media_file plus `upload` per chunk (upload only those with upload:true)
+ *   abort  -> forget the key; whatever was uploaded can never be opened. */
+char *ss_media_stream_begin(void);
+char *ss_media_stream_chunk(const char *stream, const char *in_path, long long index, const char *out_dir);
+char *ss_media_stream_finish(const char *stream, const char *identity_seed, const char *sender_card,
+                             const char *device_pub, const char *in_path, const char *mime,
+                             const char *kind, const char *caption, const char *preview_path,
+                             const char *out_dir, int fast, long long reveal_at,
+                             long long destroy_at, long long current_slot);
+char *ss_media_stream_abort(const char *stream);
+
+/* "A video is on its way" note, signed by the sender's identity key, so the recipient's phone
+ * can pull the locked pieces before Send. verify -> { ok, seal, from } (check `from` is a contact). */
+char *ss_prefetch_note(const char *identity_seed, const char *seal_id, const char *device_pub);
+char *ss_verify_prefetch_note(const char *note, const char *my_device_pub);
+
 /* Verify a REAL on-chain anchor against the bundle's own leaf: { ok, anchor_slot } or
  * { ok:false, reason }. `tx_json` is the body of GET /transaction/<anchor_sig> from a WCAHT
  * node. anchor_tx commits the leaf hash AS the recipient address, so a confirmed transaction

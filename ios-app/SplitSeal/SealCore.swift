@@ -128,6 +128,53 @@ enum SealCore {
         } } }
     }
 
+    // ── Send-before-Send: media sealed piece by piece while it is still being made ──
+    // The content key stays inside Rust; Swift only ever holds the opaque `stream` handle.
+
+    /// Start a streamed item: `{ok, stream, seal_id, chunk_size}`.
+    static func mediaStreamBegin() -> String { copy(ss_media_stream_begin()) }
+
+    /// Encrypt the FULL piece at `index` of a file that may still be growing:
+    /// `{ok, index, hash, path, size}`, or `{ok, index, hash, unchanged:true}` when those bytes
+    /// were already encrypted, or `{ok:false, error}` ("piece not complete yet" means wait).
+    static func mediaStreamChunk(_ stream: String, _ inPath: String, _ index: Int64, _ outDir: String) -> String {
+        stream.withCString { s in inPath.withCString { p in outDir.withCString { o in
+            copy(ss_media_stream_chunk(s, p, index, o))
+        } } }
+    }
+
+    /// Seal the item from its FINAL file. Same shape as `sealMediaFile`, and each chunk carries
+    /// `upload`: true only for pieces that are new or changed — the only ones to send.
+    static func mediaStreamFinish(
+        _ stream: String, _ identitySeed: String, _ senderCard: String, _ devicePub: String, _ inPath: String,
+        _ mime: String, _ kind: String, _ caption: String, _ previewPath: String, _ outDir: String,
+        _ fast: Bool = false, _ revealAt: Int64 = 0, _ destroyAt: Int64 = 0, _ currentSlot: Int64 = 0
+    ) -> String {
+        stream.withCString { st in identitySeed.withCString { i in senderCard.withCString { c in
+        devicePub.withCString { d in inPath.withCString { p in mime.withCString { m in
+        kind.withCString { k in caption.withCString { cap in previewPath.withCString { pv in
+        outDir.withCString { o in
+            copy(ss_media_stream_finish(st, i, c, d, p, m, k, cap, pv, o, fast ? 1 : 0, revealAt, destroyAt, currentSlot))
+        } } } } } } } } } }
+    }
+
+    /// Abandon a streamed item: its key is forgotten, so nothing uploaded can ever open.
+    static func mediaStreamAbort(_ stream: String) -> String {
+        stream.withCString { copy(ss_media_stream_abort($0)) }
+    }
+
+    /// Signed "on its way" note for the recipient: `{ok, mailbox_tag, note}`.
+    static func prefetchNote(_ identitySeed: String, _ sealId: String, _ devicePub: String) -> String {
+        identitySeed.withCString { i in sealId.withCString { s in devicePub.withCString { d in
+            copy(ss_prefetch_note(i, s, d))
+        } } }
+    }
+
+    /// Check a note from my mailbox: `{ok, seal, from}` (`from` must still be a contact).
+    static func verifyPrefetchNote(_ note: String, _ myDevicePub: String) -> String {
+        note.withCString { n in myDevicePub.withCString { d in copy(ss_verify_prefetch_note(n, d)) } }
+    }
+
     /// Copy a Rust-owned C string into a Swift String and free the original.
     private static func copy(_ ptr: UnsafeMutablePointer<CChar>?) -> String {
         guard let ptr = ptr else { return "{}" }

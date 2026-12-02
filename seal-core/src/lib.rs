@@ -1223,6 +1223,172 @@ pub fn seal_media_with_mode(
     Ok(SealedMedia { item, chunks })
 }
 
+// ─────────────────── media sealed piece by piece (Send-before-Send) ───────────────────
+//
+// A video can be encrypted and uploaded WHILE it is still being recorded or shrunk, and the
+// recipient's phone can pull the locked pieces down before the sender presses Send. Pressing
+// Send then only has to ship the manifest and the key shares: a few hundred bytes.
+//
+// What makes that possible: `seal_id` and `K_content` are random, so they exist before the
+// content does. What stood in the way: the chunk AAD binds `chunk_count`, which is unknown
+// until recording stops. A streamed item therefore uses its own AAD without the count, and
+// says so with manifest version 3. Nothing is weaker for it: the manifest lists every chunk
+// hash in order, the opener checks each chunk against that list before decrypting, and the
+// list itself is bound to the signed leaf through `manifest_root` — so chunks still cannot be
+// dropped, added, reordered or swapped between items.
+//
+// A file that is still being written can change behind a piece already sent (an MP4 writer
+// patches its header when it finishes). Re-encrypting a piece is safe: every encryption draws
+// a fresh random 24-byte nonce, so the same per-chunk key never meets the same nonce twice.
+
+/// Manifest version of a media item sealed piece by piece (see above).
+pub const MEDIA_STREAM_MANIFEST_VERSION: u16 = 3;
+
+/// AAD for a streamed chunk: bound to its seal and its position, not to a count.
+fn chunk_aad_streamed(seal_id: &[u8; 32], index: u32) -> [u8; 32] {
+    let mut ctx = Vec::with_capacity(44);
+    ctx.extend_from_slice(&CHAIN_ID.to_le_bytes());
+    ctx.extend_from_slice(seal_id);
+    ctx.extend_from_slice(&index.to_le_bytes());
+    sc::hash("DSCP-1/media-chunk-aad-stream", &ctx)
+}
+
+/// Encrypts one media item piece by piece before its length is known, then seals it.
+///
+/// Holds the item's content key; it is wiped when the sealer is dropped. Abandoning a sealer
+/// without [`MediaStreamSealer::finish`] leaves only ciphertext behind that nobody can open:
+/// the key is never split or shared until `finish`.
+pub struct MediaStreamSealer {
+    seal_id: [u8; 32],
+    k_content: [u8; 32],
+    chunk_size: u32,
+}
+
+impl Drop for MediaStreamSealer {
+    fn drop(&mut self) {
+        self.k_content.zeroize();
+    }
+}
+
+/// The descriptive half of a media item, filled in when the sender presses Send.
+pub struct MediaDescription<'a> {
+    pub kind: ContentKind,
+    pub mime_type: &'a str,
+    pub caption: &'a str,
+    pub preview: &'a [u8],
+    pub preview_policy: PreviewPolicy,
+    pub dimensions: (u32, u32),
+    pub duration_ms: u64,
+}
+
+impl MediaStreamSealer {
+    pub fn new(chunk_size: u32) -> Result<Self> {
+        if chunk_size == 0 {
+            return Err(anyhow!("chunk_size must be non-zero"));
+        }
+        Ok(Self { seal_id: sc::random_32(), k_content: sc::random_32(), chunk_size })
+    }
+
+    pub fn seal_id(&self) -> [u8; 32] {
+        self.seal_id
+    }
+
+    pub fn chunk_size(&self) -> u32 {
+        self.chunk_size
+    }
+
+    /// Encrypt the piece at `index`. Every piece but the last must be exactly `chunk_size`
+    /// bytes; [`MediaStreamSealer::finish`] checks the whole layout against the final size.
+    pub fn encrypt_chunk(&self, index: u32, plaintext: &[u8]) -> Result<MediaChunk> {
+        if index >= MAX_CHUNK_COUNT {
+            return Err(anyhow!("media too large: chunk {index} exceeds cap {MAX_CHUNK_COUNT}"));
+        }
+        if plaintext.is_empty() || plaintext.len() > self.chunk_size as usize {
+            return Err(anyhow!("chunk {index} must be 1..={} bytes, got {}", self.chunk_size, plaintext.len()));
+        }
+        let key = chunk_key(&self.k_content, &self.seal_id, index);
+        let aad = chunk_aad_streamed(&self.seal_id, index);
+        let (ct, nonce) = sc::aead_seal(&key, &aad, plaintext)?;
+        let mut bytes = Vec::with_capacity(nonce.len() + ct.len());
+        bytes.extend_from_slice(&nonce);
+        bytes.extend_from_slice(&ct);
+        let ciphertext_hash = sc::hash("DSCP-1/media-chunk", &bytes);
+        Ok(MediaChunk { index, ciphertext_hash, bytes })
+    }
+
+    /// Seal the item: `chunk_hashes[i]` is the ciphertext hash of the FINAL encryption of
+    /// piece `i`, and `plaintext_size` the final size of the whole file.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish(
+        &self,
+        chunk_hashes: &[[u8; 32]],
+        plaintext_size: u64,
+        description: &MediaDescription<'_>,
+        sender_identity: &sc::SignId,
+        sender_device: &sc::SignId,
+        recipient_device_pub: &[u8; 32],
+        recipient_mailbox_tag: [u8; 32],
+        gateway_ids: &[[u8; 32]],
+        threshold_t: u8,
+        current_slot: u64,
+        ttl_slots: u64,
+        mode: SealMode,
+        reveal_at_unix: u64,
+        destroy_at_unix: u64,
+    ) -> Result<SealedItem> {
+        let count = chunk_hashes.len() as u64;
+        if count == 0 {
+            return Err(anyhow!("refusing to seal empty media"));
+        }
+        if count > MAX_CHUNK_COUNT as u64 {
+            return Err(anyhow!("media too large: {count} chunks exceeds cap {MAX_CHUNK_COUNT}"));
+        }
+        let cs = self.chunk_size as u64;
+        if plaintext_size <= (count - 1) * cs || plaintext_size > count * cs {
+            return Err(anyhow!("{count} chunks of {cs} bytes cannot hold {plaintext_size} bytes"));
+        }
+        let manifest = MediaManifest {
+            protocol_version: MEDIA_STREAM_MANIFEST_VERSION,
+            seal_id: self.seal_id,
+            content_kind: description.kind,
+            mime_type: description.mime_type.to_string(),
+            plaintext_size,
+            chunk_size: self.chunk_size,
+            chunk_count: count as u32,
+            ciphertext_chunk_hashes: chunk_hashes.to_vec(),
+            preview_policy: description.preview_policy,
+            caption: description.caption.to_string(),
+            preview: if description.preview_policy == PreviewPolicy::LockedBlur {
+                description.preview.to_vec()
+            } else {
+                Vec::new()
+            },
+            width: description.dimensions.0,
+            height: description.dimensions.1,
+            duration_ms: description.duration_ms,
+        };
+        let manifest_bytes = bincode::serialize(&manifest)?;
+        seal_payload(
+            &manifest_bytes,
+            ContentType::Media,
+            manifest_root_of(chunk_hashes),
+            self.seal_id,
+            self.k_content,
+            sender_identity,
+            sender_device,
+            recipient_device_pub,
+            recipient_mailbox_tag,
+            gateway_ids,
+            threshold_t,
+            current_slot,
+            ttl_slots,
+            mode,
+            reveal_at_unix,
+            destroy_at_unix,
+        )
+    }
+}
+
 /// Seal a text item: encrypt locally, split the content key t-of-n, encrypt each
 /// share to the recipient device, and sign a leaf committing to it all (spec §6.2).
 ///
@@ -1722,6 +1888,8 @@ pub struct MediaOpener {
     chunk_count: u32,
     chunk_hashes: Vec<[u8; 32]>,
     k_content: [u8; 32],
+    /// Sealed piece by piece (manifest version 3): chunks use the count-free AAD.
+    streamed: bool,
 }
 
 impl Drop for MediaOpener {
@@ -1750,7 +1918,11 @@ impl MediaOpener {
         let (nonce_bytes, ct) = blob.split_at(sc::NONCE_LEN);
         let nonce: [u8; sc::NONCE_LEN] = nonce_bytes.try_into().expect("checked length above");
         let key = chunk_key(&self.k_content, &self.seal_id, index);
-        let aad = chunk_aad(&self.seal_id, index, self.chunk_count);
+        let aad = if self.streamed {
+            chunk_aad_streamed(&self.seal_id, index)
+        } else {
+            chunk_aad(&self.seal_id, index, self.chunk_count)
+        };
         sc::aead_open(&key, &nonce, &aad, ct)
     }
 
@@ -1815,8 +1987,18 @@ pub fn try_open_media_dscp2(
 
     // The manifest is authenticated by the envelope AEAD, but it must also match the leaf
     // the sender signed — otherwise a manifest from one seal could be paired with another.
-    if manifest.protocol_version != PROTOCOL_VERSION {
-        return MediaOutcome::Rejected { reason: "unknown/downgraded manifest version".into() };
+    let streamed = match manifest.protocol_version {
+        PROTOCOL_VERSION => false,
+        MEDIA_STREAM_MANIFEST_VERSION => true,
+        _ => return MediaOutcome::Rejected { reason: "unknown/downgraded manifest version".into() },
+    };
+    // A streamed chunk's AAD carries no count, so the size has to add up here instead:
+    // every piece but the last is full, and the last holds at least one byte.
+    if streamed {
+        let (count, cs) = (manifest.chunk_count as u64, manifest.chunk_size as u64);
+        if cs == 0 || count == 0 || manifest.plaintext_size <= (count - 1) * cs || manifest.plaintext_size > count * cs {
+            return MediaOutcome::Rejected { reason: "manifest size does not fit its chunk layout".into() };
+        }
     }
     if manifest.seal_id != leaf.seal_id {
         return MediaOutcome::Rejected { reason: "manifest/leaf seal_id mismatch".into() };
@@ -1837,6 +2019,7 @@ pub fn try_open_media_dscp2(
         chunk_count: manifest.chunk_count,
         chunk_hashes: manifest.ciphertext_chunk_hashes.clone(),
         k_content,
+        streamed,
     };
     MediaOutcome::Opened { manifest, opener }
 }

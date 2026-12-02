@@ -31,6 +31,16 @@ object SealCore {
     private external fun nativeVerifySealProof(bundle: String, proofJson: String): String
     private external fun nativeVerifyBatchedAnchor(bundle: String, proofJson: String, txJson: String, chainFinalizedSlot: Long): String
     private external fun nativeOpenMediaFile(deviceSeed: String, bundle: String, shares: String, chunkDir: String, outPath: String, currentSlot: Long): String
+    private external fun nativeMediaStreamBegin(): String
+    private external fun nativeMediaStreamChunk(stream: String, inPath: String, index: Long, outDir: String): String
+    private external fun nativeMediaStreamFinish(
+        stream: String, identitySeed: String, senderCard: String, devicePub: String, inPath: String,
+        mime: String, kind: String, caption: String, previewPath: String, outDir: String,
+        fast: Boolean, revealAt: Long, destroyAt: Long, currentSlot: Long,
+    ): String
+    private external fun nativeMediaStreamAbort(stream: String): String
+    private external fun nativePrefetchNote(identitySeed: String, sealId: String, devicePub: String): String
+    private external fun nativeVerifyPrefetchNote(note: String, myDevicePub: String): String
 
     /** `{ "protocol":"DSCP-2", "version":2, "chain_id":7789 }` */
     fun version(): String = nativeVersion()
@@ -134,4 +144,41 @@ object SealCore {
      */
     fun openMediaFile(deviceSeed: String, bundle: String, shares: String, chunkDir: String, outPath: String, currentSlot: Long = 0): String =
         nativeOpenMediaFile(deviceSeed, bundle, shares, chunkDir, outPath, currentSlot)
+
+    // ── Send-before-Send: media sealed piece by piece while it is still being made ──
+    // The content key stays inside Rust; Kotlin only ever holds the opaque `stream` handle.
+
+    /** Start a streamed item: `{ok, stream, seal_id, chunk_size}`. */
+    fun mediaStreamBegin(): String = nativeMediaStreamBegin()
+
+    /**
+     * Encrypt the FULL piece at `index` of a file that may still be growing:
+     * `{ok, index, hash, path, size}`, or `{ok, index, hash, unchanged:true}` when those bytes
+     * were already encrypted, or `{ok:false, error}` ("piece not complete yet" means wait).
+     */
+    fun mediaStreamChunk(stream: String, inPath: String, index: Long, outDir: String): String =
+        nativeMediaStreamChunk(stream, inPath, index, outDir)
+
+    /**
+     * Seal the item from its FINAL file. Same shape as [sealMediaFile], and each chunk carries
+     * `upload`: true only for pieces that are new or changed, which are the only ones to send.
+     */
+    fun mediaStreamFinish(
+        stream: String, identitySeed: String, senderCard: String, devicePub: String, inPath: String,
+        mime: String, kind: String, caption: String, previewPath: String, outDir: String,
+        fast: Boolean = false, revealAt: Long = 0, destroyAt: Long = 0, currentSlot: Long = 0,
+    ): String = nativeMediaStreamFinish(
+        stream, identitySeed, senderCard, devicePub, inPath, mime, kind, caption, previewPath, outDir,
+        fast, revealAt, destroyAt, currentSlot,
+    )
+
+    /** Abandon a streamed item: its key is forgotten, so nothing uploaded can ever open. */
+    fun mediaStreamAbort(stream: String): String = nativeMediaStreamAbort(stream)
+
+    /** Signed "on its way" note for the recipient: `{ok, mailbox_tag, note}`. */
+    fun prefetchNote(identitySeed: String, sealId: String, devicePub: String): String =
+        nativePrefetchNote(identitySeed, sealId, devicePub)
+
+    /** Check a note from my mailbox: `{ok, seal, from}` (`from` must still be a contact). */
+    fun verifyPrefetchNote(note: String, myDevicePub: String): String = nativeVerifyPrefetchNote(note, myDevicePub)
 }

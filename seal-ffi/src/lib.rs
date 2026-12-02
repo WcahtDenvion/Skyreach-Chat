@@ -510,32 +510,371 @@ fn open_media_file_json(
             MediaOutcome::Rejected { reason } => return json!({ "ok": false, "reason": reason }).to_string(),
         };
 
-    let mut out = Vec::with_capacity(manifest.plaintext_size as usize);
+    // Written piece by piece into a side file, renamed into place only once every piece has
+    // decrypted and the size adds up: a video is never held whole in memory, and a failed
+    // open never leaves a half-written file where the app would look for the real one.
+    let partial = format!("{out_path}.partial");
+    let fail = |reason: String| {
+        let _ = std::fs::remove_file(&partial);
+        json!({ "ok": false, "reason": reason }).to_string()
+    };
+    let mut out = match std::fs::File::create(&partial) {
+        Ok(f) => std::io::BufWriter::new(f),
+        Err(e) => return fail(format!("cannot write output: {e}")),
+    };
+    let mut written: u64 = 0;
     for (i, h) in manifest.ciphertext_chunk_hashes.iter().enumerate() {
         let path = format!("{chunk_dir}/{}", hex::encode(h));
         let blob = match std::fs::read(&path) {
             Ok(b) => b,
-            Err(e) => return json!({ "ok": false, "reason": format!("chunk {i} missing: {e}") }).to_string(),
+            Err(e) => return fail(format!("chunk {i} missing: {e}")),
         };
         match opener.decrypt_chunk(i as u32, &blob) {
-            Ok(plain) => out.extend_from_slice(&plain),
-            Err(e) => return json!({ "ok": false, "reason": format!("chunk {i}: {e}") }).to_string(),
+            Ok(plain) => {
+                if let Err(e) = std::io::Write::write_all(&mut out, &plain) {
+                    return fail(format!("cannot write output: {e}"));
+                }
+                written += plain.len() as u64;
+            }
+            Err(e) => return fail(format!("chunk {i}: {e}")),
         }
     }
-    if out.len() as u64 != manifest.plaintext_size {
-        return json!({ "ok": false, "reason": "reassembled size does not match the manifest" }).to_string();
+    if written != manifest.plaintext_size {
+        return fail("reassembled size does not match the manifest".into());
     }
-    if let Err(e) = std::fs::write(out_path, &out) {
-        return json!({ "ok": false, "reason": format!("cannot write output: {e}") }).to_string();
+    if let Err(e) = std::io::Write::flush(&mut out) {
+        return fail(format!("cannot write output: {e}"));
+    }
+    drop(out);
+    if let Err(e) = std::fs::rename(&partial, out_path) {
+        return fail(format!("cannot write output: {e}"));
     }
     json!({
         "ok": true,
         "out_path": out_path,
         "mime_type": manifest.mime_type,
         "kind": kind_str(manifest.content_kind),
-        "bytes": out.len(),
+        "bytes": written,
     })
     .to_string()
+}
+
+// ─────────────────── media sealed piece by piece (Send-before-Send) ───────────────────
+//
+// The app encrypts and uploads a video while it is still being recorded or shrunk, and seals
+// it when the user presses Send. The content key stays in this registry, inside Rust, for the
+// whole time: Kotlin and Swift only ever hold an opaque stream handle.
+//
+//   begin   -> { stream, seal_id }
+//   chunk   -> encrypt the piece at `index` of the (growing) file; skip if unchanged
+//   finish  -> re-read the final file, redo only the pieces that changed, seal the item
+//   abort   -> forget the key: whatever was uploaded can never be opened by anyone
+
+/// Largest item the piece-by-piece path seals. Pieces are read one at a time on both ends,
+/// so this is about relay storage and mobile data, not memory.
+const MAX_STREAM_MEDIA_BYTES: u64 = 512 * 1024 * 1024;
+
+struct StreamState {
+    sealer: MediaStreamSealer,
+    /// index -> (hash of the plaintext piece, ciphertext hash of its latest encryption)
+    pieces: std::collections::BTreeMap<u32, ([u8; 32], [u8; 32])>,
+    last_used: std::time::Instant,
+}
+
+fn streams() -> &'static std::sync::Mutex<std::collections::HashMap<String, StreamState>> {
+    static STREAMS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, StreamState>>> =
+        std::sync::OnceLock::new();
+    STREAMS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn plain_piece_hash(bytes: &[u8]) -> [u8; 32] {
+    sc::hash("DSCP-2/media-plain-piece", bytes)
+}
+
+/// Read piece `index` of `path`: up to `chunk_size` bytes at `index * chunk_size`.
+fn read_piece(path: &str, index: u32, chunk_size: u32) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read as _, Seek as _};
+    let mut f = std::fs::File::open(path)?;
+    f.seek(std::io::SeekFrom::Start(index as u64 * chunk_size as u64))?;
+    let mut buf = Vec::with_capacity(chunk_size as usize);
+    f.take(chunk_size as u64).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+fn media_stream_begin_json() -> String {
+    let sealer = match MediaStreamSealer::new(DEFAULT_CHUNK_SIZE) {
+        Ok(s) => s,
+        Err(e) => return json!({ "ok": false, "error": e.to_string() }).to_string(),
+    };
+    let seal_id = hex::encode(sealer.seal_id());
+    let handle = hex::encode(&sc::random_32()[..16]);
+    let mut map = streams().lock().unwrap_or_else(|p| p.into_inner());
+    // A stream nobody finished or aborted within a day belongs to a send that died with the app.
+    map.retain(|_, s| s.last_used.elapsed() < std::time::Duration::from_secs(24 * 3600));
+    map.insert(
+        handle.clone(),
+        StreamState { sealer, pieces: std::collections::BTreeMap::new(), last_used: std::time::Instant::now() },
+    );
+    json!({ "ok": true, "stream": handle, "seal_id": seal_id, "chunk_size": DEFAULT_CHUNK_SIZE }).to_string()
+}
+
+/// Encrypt one FULL piece of a file that may still be growing. The caller only asks for a
+/// piece once the file holds all of it; the short last piece is left to `finish`.
+/// Returns `{ok, index, hash, path, size}`, or `{ok, index, hash, unchanged:true}` when the
+/// same bytes were already encrypted (nothing new to upload).
+fn media_stream_chunk_json(stream: &str, in_path: &str, index: i64, out_dir: &str) -> String {
+    let Ok(index) = u32::try_from(index) else {
+        return json!({ "ok": false, "error": "bad piece index" }).to_string();
+    };
+    let mut map = streams().lock().unwrap_or_else(|p| p.into_inner());
+    let Some(state) = map.get_mut(stream) else {
+        return json!({ "ok": false, "error": "unknown stream" }).to_string();
+    };
+    state.last_used = std::time::Instant::now();
+    let cs = state.sealer.chunk_size();
+    if (index as u64 + 1) * cs as u64 > MAX_STREAM_MEDIA_BYTES {
+        return json!({ "ok": false, "error": "too_big" }).to_string();
+    }
+    let piece = match read_piece(in_path, index, cs) {
+        Ok(p) => p,
+        Err(e) => return json!({ "ok": false, "error": format!("cannot read media: {e}") }).to_string(),
+    };
+    if piece.len() != cs as usize {
+        return json!({ "ok": false, "error": "piece not complete yet" }).to_string();
+    }
+    encrypt_piece(state, index, &piece, out_dir)
+}
+
+/// Encrypt `piece` as piece `index` unless the same bytes were already encrypted.
+fn encrypt_piece(state: &mut StreamState, index: u32, piece: &[u8], out_dir: &str) -> String {
+    let plain_hash = plain_piece_hash(piece);
+    if let Some((known, cipher)) = state.pieces.get(&index) {
+        if *known == plain_hash {
+            return json!({ "ok": true, "index": index, "hash": hex::encode(cipher), "unchanged": true }).to_string();
+        }
+    }
+    let chunk = match state.sealer.encrypt_chunk(index, piece) {
+        Ok(c) => c,
+        Err(e) => return json!({ "ok": false, "error": e.to_string() }).to_string(),
+    };
+    if let Err(e) = std::fs::create_dir_all(out_dir) {
+        return json!({ "ok": false, "error": format!("cannot create out_dir: {e}") }).to_string();
+    }
+    let hash = hex::encode(chunk.ciphertext_hash);
+    let path = format!("{out_dir}/{hash}");
+    if let Err(e) = std::fs::write(&path, &chunk.bytes) {
+        return json!({ "ok": false, "error": format!("cannot write chunk: {e}") }).to_string();
+    }
+    state.pieces.insert(index, (plain_hash, chunk.ciphertext_hash));
+    json!({ "ok": true, "index": index, "hash": hash, "path": path, "size": chunk.bytes.len() }).to_string()
+}
+
+/// Seal a streamed item once the file is final. Same `{bundle, shares, chunks}` shape as
+/// `seal_media_file_json`; each chunk entry has `upload: true` (with a `path`) only when that
+/// piece is new or changed since it was last encrypted, so the app uploads just those.
+#[allow(clippy::too_many_arguments)]
+fn media_stream_finish_json(
+    stream: &str,
+    identity_seed_hex: &str,
+    sender_card: &str,
+    device_pub_hex: &str,
+    in_path: &str,
+    mime: &str,
+    kind: &str,
+    caption: &str,
+    preview_path: &str,
+    out_dir: &str,
+    fast: bool,
+    reveal_at: i64,
+    destroy_at: i64,
+    current_slot: i64,
+) -> String {
+    let dp: Option<[u8; 32]> = hex::decode(device_pub_hex.trim()).ok().and_then(|v| v.try_into().ok());
+    let Some(device_pub) = dp else {
+        return json!({ "ok": false, "error": "bad device pubkey" }).to_string();
+    };
+    let size = match std::fs::metadata(in_path) {
+        Ok(m) => m.len(),
+        Err(e) => return json!({ "ok": false, "error": format!("cannot read media: {e}") }).to_string(),
+    };
+    if size == 0 {
+        return json!({ "ok": false, "error": "media file is empty" }).to_string();
+    }
+    if size > MAX_STREAM_MEDIA_BYTES {
+        return json!({ "ok": false, "error": "too_big", "limit": MAX_STREAM_MEDIA_BYTES }).to_string();
+    }
+    let mut map = streams().lock().unwrap_or_else(|p| p.into_inner());
+    let Some(state) = map.get_mut(stream) else {
+        return json!({ "ok": false, "error": "unknown stream" }).to_string();
+    };
+    state.last_used = std::time::Instant::now();
+    let cs = state.sealer.chunk_size();
+    let count = size.div_ceil(cs as u64) as u32;
+    // The file can end up SHORTER than what was streamed (a writer that truncates); pieces
+    // past the end are simply not part of the item.
+    state.pieces.retain(|i, _| *i < count);
+
+    let mut chunk_meta = Vec::with_capacity(count as usize);
+    let mut hashes = Vec::with_capacity(count as usize);
+    let mut uploads = 0usize;
+    for index in 0..count {
+        let piece = match read_piece(in_path, index, cs) {
+            Ok(p) => p,
+            Err(e) => return json!({ "ok": false, "error": format!("cannot read media: {e}") }).to_string(),
+        };
+        let r: Value = serde_json::from_str(&encrypt_piece(state, index, &piece, out_dir)).unwrap_or(Value::Null);
+        if r.get("ok").and_then(Value::as_bool) != Some(true) {
+            return r.to_string();
+        }
+        let Some((_, cipher)) = state.pieces.get(&index).copied() else {
+            return json!({ "ok": false, "error": "piece bookkeeping lost" }).to_string();
+        };
+        hashes.push(cipher);
+        let upload = r.get("unchanged").and_then(Value::as_bool) != Some(true);
+        if upload {
+            uploads += 1;
+        }
+        chunk_meta.push(json!({
+            "index": index,
+            "hash": hex::encode(cipher),
+            "upload": upload,
+            "path": r.get("path").cloned().unwrap_or(Value::Null),
+            "size": r.get("size").cloned().unwrap_or(Value::Null),
+        }));
+    }
+
+    let preview = if preview_path.trim().is_empty() { Vec::new() } else { std::fs::read(preview_path).unwrap_or_default() };
+    let policy = if preview.is_empty() { PreviewPolicy::None } else { PreviewPolicy::LockedBlur };
+    let sender_id = sc::SignId::from_seed(&seed_from_hex(identity_seed_hex));
+    let sender_dev = sc::SignId::generate();
+    let gw_ids: Vec<[u8; 32]> = (0..3).map(|_| sc::random_32()).collect();
+    let tag = mailbox_tag(&device_pub);
+    let mode = if fast { SealMode::FastSeal } else { SealMode::StrictSeal };
+    let description = MediaDescription {
+        kind: kind_from_str(kind),
+        mime_type: mime,
+        caption,
+        preview: &preview,
+        preview_policy: policy,
+        dimensions: (0, 0),
+        duration_ms: 0,
+    };
+    let item = match state.sealer.finish(
+        &hashes,
+        size,
+        &description,
+        &sender_id,
+        &sender_dev,
+        &device_pub,
+        tag,
+        &gw_ids,
+        2,
+        reveal_floor_slot(current_slot, reveal_at),
+        100_000,
+        mode,
+        reveal_at.max(0) as u64,
+        destroy_at.max(0) as u64,
+    ) {
+        Ok(i) => i,
+        Err(e) => return json!({ "ok": false, "error": e.to_string() }).to_string(),
+    };
+    // Sealed: the key now lives only in the shares. Forget it here.
+    map.remove(stream);
+
+    let bundle = json!({
+        "envelope": serde_json::to_value(&item.envelope).unwrap_or(Value::Null),
+        "signed_leaf": serde_json::to_value(&item.signed_leaf).unwrap_or(Value::Null),
+        "sender_id_pub": hex::encode(sender_id.public()),
+        "sender_card": sender_card,
+        "reveal_at": reveal_at,
+        "destroy_at": destroy_at,
+    });
+    let shares: Vec<Value> = item.share_envelopes.iter().filter_map(|s| serde_json::to_value(s).ok()).collect();
+    json!({
+        "ok": true,
+        "seal_id": hex::encode(item.signed_leaf.leaf.seal_id),
+        "mailbox_tag": hex::encode(tag),
+        "bundle": bundle,
+        "shares": shares,
+        "chunk_count": count,
+        "chunks": chunk_meta,
+        "uploads": uploads,
+        "bytes": size,
+        "reveal_at": reveal_at,
+        "destroy_at": destroy_at,
+    })
+    .to_string()
+}
+
+fn media_stream_abort_json(stream: &str) -> String {
+    let removed = streams().lock().unwrap_or_else(|p| p.into_inner()).remove(stream).is_some();
+    json!({ "ok": true, "removed": removed }).to_string()
+}
+
+// ───────────────────────── "a video is on its way" note ─────────────────────────
+//
+// Dropped in the recipient's mailbox when a send begins, so their phone can start pulling
+// the locked pieces down at once. Signed by the sender's identity key, so only someone the
+// recipient knows can make their phone download anything; the app checks `from` against its
+// contacts. It names the seal and nothing else: no size, type or content.
+
+/// Notes older than this are ignored: a send that old has either finished or died.
+const PREFETCH_NOTE_MAX_AGE_SECS: u64 = 15 * 60;
+
+fn prefetch_note_digest(seal_id: &[u8; 32], to_tag: &[u8; 32], ts: u64) -> [u8; 32] {
+    let mut m = Vec::with_capacity(72);
+    m.extend_from_slice(seal_id);
+    m.extend_from_slice(to_tag);
+    m.extend_from_slice(&ts.to_le_bytes());
+    sc::hash("DSCP-2/prefetch-note", &m)
+}
+
+fn prefetch_note_json(identity_seed_hex: &str, seal_id_hex: &str, device_pub_hex: &str) -> String {
+    let sid: Option<[u8; 32]> = hex::decode(seal_id_hex.trim()).ok().and_then(|v| v.try_into().ok());
+    let dp: Option<[u8; 32]> = hex::decode(device_pub_hex.trim()).ok().and_then(|v| v.try_into().ok());
+    let (Some(seal_id), Some(device_pub)) = (sid, dp) else {
+        return json!({ "ok": false, "error": "bad seal id or device pubkey" }).to_string();
+    };
+    let me = sc::SignId::from_seed(&seed_from_hex(identity_seed_hex));
+    let to_tag = mailbox_tag(&device_pub);
+    let ts = now_unix();
+    let sig = me.sign(&prefetch_note_digest(&seal_id, &to_tag, ts));
+    json!({
+        "ok": true,
+        "mailbox_tag": hex::encode(to_tag),
+        "note": {
+            "v": 1,
+            "seal": hex::encode(seal_id),
+            "from": hex::encode(me.public()),
+            "ts": ts,
+            "sig": hex::encode(sig),
+        },
+    })
+    .to_string()
+}
+
+/// Check a note found in MY mailbox: signed by `from`, addressed to my device, and fresh.
+/// Returns `{ok, seal, from}`; the app still decides whether `from` is a contact.
+fn verify_prefetch_note_json(note_json: &str, my_device_pub_hex: &str) -> String {
+    let bad = |why: &str| json!({ "ok": false, "reason": why }).to_string();
+    let Ok(note): Result<Value, _> = serde_json::from_str(note_json) else { return bad("bad note") };
+    let field = |k: &str| note.get(k).and_then(Value::as_str).and_then(|s| hex::decode(s).ok());
+    let seal: Option<[u8; 32]> = field("seal").and_then(|v| v.try_into().ok());
+    let from: Option<[u8; 32]> = field("from").and_then(|v| v.try_into().ok());
+    let sig: Option<[u8; 64]> = field("sig").and_then(|v| v.try_into().ok());
+    let dp: Option<[u8; 32]> = hex::decode(my_device_pub_hex.trim()).ok().and_then(|v| v.try_into().ok());
+    let ts = note.get("ts").and_then(Value::as_u64);
+    let (Some(seal), Some(from), Some(sig), Some(device_pub), Some(ts)) = (seal, from, sig, dp, ts) else {
+        return bad("incomplete note");
+    };
+    let now = now_unix();
+    if ts > now + 120 || now.saturating_sub(ts) > PREFETCH_NOTE_MAX_AGE_SECS {
+        return bad("stale");
+    }
+    if !sc::verify_sig(&from, &prefetch_note_digest(&seal, &mailbox_tag(&device_pub), ts), &sig) {
+        return bad("bad signature");
+    }
+    json!({ "ok": true, "seal": hex::encode(seal), "from": hex::encode(from), "ts": ts }).to_string()
 }
 
 /// Verify a real on-chain anchor against the bundle's OWN leaf.
@@ -947,6 +1286,87 @@ pub unsafe extern "C" fn ss_open_media_file(
     current_slot: i64,
 ) -> *mut c_char {
     to_c(open_media_file_json(&cstr(device_seed), &cstr(bundle), &cstr(shares), &cstr(chunk_dir), &cstr(out_path), current_slot))
+}
+
+/// Start sealing a media item piece by piece: `{ ok, stream, seal_id, chunk_size }`.
+#[no_mangle]
+pub extern "C" fn ss_media_stream_begin() -> *mut c_char {
+    to_c(media_stream_begin_json())
+}
+
+/// Encrypt one full piece of a (possibly still growing) file: `{ ok, index, hash, path, size }`.
+///
+/// # Safety
+/// All string arguments must be null or valid NUL-terminated C strings.
+#[no_mangle]
+pub unsafe extern "C" fn ss_media_stream_chunk(
+    stream: *const c_char,
+    in_path: *const c_char,
+    index: i64,
+    out_dir: *const c_char,
+) -> *mut c_char {
+    to_c(media_stream_chunk_json(&cstr(stream), &cstr(in_path), index, &cstr(out_dir)))
+}
+
+/// Seal a streamed item from its final file. Same shape as `ss_seal_media_file`, plus
+/// `upload` per chunk.
+///
+/// # Safety
+/// All string arguments must be null or valid NUL-terminated C strings.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn ss_media_stream_finish(
+    stream: *const c_char,
+    identity_seed: *const c_char,
+    sender_card: *const c_char,
+    device_pub: *const c_char,
+    in_path: *const c_char,
+    mime: *const c_char,
+    kind: *const c_char,
+    caption: *const c_char,
+    preview_path: *const c_char,
+    out_dir: *const c_char,
+    fast: i32,
+    reveal_at: i64,
+    destroy_at: i64,
+    current_slot: i64,
+) -> *mut c_char {
+    to_c(media_stream_finish_json(
+        &cstr(stream), &cstr(identity_seed), &cstr(sender_card), &cstr(device_pub), &cstr(in_path),
+        &cstr(mime), &cstr(kind), &cstr(caption), &cstr(preview_path), &cstr(out_dir),
+        fast != 0, reveal_at, destroy_at, current_slot,
+    ))
+}
+
+/// Abandon a streamed item; its key is forgotten.
+///
+/// # Safety
+/// `stream` must be null or a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn ss_media_stream_abort(stream: *const c_char) -> *mut c_char {
+    to_c(media_stream_abort_json(&cstr(stream)))
+}
+
+/// Sign an "on its way" note for `seal_id` to the device `device_pub`.
+///
+/// # Safety
+/// All arguments must be null or valid NUL-terminated C strings.
+#[no_mangle]
+pub unsafe extern "C" fn ss_prefetch_note(
+    identity_seed: *const c_char,
+    seal_id: *const c_char,
+    device_pub: *const c_char,
+) -> *mut c_char {
+    to_c(prefetch_note_json(&cstr(identity_seed), &cstr(seal_id), &cstr(device_pub)))
+}
+
+/// Verify an "on its way" note found in my mailbox: `{ ok, seal, from }`.
+///
+/// # Safety
+/// All arguments must be null or valid NUL-terminated C strings.
+#[no_mangle]
+pub unsafe extern "C" fn ss_verify_prefetch_note(note: *const c_char, my_device_pub: *const c_char) -> *mut c_char {
+    to_c(verify_prefetch_note_json(&cstr(note), &cstr(my_device_pub)))
 }
 
 /// Verify an on-chain anchor against a bundle's leaf: `{ ok, anchor_slot }`.
@@ -1371,6 +1791,104 @@ pub extern "system" fn Java_com_denvion_splitseal_SealCore_nativeOpenMediaFile<'
     let cd = jstr(&mut env, &chunk_dir);
     let op = jstr(&mut env, &out_path);
     ret(env, open_media_file_json(&ds, &b, &s, &cd, &op, current_slot as i64))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_denvion_splitseal_SealCore_nativeMediaStreamBegin<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jstring {
+    ret(env, media_stream_begin_json())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_denvion_splitseal_SealCore_nativeMediaStreamChunk<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    stream: JString<'local>,
+    in_path: JString<'local>,
+    index: jni::sys::jlong,
+    out_dir: JString<'local>,
+) -> jstring {
+    let st = jstr(&mut env, &stream);
+    let ip = jstr(&mut env, &in_path);
+    let od = jstr(&mut env, &out_dir);
+    ret(env, media_stream_chunk_json(&st, &ip, index as i64, &od))
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_denvion_splitseal_SealCore_nativeMediaStreamFinish<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    stream: JString<'local>,
+    identity_seed: JString<'local>,
+    sender_card: JString<'local>,
+    device_pub: JString<'local>,
+    in_path: JString<'local>,
+    mime: JString<'local>,
+    kind: JString<'local>,
+    caption: JString<'local>,
+    preview_path: JString<'local>,
+    out_dir: JString<'local>,
+    fast: jni::sys::jboolean,
+    reveal_at: jni::sys::jlong,
+    destroy_at: jni::sys::jlong,
+    current_slot: jni::sys::jlong,
+) -> jstring {
+    let st = jstr(&mut env, &stream);
+    let is = jstr(&mut env, &identity_seed);
+    let card = jstr(&mut env, &sender_card);
+    let dp = jstr(&mut env, &device_pub);
+    let ip = jstr(&mut env, &in_path);
+    let mt = jstr(&mut env, &mime);
+    let kd = jstr(&mut env, &kind);
+    let cap = jstr(&mut env, &caption);
+    let pv = jstr(&mut env, &preview_path);
+    let od = jstr(&mut env, &out_dir);
+    ret(
+        env,
+        media_stream_finish_json(
+            &st, &is, &card, &dp, &ip, &mt, &kd, &cap, &pv, &od,
+            fast != 0, reveal_at as i64, destroy_at as i64, current_slot as i64,
+        ),
+    )
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_denvion_splitseal_SealCore_nativeMediaStreamAbort<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    stream: JString<'local>,
+) -> jstring {
+    let st = jstr(&mut env, &stream);
+    ret(env, media_stream_abort_json(&st))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_denvion_splitseal_SealCore_nativePrefetchNote<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    identity_seed: JString<'local>,
+    seal_id: JString<'local>,
+    device_pub: JString<'local>,
+) -> jstring {
+    let is = jstr(&mut env, &identity_seed);
+    let sid = jstr(&mut env, &seal_id);
+    let dp = jstr(&mut env, &device_pub);
+    ret(env, prefetch_note_json(&is, &sid, &dp))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_denvion_splitseal_SealCore_nativeVerifyPrefetchNote<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    note: JString<'local>,
+    my_device_pub: JString<'local>,
+) -> jstring {
+    let n = jstr(&mut env, &note);
+    let dp = jstr(&mut env, &my_device_pub);
+    ret(env, verify_prefetch_note_json(&n, &dp))
 }
 
 #[no_mangle]
@@ -1957,5 +2475,145 @@ mod tests {
         let o3: Value = serde_json::from_str(&open_received_json(ds, &s3["bundle"].to_string(), &s3["shares"].to_string(), 0)).unwrap();
         assert_eq!(o3["ok"], true, "open window should open: {o3}");
         assert_eq!(o3["plaintext"], "now");
+    }
+    // ───────────── Send-before-Send through the FFI ─────────────
+
+    #[test]
+    fn streamed_video_round_trips_and_only_changed_pieces_reupload() {
+        let tmp = Tmp::new("stream");
+        let alice: Value = serde_json::from_str(&new_identity_json("Alice")).unwrap();
+        let bob: Value = serde_json::from_str(&new_identity_json("Bob")).unwrap();
+        let begun: Value = serde_json::from_str(&media_stream_begin_json()).unwrap();
+        assert_eq!(begun["ok"], true, "{begun}");
+        let stream = begun["stream"].as_str().unwrap().to_string();
+        let out = tmp.join("out");
+        let src = tmp.join("rec.mp4");
+        let mib = 1024 * 1024usize;
+
+        // recording: the file grows; each FULL piece is encrypted as soon as it exists
+        let mut video: Vec<u8> = (0..(2 * mib + 500)).map(|i| (i % 253) as u8).collect();
+        std::fs::write(&src, &video[..mib + 10]).unwrap();
+        let p0: Value = serde_json::from_str(&media_stream_chunk_json(&stream, &src, 0, &out)).unwrap();
+        assert_eq!(p0["ok"], true, "{p0}");
+        let early_piece0 = p0["hash"].as_str().unwrap().to_string();
+        let short: Value = serde_json::from_str(&media_stream_chunk_json(&stream, &src, 1, &out)).unwrap();
+        assert_eq!(short["ok"], false, "a piece that is not complete yet must wait");
+        std::fs::write(&src, &video[..2 * mib + 1]).unwrap();
+        let p1: Value = serde_json::from_str(&media_stream_chunk_json(&stream, &src, 1, &out)).unwrap();
+        assert_eq!(p1["ok"], true, "{p1}");
+        let again: Value = serde_json::from_str(&media_stream_chunk_json(&stream, &src, 1, &out)).unwrap();
+        assert_eq!(again["unchanged"], true, "same bytes are not encrypted twice");
+
+        // recording stops: the writer patches its header (piece 0) and the file ends
+        video[4..8].copy_from_slice(b"moov");
+        std::fs::write(&src, &video).unwrap();
+        let sealed: Value = serde_json::from_str(&media_stream_finish_json(
+            &stream,
+            alice["identity_seed"].as_str().unwrap(),
+            alice["card"].as_str().unwrap(),
+            bob["device_pub"].as_str().unwrap(),
+            &src,
+            "video/mp4",
+            "video",
+            "sent before send",
+            "",
+            &out,
+            false,
+            0,
+            0,
+            0,
+        ))
+        .unwrap();
+        assert_eq!(sealed["ok"], true, "{sealed}");
+        assert_eq!(sealed["chunk_count"], 3);
+        let chunks = sealed["chunks"].as_array().unwrap();
+        assert_eq!(chunks[0]["upload"], true, "patched header piece goes again");
+        assert_ne!(chunks[0]["hash"].as_str().unwrap(), early_piece0);
+        assert_eq!(chunks[1]["upload"], false, "unchanged piece is not re-sent");
+        assert_eq!(chunks[1]["hash"], p1["hash"]);
+        assert_eq!(chunks[2]["upload"], true, "the short last piece is new");
+        assert_eq!(sealed["uploads"], 2);
+
+        // the recipient holds every piece (pre-delivered) and opens once the key arrives
+        let bundle = sealed["bundle"].to_string();
+        let shares = sealed["shares"].to_string();
+        let info: Value =
+            serde_json::from_str(&open_media_info_json(bob["device_seed"].as_str().unwrap(), &bundle, &shares, "", 0)).unwrap();
+        assert_eq!(info["ok"], true, "{info}");
+        assert_eq!(info["kind"], "video");
+        assert_eq!(info["caption"], "sent before send");
+        let got = tmp.join("got.mp4");
+        let opened: Value = serde_json::from_str(&open_media_file_json(
+            bob["device_seed"].as_str().unwrap(),
+            &bundle,
+            &shares,
+            &out,
+            &got,
+            0,
+        ))
+        .unwrap();
+        assert_eq!(opened["ok"], true, "{opened}");
+        assert_eq!(std::fs::read(&got).unwrap(), video);
+        assert!(!std::path::Path::new(&format!("{got}.partial")).exists());
+
+        // sealing forgot the key: the stream handle is gone
+        let after: Value = serde_json::from_str(&media_stream_chunk_json(&stream, &src, 0, &out)).unwrap();
+        assert_eq!(after["ok"], false);
+    }
+
+    #[test]
+    fn aborted_stream_forgets_its_key() {
+        let tmp = Tmp::new("abort");
+        let begun: Value = serde_json::from_str(&media_stream_begin_json()).unwrap();
+        let stream = begun["stream"].as_str().unwrap().to_string();
+        let src = tmp.join("a.bin");
+        std::fs::write(&src, vec![7u8; 1024 * 1024]).unwrap();
+        let p: Value = serde_json::from_str(&media_stream_chunk_json(&stream, &src, 0, &tmp.join("o"))).unwrap();
+        assert_eq!(p["ok"], true);
+        let a: Value = serde_json::from_str(&media_stream_abort_json(&stream)).unwrap();
+        assert_eq!(a["removed"], true);
+        let p: Value = serde_json::from_str(&media_stream_chunk_json(&stream, &src, 0, &tmp.join("o"))).unwrap();
+        assert_eq!(p["ok"], false, "no key, no more pieces");
+    }
+
+    #[test]
+    fn prefetch_note_is_signed_addressed_and_fresh() {
+        let alice: Value = serde_json::from_str(&new_identity_json("Alice")).unwrap();
+        let bob: Value = serde_json::from_str(&new_identity_json("Bob")).unwrap();
+        let carol: Value = serde_json::from_str(&new_identity_json("Carol")).unwrap();
+        let seal = hex::encode(sc::random_32());
+        let made: Value = serde_json::from_str(&prefetch_note_json(
+            alice["identity_seed"].as_str().unwrap(),
+            &seal,
+            bob["device_pub"].as_str().unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(made["ok"], true, "{made}");
+        let note = made["note"].to_string();
+        let ok: Value = serde_json::from_str(&verify_prefetch_note_json(&note, bob["device_pub"].as_str().unwrap())).unwrap();
+        assert_eq!(ok["ok"], true, "{ok}");
+        assert_eq!(ok["seal"], seal.as_str());
+        // `from` is the signer's identity: what the app checks against its contacts
+        let alice_id = sc::SignId::from_seed(&seed_from_hex(alice["identity_seed"].as_str().unwrap())).public();
+        assert_eq!(ok["from"], hex::encode(alice_id).as_str());
+
+        // not addressed to Carol's device
+        let wrong: Value =
+            serde_json::from_str(&verify_prefetch_note_json(&note, carol["device_pub"].as_str().unwrap())).unwrap();
+        assert_eq!(wrong["ok"], false);
+        // a forged sender or a different seal fails the signature
+        let mut forged: Value = made["note"].clone();
+        forged["from"] = Value::String(hex::encode(sc::SignId::generate().public()));
+        let f: Value = serde_json::from_str(&verify_prefetch_note_json(&forged.to_string(), bob["device_pub"].as_str().unwrap())).unwrap();
+        assert_eq!(f["ok"], false);
+        let mut other: Value = made["note"].clone();
+        other["seal"] = Value::String(hex::encode(sc::random_32()));
+        let o: Value = serde_json::from_str(&verify_prefetch_note_json(&other.to_string(), bob["device_pub"].as_str().unwrap())).unwrap();
+        assert_eq!(o["ok"], false);
+        // an old note is ignored
+        let mut stale: Value = made["note"].clone();
+        stale["ts"] = Value::from(now_unix() - PREFETCH_NOTE_MAX_AGE_SECS - 5);
+        let s: Value = serde_json::from_str(&verify_prefetch_note_json(&stale.to_string(), bob["device_pub"].as_str().unwrap())).unwrap();
+        assert_eq!(s["ok"], false);
     }
 }

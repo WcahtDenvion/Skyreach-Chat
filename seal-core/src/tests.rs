@@ -991,3 +991,145 @@ fn batch_root_changes_if_any_message_changes() {
     doubled.push(odd[4]);
     assert_ne!(seal_batch_root(&odd), seal_batch_root(&doubled), "duplicate-tail collision");
 }
+
+// ─────────────── media sealed piece by piece (Send-before-Send) ───────────────
+
+impl World {
+    /// Seal `bytes` the streaming way: pieces first, description and key shares last.
+    fn seal_streamed(&self, sealer: &MediaStreamSealer, chunks: &[MediaChunk], size: u64) -> SealedMedia {
+        let hashes: Vec<[u8; 32]> = chunks.iter().map(|c| c.ciphertext_hash).collect();
+        let item = sealer
+            .finish(
+                &hashes,
+                size,
+                &MediaDescription {
+                    kind: ContentKind::Video,
+                    mime_type: "video/mp4",
+                    caption: "on its way",
+                    preview: b"blur",
+                    preview_policy: PreviewPolicy::LockedBlur,
+                    dimensions: (1280, 720),
+                    duration_ms: 1500,
+                },
+                &self.sender_identity,
+                &self.sender_device,
+                &self.bob_device.public(),
+                sc::random_32(),
+                &self.gw_ids,
+                2,
+                self.chain.slot(),
+                100,
+                SealMode::StrictSeal,
+                0,
+                0,
+            )
+            .expect("finish");
+        SealedMedia { item, chunks: chunks.to_vec() }
+    }
+}
+
+fn stream_chunks(sealer: &MediaStreamSealer, bytes: &[u8]) -> Vec<MediaChunk> {
+    bytes
+        .chunks(sealer.chunk_size() as usize)
+        .enumerate()
+        .map(|(i, piece)| sealer.encrypt_chunk(i as u32, piece).expect("encrypt piece"))
+        .collect()
+}
+
+#[test]
+fn streamed_media_round_trips_after_finality() {
+    let mut w = world();
+    let video: Vec<u8> = (0..10_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    let sealer = MediaStreamSealer::new(1024).unwrap();
+    // pieces exist (and could be uploaded) before anything about the item is decided
+    let chunks = stream_chunks(&sealer, &video);
+    let m = w.seal_streamed(&sealer, &chunks, video.len() as u64);
+    assert_eq!(m.item.seal_id, sealer.seal_id());
+    w.deposit_all(&m.item);
+    w.chain.submit_leaf(&m.item.signed_leaf, &w.sender_identity.public()).unwrap();
+    w.chain.finalize(&m.item.seal_id).unwrap();
+    let shares = w.collect(&m.item.seal_id);
+    let MediaOutcome::Opened { manifest, opener } = w.open_media(&m, &shares) else {
+        panic!("streamed media did not open");
+    };
+    assert_eq!(manifest.protocol_version, MEDIA_STREAM_MANIFEST_VERSION);
+    assert_eq!(manifest.caption, "on its way");
+    assert_eq!(w.reassemble(&opener, &m.chunks), video);
+}
+
+#[test]
+fn streamed_piece_can_be_redone_when_the_file_changes() {
+    // An MP4 writer patches its header when recording stops: piece 0 is encrypted twice.
+    let mut w = world();
+    let mut video: Vec<u8> = (0..3_000u32).map(|i| i as u8).collect();
+    let sealer = MediaStreamSealer::new(1024).unwrap();
+    let early = sealer.encrypt_chunk(0, &video[..1024]).unwrap();
+    video[0..4].copy_from_slice(b"moov");
+    let mut chunks = stream_chunks(&sealer, &video);
+    assert_ne!(early.ciphertext_hash, chunks[0].ciphertext_hash, "fresh nonce, fresh ciphertext");
+    let m = w.seal_streamed(&sealer, &chunks, video.len() as u64);
+    w.deposit_all(&m.item);
+    w.chain.submit_leaf(&m.item.signed_leaf, &w.sender_identity.public()).unwrap();
+    w.chain.finalize(&m.item.seal_id).unwrap();
+    let shares = w.collect(&m.item.seal_id);
+    let MediaOutcome::Opened { opener, .. } = w.open_media(&m, &shares) else { panic!("expected Opened") };
+    assert_eq!(w.reassemble(&opener, &m.chunks), video);
+    // the superseded piece is not part of the item
+    assert!(opener.decrypt_chunk(0, &early.bytes).is_err());
+    // and pieces still cannot swap places
+    chunks.swap(1, 2);
+    assert!(opener.decrypt_chunk(1, &chunks[1].bytes).is_err());
+}
+
+#[test]
+fn streamed_layout_must_fit_the_size() {
+    let w = world();
+    let sealer = MediaStreamSealer::new(1024).unwrap();
+    let chunks = stream_chunks(&sealer, &[9u8; 2048]);
+    let hashes: Vec<[u8; 32]> = chunks.iter().map(|c| c.ciphertext_hash).collect();
+    let d = MediaDescription {
+        kind: ContentKind::Video,
+        mime_type: "video/mp4",
+        caption: "",
+        preview: b"",
+        preview_policy: PreviewPolicy::None,
+        dimensions: (0, 0),
+        duration_ms: 0,
+    };
+    for bad in [0u64, 1024, 2049] {
+        let r = sealer.finish(
+            &hashes, bad, &d, &w.sender_identity, &w.sender_device, &w.bob_device.public(),
+            sc::random_32(), &w.gw_ids, 2, w.chain.slot(), 100, SealMode::StrictSeal, 0, 0,
+        );
+        assert!(r.is_err(), "size {bad} accepted for two 1024-byte pieces");
+    }
+    assert!(sealer.encrypt_chunk(0, &[]).is_err());
+    assert!(sealer.encrypt_chunk(0, &[0u8; 1025]).is_err());
+}
+
+#[test]
+fn whole_file_chunks_do_not_open_as_streamed_and_back() {
+    // The two AADs are distinct: a piece sealed one way never decrypts under the other.
+    let mut w = world();
+    let bytes: Vec<u8> = (0..2_048u32).map(|i| i as u8).collect();
+    let whole = w.seal_media(&bytes, 1024, 2, 100);
+    let sealer = MediaStreamSealer::new(1024).unwrap();
+    let streamed = w.seal_streamed(&sealer, &stream_chunks(&sealer, &bytes), bytes.len() as u64);
+    for item in [&whole, &streamed] {
+        w.deposit_all(&item.item);
+        w.chain.submit_leaf(&item.item.signed_leaf, &w.sender_identity.public()).unwrap();
+        w.chain.finalize(&item.item.seal_id).unwrap();
+    }
+    let MediaOutcome::Opened { opener: whole_opener, .. } = w.open_media(&whole, &w.collect(&whole.item.seal_id)) else {
+        panic!("whole-file item did not open");
+    };
+    let MediaOutcome::Opened { opener: streamed_opener, .. } =
+        w.open_media(&streamed, &w.collect(&streamed.item.seal_id))
+    else {
+        panic!("streamed item did not open");
+    };
+    assert_eq!(w.reassemble(&whole_opener, &whole.chunks), bytes);
+    assert_eq!(w.reassemble(&streamed_opener, &streamed.chunks), bytes);
+    assert!(whole_opener.decrypt_chunk(0, &streamed.chunks[0].bytes).is_err());
+    assert!(streamed_opener.decrypt_chunk(0, &whole.chunks[0].bytes).is_err());
+}
