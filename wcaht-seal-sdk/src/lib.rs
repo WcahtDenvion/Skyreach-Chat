@@ -45,6 +45,16 @@ impl WcahtRpc {
         }
     }
 
+    /// A client for `base_url` that shares `http` (and so its open keep-alive connections)
+    /// with other clients. Building a fresh `reqwest` client per call, as the pool used to,
+    /// paid a new TCP connection for every chain read: about 0.25 s each from the far server.
+    pub fn with_client(base_url: &str, http: reqwest::blocking::Client) -> Self {
+        Self {
+            base: base_url.trim_end_matches('/').to_string(),
+            http,
+        }
+    }
+
     /// The node URL this client talks to, so a caller can build a second client for a
     /// side-channel (e.g. balance polling) without re-reading the environment.
     pub fn base_url(&self) -> &str {
@@ -174,7 +184,11 @@ struct RpcPoolState {
 pub struct WcahtRpcPool {
     bootstrap: Vec<String>,
     state: Mutex<RpcPoolState>,
+    /// Set once a background thread keeps the membership fresh; calls then never refresh inline.
+    background_refresh: std::sync::atomic::AtomicBool,
     discovery_http: reqwest::blocking::Client,
+    /// One client for every chain call, so connections to the validators are reused.
+    http: reqwest::blocking::Client,
 }
 
 impl WcahtRpcPool {
@@ -188,11 +202,18 @@ impl WcahtRpcPool {
                 // Force discovery on the first operation.
                 refreshed_at: std::time::Instant::now() - Duration::from_secs(31),
             }),
+            background_refresh: std::sync::atomic::AtomicBool::new(false),
             discovery_http: reqwest::blocking::Client::builder()
                 .connect_timeout(Duration::from_secs(2))
                 .timeout(Duration::from_secs(3))
                 .build()
                 .expect("RPC discovery client"),
+            http: reqwest::blocking::Client::builder()
+                .connect_timeout(Duration::from_secs(3))
+                .timeout(Duration::from_secs(10))
+                .tcp_nodelay(true)
+                .build()
+                .expect("RPC client"),
         }
     }
 
@@ -214,12 +235,32 @@ impl WcahtRpcPool {
         }
     }
 
+    /// Refresh the membership on a background thread every 30 seconds from now on.
+    ///
+    /// Without this the refresh (a membership read plus a health probe of every validator) ran
+    /// inside whichever call came first after 30 s. On a quiet service that is nearly every
+    /// anchor, adding about a second from a far server to the message being anchored.
+    pub fn start_background_refresh(self: &std::sync::Arc<Self>) {
+        use std::sync::atomic::Ordering;
+        if self.background_refresh.swap(true, Ordering::SeqCst) {
+            return; // already running
+        }
+        let pool = std::sync::Arc::downgrade(self);
+        std::thread::spawn(move || loop {
+            let Some(pool) = pool.upgrade() else { return };
+            pool.refresh();
+            drop(pool);
+            std::thread::sleep(Duration::from_secs(30));
+        });
+    }
+
     pub fn urls(&self) -> Vec<String> {
-        let due = self
-            .state
-            .lock()
-            .map(|state| state.refreshed_at.elapsed() >= Duration::from_secs(30))
-            .unwrap_or(false);
+        let due = !self.background_refresh.load(std::sync::atomic::Ordering::SeqCst)
+            && self
+                .state
+                .lock()
+                .map(|state| state.refreshed_at.elapsed() >= Duration::from_secs(30))
+                .unwrap_or(false);
         if due {
             self.refresh();
         }
@@ -249,10 +290,93 @@ impl WcahtRpcPool {
         self.try_each("transaction submission", |rpc| rpc.submit_tx(tx, api_key))
     }
 
-    pub fn transaction(&self, signature: &str) -> Result<Value> {
-        self.try_each("transaction lookup", |rpc| rpc.transaction(signature))
+    /// Hand the SAME signed transaction to every validator at once; Ok once any accepted it.
+    ///
+    /// Measured 2026-12-02: an anchor submitted only to the validator next to the European chat
+    /// server waited 4-10 s for a block, against under 1 s near the other server. Sent to all,
+    /// whichever validator produces the next block includes it. Safe because it is one signed
+    /// transaction: nodes reject a copy they already hold ("Duplicate transaction") and block
+    /// production and apply both drop a transaction that is already in a block. A "duplicate"
+    /// answer therefore also counts as accepted: that node already has it.
+    pub fn submit_tx_all(&self, tx: &Value, api_key: Option<&str>) -> Result<Value> {
+        let urls: Vec<String> = self.urls().into_iter().take(8).collect();
+        if urls.len() <= 1 {
+            return self.submit_tx(tx, api_key);
+        }
+        let (answers_tx, answers) = std::sync::mpsc::channel();
+        for base in urls {
+            let answers_tx = answers_tx.clone();
+            let rpc = WcahtRpc::with_client(&base, self.http.clone());
+            let tx = tx.clone();
+            let api_key = api_key.map(str::to_string);
+            std::thread::spawn(move || {
+                let _ = answers_tx.send((base, rpc.submit_tx(&tx, api_key.as_deref())));
+            });
+        }
+        drop(answers_tx);
+        let mut errors = Vec::new();
+        let mut known_duplicate = false;
+        for (base, result) in answers {
+            match result {
+                Ok(v) => return Ok(v),
+                Err(error) => {
+                    let text = error.to_string();
+                    known_duplicate |= text.to_ascii_lowercase().contains("duplicate");
+                    errors.push(format!("{base}: {text}"));
+                }
+            }
+        }
+        if known_duplicate {
+            return Ok(json!({ "status": "already-known" }));
+        }
+        Err(anyhow!(
+            "transaction submission failed on every discovered validator: {}",
+            errors.join("; ")
+        ))
     }
 
+    /// Look a transaction up on every validator at once and return the first answer that shows
+    /// it landed (else any answer, else every error). One at a time, a validator that does not
+    /// have it yet (or holds another lane) cost a full round trip before the next was asked,
+    /// and the batcher repeats this lookup every 250 ms while it waits for its anchor.
+    pub fn transaction(&self, signature: &str) -> Result<Value> {
+        let urls = self.urls();
+        if urls.len() <= 1 {
+            return self.try_each("transaction lookup", |rpc| rpc.transaction(signature));
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        for base in urls {
+            let tx = tx.clone();
+            let rpc = WcahtRpc::with_client(&base, self.http.clone());
+            let signature = signature.to_string();
+            std::thread::spawn(move || {
+                // The receiver is gone once an earlier answer was used: nothing left to do.
+                let _ = tx.send((base, rpc.transaction(&signature)));
+            });
+        }
+        drop(tx);
+        let mut answered: Option<Value> = None;
+        let mut errors = Vec::new();
+        for (base, result) in rx {
+            match result {
+                Ok(v) if seal_core::anchor_status_has_landed(v.get("status").and_then(Value::as_str)) => {
+                    return Ok(v)
+                }
+                Ok(v) => {
+                    answered.get_or_insert(v);
+                }
+                Err(error) => errors.push(format!("{base}: {error}")),
+            }
+        }
+        answered.ok_or_else(|| {
+            anyhow!(
+                "transaction lookup failed on every discovered validator: {}",
+                errors.join("; ")
+            )
+        })
+    }
+
+    /// Try each validator, nearest first, until one answers.
     fn try_each<T>(
         &self,
         operation: &str,
@@ -260,7 +384,7 @@ impl WcahtRpcPool {
     ) -> Result<T> {
         let mut errors = Vec::new();
         for base in self.urls() {
-            let rpc = WcahtRpc::new(&base);
+            let rpc = WcahtRpc::with_client(&base, self.http.clone());
             match call(&rpc) {
                 Ok(value) => return Ok(value),
                 Err(error) => errors.push(format!("{base}: {error}")),
@@ -310,7 +434,7 @@ impl WcahtRpcPool {
         };
         // Bound the client pool while probing in parallel: a 200-validator committee must
         // not turn one offline member into 200 sequential timeout windows.
-        let healthy: Vec<String> = std::thread::scope(|scope| {
+        let mut healthy: Vec<(String, Duration)> = std::thread::scope(|scope| {
             let probes: Vec<_> = candidates
                 .into_iter()
                 .take(16)
@@ -321,9 +445,13 @@ impl WcahtRpcPool {
                 .collect();
             probes
                 .into_iter()
-                .filter_map(|(base, probe)| probe.join().ok().is_some_and(|ok| ok).then_some(base))
+                .filter_map(|(base, probe)| probe.join().ok().flatten().map(|rtt| (base, rtt)))
                 .collect()
         });
+        // Nearest first: every call goes to the first validator that answers, so ordering by
+        // the probe's round trip keeps the far server's chain reads on its closest validator.
+        healthy.sort_by_key(|(_, rtt)| *rtt);
+        let healthy: Vec<String> = healthy.into_iter().map(|(base, _)| base).collect();
 
         if let Ok(mut state) = self.state.lock() {
             if !healthy.is_empty() {
@@ -333,15 +461,18 @@ impl WcahtRpcPool {
         }
     }
 
-    fn is_healthy_validator(&self, base: &str) -> bool {
+    /// `Some(round trip)` for an online voting validator of this chain, else `None`.
+    fn is_healthy_validator(&self, base: &str) -> Option<Duration> {
+        let started = std::time::Instant::now();
         let health = self
             .discovery_http
             .get(format!("{base}/health"))
             .send()
             .and_then(reqwest::blocking::Response::error_for_status)
             .and_then(|response| response.json::<Value>());
-        let Ok(health) = health else { return false };
-        health.get("status").and_then(Value::as_str) == Some("ok")
+        let rtt = started.elapsed();
+        let Ok(health) = health else { return None };
+        let healthy = health.get("status").and_then(Value::as_str) == Some("ok")
             && health
                 .pointer("/consensus_clock/evm_chain_id")
                 .and_then(Value::as_u64)
@@ -353,7 +484,8 @@ impl WcahtRpcPool {
             && health
                 .get("finalized_slot")
                 .and_then(Value::as_u64)
-                .is_some_and(|slot| slot > 0)
+                .is_some_and(|slot| slot > 0);
+        healthy.then_some(rtt)
     }
 }
 

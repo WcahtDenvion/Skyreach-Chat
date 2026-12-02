@@ -34,14 +34,24 @@ fn main() -> Result<()> {
         .timeout(std::time::Duration::from_secs(10))
         .build()?;
 
-    let text = "meet at the safehouse, 9pm";
+    // WCAHT_E2E_TO=<denvion: contact code> sends to a real app instead of a throwaway Bob, to time
+    // delivery on a phone: the tool ships the message, prints the UTC send time, waits for the
+    // anchor and stops (only the phone holds the key that opens it).
+    let send_to = std::env::var("WCAHT_E2E_TO").ok().filter(|s| !s.trim().is_empty());
+    let text = if send_to.is_some() { "Delivery timing test (Skyreach live test tool)" } else { "meet at the safehouse, 9pm" };
     println!("== two-device transfer test against the live chat servers ==");
 
     // --- Bob: the recipient (his device seed opens; his device pub is the address) ---
     let bob = Identity::generate("Bob");
-    let bob_device_pub = bob.device_pub();
+    let bob_device_pub = match &send_to {
+        Some(code) => ContactCard::decode(code.trim()).map_err(|e| anyhow!("WCAHT_E2E_TO: {e}"))?.device_pub,
+        None => bob.device_pub(),
+    };
     let bob_device_seed = bob.device_seed;
-    println!("Bob = {}", bob.address());
+    match &send_to {
+        Some(code) => println!("to the app at {}", ContactCard::decode(code.trim())?.address()),
+        None => println!("Bob = {}", bob.address()),
+    }
 
     // --- Alice seals to Bob's device (mirrors ss_seal_shippable) ---
     let sender_id = sc::SignId::generate();
@@ -104,6 +114,9 @@ fn main() -> Result<()> {
         })
         .ok_or_else(|| anyhow!("no batcher accepted the leaf"))?;
     println!("signed leaf -> shard {shard} at {batcher}");
+    if send_to.is_some() {
+        println!("SENT_UTC {} (ciphertext in the mailbox, leaf queued)", chrono_utc_now());
+    }
 
     // The window travels as the signed leaf. A pending /finalize is normal, as in the app: gateways check the chain again at release.
     let mut finalize_status = Vec::new();
@@ -157,6 +170,10 @@ fn main() -> Result<()> {
         parsed_proof.leaf_count,
         parsed_proof.finalized_slot
     );
+    if send_to.is_some() {
+        println!("ANCHORED_UTC {} — the app opens it on its next check from here", chrono_utc_now());
+        return Ok(());
+    }
     // Since the lane split (Nov 2026) a validator keeps only the accounts of its own lanes and
     // answers any other account with a plain-text "not held by this validator: ask a holder"
     // error. A non-JSON answer therefore means "not this validator's lane", not a failure.
@@ -299,4 +316,11 @@ fn main() -> Result<()> {
         OpenOutcome::Locked { reason, .. } => Err(anyhow!("still LOCKED: {reason}")),
         OpenOutcome::Rejected { reason } => Err(anyhow!("REJECTED: {reason}")),
     }
+}
+
+/// Wall-clock UTC as HH:MM:SS.mmm (no extra dependency), to line up with the phone's log.
+fn chrono_utc_now() -> String {
+    let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let secs = d.as_secs() % 86_400;
+    format!("{:02}:{:02}:{:02}.{:03}", secs / 3600, (secs / 60) % 60, secs % 60, d.subsec_millis())
 }

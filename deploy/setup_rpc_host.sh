@@ -31,8 +31,10 @@ chmod 700 "$R/data"
 # --- batcher.env: the copied file, pointed at the validators and given a data dir ------------------
 if [ -f "$R/batcher.env.new" ]; then
   grep -q '^WCAHT_BATCHER_SEED=[0-9a-fA-F]\{64\}$' "$R/batcher.env.new" || { echo "SETUP_STOP: batcher.env.new has no 32-byte seed"; exit 1; }
-  sed -i -e '/^WCAHT_RPC=/d' -e '/^WCAHT_RPC_URLS=/d' -e '/^WCAHT_BATCHER_DATA=/d' "$R/batcher.env.new"
-  printf 'WCAHT_RPC_URLS=%s\nWCAHT_BATCHER_DATA=%s/data/batcher\n' "$VALIDATORS" "$R" >> "$R/batcher.env.new"
+  sed -i -e '/^WCAHT_RPC=/d' -e '/^WCAHT_RPC_URLS=/d' -e '/^WCAHT_BATCHER_DATA=/d' -e '/^WCAHT_BATCH_INTERVAL_MS=/d' "$R/batcher.env.new"
+  # 250 ms between batch flushes (was 1000): a quiet shard anchors a message ~0.4 s sooner on
+  # average; under load a flush lasts until its anchor is final, so batches still fill up.
+  printf 'WCAHT_RPC_URLS=%s\nWCAHT_BATCHER_DATA=%s/data/batcher\nWCAHT_BATCH_INTERVAL_MS=250\n' "$VALIDATORS" "$R" >> "$R/batcher.env.new"
   chmod 600 "$R/batcher.env.new"
   mv "$R/batcher.env.new" "$R/batcher.env"
 fi

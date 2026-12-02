@@ -616,18 +616,22 @@ private fun sendReadReceipts(peerDevicePub: String, sealIds: Collection<String>,
 
 /** Ship a shippable seal: {seal_id,bundle} → ALL relays, each share → a gateway (+ finalize).
  *  Returns true only when the ciphertext, one batch commitment, and a threshold of shares were
- *  accepted. A pending /finalize is normal; gateways verify the chain again at release time. */
-private fun shipSeal(ship: JSONObject): Boolean {
+ *  accepted. A pending /finalize is normal; gateways verify the chain again at release time.
+ *
+ *  The batcher, the relays and the gateways are independent, so they are contacted at the same
+ *  time. Done one after another (as before) a send cost about ten WAN round trips, several of
+ *  them to the far server, before the message was fully out. */
+private suspend fun shipSeal(ship: JSONObject): Boolean = coroutineScope {
     val tag = ship.optString("mailbox_tag")
     val sealId = ship.optString("seal_id")
     // carry seal_id alongside the ciphertext so the recipient (who has neither) can collect shares.
-    val item = JSONObject().put("seal_id", sealId).put("bundle", ship.getJSONObject("bundle"))
+    val item = JSONObject().put("seal_id", sealId).put("bundle", ship.getJSONObject("bundle")).toString()
     val bundle = ship.getJSONObject("bundle")
     // Submit once to the canonical batcher. Later entries are failovers, not extra anchors.
-    val batcherOk = submitLeafForBatching(sealId, bundle)
+    // Started first: the anchor (what the recipient waits for) cannot begin before the leaf.
+    val batcher = async(Dispatchers.IO) { submitLeafForBatching(sealId, bundle) }
     // replicate the ciphertext to every relay so any one of them can serve the recipient.
-    var relayOk = false
-    for (r in Server.relays) if (httpPost("$r/inbox/$tag", item.toString()) in 200..299) relayOk = true
+    val relays = Server.relays.map { r -> async(Dispatchers.IO) { httpPost("$r/inbox/$tag", item) in 200..299 } }
     val shares = ship.getJSONArray("shares")
     val gateways = Server.gateways
     // The timelock travels to the gateways as the SIGNED LEAF, not as bare numbers: the
@@ -637,24 +641,30 @@ private fun shipSeal(ship: JSONObject): Boolean {
         .put("signed_leaf", bundle.opt("signed_leaf"))
         .put("sender_id_pub", bundle.optString("sender_id_pub"))
         .toString()
-    var depositedShares = 0
-    for (i in 0 until minOf(shares.length(), gateways.size)) {
-        if (httpPost("${gateways[i]}/deposit", shares.getJSONObject(i).toString()) in 200..299) {
-            depositedShares++
+    // Per gateway the order stays deposit THEN finalize (finalize checks the leaf against the
+    // held share); different gateways run side by side.
+    val deposits = (0 until minOf(shares.length(), gateways.size)).map { i ->
+        val share = shares.getJSONObject(i).toString()
+        async(Dispatchers.IO) {
+            val held = httpPost("${gateways[i]}/deposit", share) in 200..299
+            httpPost("${gateways[i]}/finalize/$sealId", window)
+            held
         }
-        httpPost("${gateways[i]}/finalize/$sealId", window)
     }
     val threshold = bundle.optJSONObject("signed_leaf")
         ?.optJSONObject("leaf")
         ?.optInt("threshold_t", 2)
         ?.coerceAtLeast(1) ?: 2
-    return relayOk && batcherOk && depositedShares >= threshold
+    val batcherOk = batcher.await()
+    val relayOk = relays.awaitAll().any { it }
+    val depositedShares = deposits.awaitAll().count { it }
+    relayOk && batcherOk && depositedShares >= threshold
 }
 
 /** Hand this message's signed leaf to the batchers so it gets committed under a SEAL_ROOT.
  *  The ordered list is canonical-first. Stop after the first accepted submission so one message
  *  produces one anchor; try the remaining entries only when an earlier batcher is unavailable. */
-private fun submitLeafForBatching(sealId: String, bundle: JSONObject): Boolean {
+private suspend fun submitLeafForBatching(sealId: String, bundle: JSONObject): Boolean {
     val body = JSONObject()
         .put("signed_leaf", bundle.opt("signed_leaf"))
         .put("sender_id_pub", bundle.optString("sender_id_pub"))
@@ -666,8 +676,14 @@ private fun submitLeafForBatching(sealId: String, bundle: JSONObject): Boolean {
         // fetching a recent blockhash. Require fresh service-owned anchoring telemetry before
         // choosing it; this keeps RPC/validator roles separate and makes the next shard host the
         // ordered failover when the first host's chain connection is degraded.
-        val health = httpGet("$b/health")?.let { runCatching { JSONObject(it) }.getOrNull() }
-        val stats = httpGet("$b/stats")?.let { runCatching { JSONObject(it) }.getOrNull() }
+        // /health and /stats are read together: one round trip instead of two.
+        val (healthBody, statsBody) = coroutineScope {
+            val h = async(Dispatchers.IO) { httpGet("$b/health") }
+            val s = async(Dispatchers.IO) { httpGet("$b/stats") }
+            h.await() to s.await()
+        }
+        val health = healthBody?.let { runCatching { JSONObject(it) }.getOrNull() }
+        val stats = statsBody?.let { runCatching { JSONObject(it) }.getOrNull() }
         val checkedAt = stats?.optLong("treasury_checked_unix", 0L) ?: 0L
         val checkAge = System.currentTimeMillis() / 1000L - checkedAt
         val reportedShard = stats?.optInt("shard", -1) ?: -1
@@ -687,7 +703,7 @@ private fun submitLeafForBatching(sealId: String, bundle: JSONObject): Boolean {
             )
             continue
         }
-        val status = runCatching { httpPost("$b/leaf", body) }.getOrDefault(-1)
+        val status = withContext(Dispatchers.IO) { runCatching { httpPost("$b/leaf", body) }.getOrDefault(-1) }
         if (status in 200..299) {
             android.util.Log.i("SealSend", "queued ${sealId.take(12)} on shard $expectedShard at $b")
             return true
@@ -946,15 +962,29 @@ private fun receiveMedia(ctx: Context, deviceSeed: String, sealId: String, bundl
 }
 
 /** A retry schedule for a seal whose batch proof is not available yet. */
-private data class AnchorRetry(val attempts: Int, val retryAtMillis: Long)
+private data class AnchorRetry(val attempts: Int, val retryAtMillis: Long, val firstSeenMillis: Long)
+
+/** Mailbox poll interval while a conversation is on screen. A poll is one small GET per relay;
+ *  at 3 s the wait for the next poll alone added up to 3 s to every message. */
+private const val CONVERSATION_POLL_MILLIS = 1_500L
+/** Mailbox poll interval on the chat list (no conversation open). */
+private const val CHAT_LIST_POLL_MILLIS = 2_000L
+
+/** How long a newly seen message is checked on EVERY poll. Its anchor normally lands a few
+ *  seconds after it was sent, and any wait added on top shows up directly as delivery delay. */
+private const val FRESH_SEAL_MILLIS = 60_000L
 
 private fun nextAnchorRetry(previous: AnchorRetry?): AnchorRetry {
+    val now = System.currentTimeMillis()
     val attempts = (previous?.attempts ?: 0) + 1
-    // Keep fresh messages responsive, then stop an old/orphaned seal from consuming every poll.
-    val delay = if (attempts <= 3) 3_000L else {
-        minOf(30_000L, 3_000L * (1L shl (attempts - 3).coerceAtMost(4)))
+    val firstSeen = previous?.firstSeenMillis ?: now
+    // A fresh message is retried on the next poll. The old schedule backed off by attempt count
+    // (3, 3, 6, 12, 24 s), so an anchor that took ~10 s to land showed up after ~30 s. Only an
+    // old/orphaned seal backs off, so it cannot consume every poll.
+    val delay = if (now - firstSeen < FRESH_SEAL_MILLIS) 0L else {
+        minOf(30_000L, 3_000L * (1L shl (attempts - 3).coerceIn(0, 4)))
     }
-    return AnchorRetry(attempts, System.currentTimeMillis() + delay)
+    return AnchorRetry(attempts, now + delay, firstSeen)
 }
 
 /** Read the reveal time from the leaf that the verified batch proof commits to. */
@@ -972,7 +1002,7 @@ private fun signedRevealAt(bundle: JSONObject): Long =
  * commits the root, not the individual leaf hash. 0 = no verifiable anchor yet; -1 = a
  * contradictory proof/transaction that must never be opened.
  */
-private suspend fun verifiedAnchorSlot(sealId: String, bundle: String): Long = coroutineScope {
+private suspend fun verifiedAnchorSlot(sealId: String, bundle: String): Long {
     val permanentReasons = setOf(
         "proof is for a different leaf",
         "proof/leaf seal_id mismatch",
@@ -982,42 +1012,60 @@ private suspend fun verifiedAnchorSlot(sealId: String, bundle: String): Long = c
         "proof slot does not match anchor transaction",
     )
     // A proof may live on whichever shard host accepted the failover submission. Query those
-    // independent stores together so missing proofs cost one WAN round trip, not six in series.
-    val proofs = Server.batchersForSeal(sealId).map { batcher ->
-        async(Dispatchers.IO) { httpGet("$batcher/proof/$sealId") }
-    }.awaitAll()
-    for (proofJson in proofs) {
-        if (proofJson == null) continue
+    // independent stores together and check each answer AS IT ARRIVES: the proof normally
+    // sits on one host, and waiting for the other (possibly far) host too only added delay.
+    val proofUrls = Server.batchersForSeal(sealId).map { "$it/proof/$sealId" }
+    val proofs = answersAsTheyArrive(proofUrls)
+    repeat(proofUrls.size) {
+        val proofJson = proofs.receive() ?: return@repeat
         val sig = runCatching { JSONObject(proofJson).optString("anchor_signature") }.getOrNull().orEmpty()
-        if (sig.isBlank()) continue
+        if (sig.isBlank()) return@repeat
         for (rpc in Server.rpcUrls) {
-            val txRequest = async(Dispatchers.IO) { httpGet("$rpc/transaction/$sig") }
-            val healthRequest = async(Dispatchers.IO) { httpGet("$rpc/health") }
-            val txJson = txRequest.await() ?: continue
-            val healthJson = healthRequest.await() ?: continue
+            val (txJson, healthJson) = coroutineScope {
+                val txRequest = async(Dispatchers.IO) { httpGet("$rpc/transaction/$sig") }
+                val healthRequest = async(Dispatchers.IO) { httpGet("$rpc/health") }
+                txRequest.await() to healthRequest.await()
+            }
+            if (txJson == null || healthJson == null) continue
             val finalized = runCatching { JSONObject(healthJson).optLong("finalized_slot") }.getOrDefault(0L)
             val v = runCatching {
                 JSONObject(SealCore.verifyBatchedAnchor(bundle, proofJson, txJson, finalized))
             }.getOrNull() ?: continue
-            if (v.optBoolean("ok")) return@coroutineScope v.optLong("anchor_slot")
-            if (v.optString("reason") in permanentReasons) return@coroutineScope -1L
+            if (v.optBoolean("ok")) return v.optLong("anchor_slot")
+            if (v.optString("reason") in permanentReasons) return -1L
         }
     }
-    0L
+    return 0L
 }
 
-/** Collect the shares that gateways are currently willing to release. */
-private suspend fun collectReleasedShares(sealId: String): JSONArray = coroutineScope {
+/**
+ * GET every URL at once and hand back the bodies in the order they ARRIVE (null = failed).
+ *
+ * The requests run outside the caller's scope on purpose: a blocking HTTP call cannot be
+ * cancelled, so a structured scope would make the caller wait for the slowest server even after
+ * it already has what it needs. The channel holds every answer, so no request ever blocks.
+ */
+private fun answersAsTheyArrive(urls: List<String>): kotlinx.coroutines.channels.Channel<String?> {
+    val out = kotlinx.coroutines.channels.Channel<String?>(urls.size.coerceAtLeast(1))
+    val scope = kotlinx.coroutines.CoroutineScope(Dispatchers.IO)
+    for (url in urls) scope.launch { out.send(httpGet(url)) }
+    return out
+}
+
+/** Collect the shares that gateways are currently willing to release, returning as soon as
+ *  [threshold] are in hand: a slow or far gateway no longer holds up a message that the
+ *  nearer ones can already open. */
+private suspend fun collectReleasedShares(sealId: String, threshold: Int): JSONArray {
     val all = JSONArray()
-    val bodies = Server.gateways.map { gw ->
-        async(Dispatchers.IO) { httpGet("$gw/release/$sealId") }
-    }.awaitAll()
-    for (body in bodies) {
-        if (body == null) continue
-        val arr = runCatching { JSONArray(body) }.getOrNull() ?: continue
+    val gateways = Server.gateways
+    val answers = answersAsTheyArrive(gateways.map { "$it/release/$sealId" })
+    repeat(gateways.size) {
+        val body = answers.receive() ?: return@repeat
+        val arr = runCatching { JSONArray(body) }.getOrNull() ?: return@repeat
         for (i in 0 until arr.length()) all.put(arr.getJSONObject(i))
+        if (all.length() >= threshold) return all
     }
-    all
+    return all
 }
 
 /**
@@ -1030,11 +1078,11 @@ private suspend fun collectReleasedShares(sealId: String): JSONArray = coroutine
  * their own signature, chain-floor, timelock, and destruction checks before releasing anything.
  */
 private suspend fun collectShares(sealId: String, bundle: JSONObject): String = coroutineScope {
-    var all = collectReleasedShares(sealId)
     val threshold = bundle.optJSONObject("signed_leaf")
         ?.optJSONObject("leaf")
         ?.optInt("threshold_t", 2)
         ?.coerceAtLeast(1) ?: 2
+    var all = collectReleasedShares(sealId, threshold)
     if (all.length() >= threshold) return@coroutineScope all.toString()
 
     val window = JSONObject()
@@ -1044,7 +1092,7 @@ private suspend fun collectShares(sealId: String, bundle: JSONObject): String = 
     Server.gateways.map { gw ->
         async(Dispatchers.IO) { httpPost("$gw/finalize/$sealId", window) }
     }.awaitAll()
-    all = collectReleasedShares(sealId)
+    all = collectReleasedShares(sealId, threshold)
     all.toString()
 }
 
@@ -1205,6 +1253,7 @@ private fun App(proto: String) {
                 }.getOrNull()
                 if (opened != null && opened.optBoolean("ok")) {
                     seenGlobal.add(sealId)
+                    android.util.Log.i("SealPoll", "chat list opened ${sealId.take(12)}")
                     val text = opened.optString("plaintext")
                     if (store.addInbox(myTag, sealId, text, sender)) {
                         // Carry the destroy deadline, or a self-destructing text received while
@@ -1214,7 +1263,7 @@ private fun App(proto: String) {
                     }
                 }
             }
-            delay(3000)
+            delay(CHAT_LIST_POLL_MILLIS)
         }
     }
     var tab by remember { mutableStateOf(TAB_CHATS) }
@@ -2389,9 +2438,9 @@ private fun ConversationScreen(
         }
     }
 
-    // live receive: poll every few seconds while the conversation is open
+    // live receive: poll every 1.5 s while the conversation is open
     LaunchedEffect(myTag, real) {
-        if (real && myTag.isNotBlank()) while (true) { poll(); delay(3000) }
+        if (real && myTag.isNotBlank()) while (true) { poll(); delay(CONVERSATION_POLL_MILLIS) }
     }
 
     /**

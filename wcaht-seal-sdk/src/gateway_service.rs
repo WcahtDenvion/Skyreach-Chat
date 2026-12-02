@@ -328,27 +328,47 @@ fn verify_chain_anchor(gate: &StrictChainGate, sid_hex: &str, held: &[KeyShareEn
     let mut last_error = "no batcher has a finalised proof yet".to_string();
     let mut real_failure = false;
 
+    // Ask every proof source at once and use each answer as it arrives. One after another, a
+    // seal whose proof is not out yet cost a round trip to every source (two of them on the far
+    // server) before the gateway could answer anyone.
+    let (answers_tx, answers) = std::sync::mpsc::channel();
     for batcher_base in gate.proof_sources(&sid) {
-        let proof_resp = match gate.http.get(format!("{batcher_base}/proof/{sid_hex}")).send() {
-            Ok(resp) => resp,
+        let answers_tx = answers_tx.clone();
+        let http = gate.http.clone();
+        let url = format!("{batcher_base}/proof/{sid_hex}");
+        std::thread::spawn(move || {
+            let answer = http.get(url).send().map(|resp| {
+                let status = resp.status().as_u16();
+                let proof = if status == 425 || status == 404 {
+                    None
+                } else {
+                    Some(resp.error_for_status().and_then(|r| r.json::<SealProof>()))
+                };
+                (status, proof)
+            });
+            let _ = answers_tx.send((batcher_base, answer));
+        });
+    }
+    drop(answers_tx);
+
+    for (batcher_base, answer) in answers {
+        let proof: SealProof = match answer {
             Err(e) => {
                 last_error = format!("{batcher_base}: {e}");
                 continue;
             }
-        };
-        if proof_resp.status().as_u16() == 425 || proof_resp.status().as_u16() == 404 {
-            if !real_failure {
-                last_error = format!("{batcher_base}: batch root is not finalised yet");
+            Ok((_, None)) => {
+                if !real_failure {
+                    last_error = format!("{batcher_base}: batch root is not finalised yet");
+                }
+                continue;
             }
-            continue;
-        }
-        let proof: SealProof = match proof_resp.error_for_status().and_then(|r| r.json()) {
-            Ok(proof) => proof,
-            Err(e) => {
+            Ok((_, Some(Err(e)))) => {
                 last_error = format!("{batcher_base}: invalid proof response: {e}");
                 real_failure = true;
                 continue;
             }
+            Ok((_, Some(Ok(proof)))) => proof,
         };
 
         if let Err(e) = verify_proof_binding(&sid, held, &proof) {
@@ -460,7 +480,9 @@ pub fn serve_gateway(addr: &str) -> Result<()> {
     let rpc_pool = if rpc_urls.is_empty() {
         None
     } else {
-        Some(Arc::new(crate::WcahtRpcPool::new(rpc_urls.clone())))
+        let pool = Arc::new(crate::WcahtRpcPool::new(rpc_urls.clone()));
+        pool.start_background_refresh();
+        Some(pool)
     };
     let sponsor = std::env::var("WCAHT_ANCHOR_ADDRESS").ok();
     let strict_required = std::env::var("WCAHT_STRICT_CHAIN_GATE").is_ok_and(|v| v == "1");
@@ -494,6 +516,40 @@ pub fn serve_gateway(addr: &str) -> Result<()> {
         None => println!("gateway: strict chain gate OFF — legacy caller-finalised mode"),
     }
 
+    // Several workers take requests from the same listener. With one, a release that was busy
+    // checking the chain (several network round trips) held up every other phone's request.
+    // The store is behind its mutex and chain checks run without holding it.
+    let workers = std::env::var("WCAHT_GATEWAY_WORKERS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|n| (1..=64).contains(n))
+        .unwrap_or(8);
+    let server = Arc::new(server);
+    let chain_gate = Arc::new(chain_gate);
+    let mut handles = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        let server = server.clone();
+        let store = store.clone();
+        let chain_gate = chain_gate.clone();
+        let chain_rpcs = chain_rpcs.clone();
+        handles.push(std::thread::spawn(move || {
+            serve_gateway_requests(&server, &store, &chain_gate, &chain_rpcs, require_signed_leaf)
+        }));
+    }
+    for handle in handles {
+        let _ = handle.join();
+    }
+    Ok(())
+}
+
+/// One gateway worker: answer requests from the shared listener until it closes.
+fn serve_gateway_requests(
+    server: &tiny_http::Server,
+    store: &Arc<Mutex<GwStore>>,
+    chain_gate: &Option<StrictChainGate>,
+    chain_rpcs: &Option<Arc<crate::WcahtRpcPool>>,
+    require_signed_leaf: bool,
+) {
     for mut req in server.incoming_requests() {
         let method = req.method().clone();
         let url = req.url().to_string();
@@ -679,7 +735,6 @@ pub fn serve_gateway(addr: &str) -> Result<()> {
                 .with_header(header),
         );
     }
-    Ok(())
 }
 
 fn err_json(msg: &str) -> String {

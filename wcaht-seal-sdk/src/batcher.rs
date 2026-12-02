@@ -219,6 +219,9 @@ fn wait_for_confirmed_anchor(
     // One validity window is about fourteen minutes on the live 400 ms slot clock. The hard
     // ceiling only protects against an unreachable RPC whose slot cannot be read at all.
     let hard_deadline = Instant::now() + Duration::from_secs(20 * 60);
+    // Expiry is a ~14-minute window, so it is checked every few seconds, not on every 250 ms
+    // pass: that check is one more chain round trip in the loop the recipient is waiting on.
+    let mut next_expiry_check = Instant::now();
 
     loop {
         if let Ok(v) = rpc.transaction(signature) {
@@ -256,10 +259,13 @@ fn wait_for_confirmed_anchor(
             }
         }
 
-        if rpc.wall_clock_slot().is_ok_and(|slot| slot > last_valid_slot) {
-            return Err(anyhow!(
-                "anchor expired before finality (last_valid_slot={last_valid_slot})"
-            ));
+        if Instant::now() >= next_expiry_check {
+            next_expiry_check = Instant::now() + Duration::from_secs(4);
+            if rpc.wall_clock_slot().is_ok_and(|slot| slot > last_valid_slot) {
+                return Err(anyhow!(
+                    "anchor expired before finality (last_valid_slot={last_valid_slot})"
+                ));
+            }
         }
         if Instant::now() >= hard_deadline {
             return Err(anyhow!("timed out waiting for anchor confirmation"));
@@ -322,6 +328,7 @@ fn flush_batch(
 
     let leaf_hashes: Vec<[u8; 32]> = batch.iter().map(|p| p.leaf_hash).collect();
     let root = seal_batch_root(&leaf_hashes);
+    let started = Instant::now();
 
     // Anchor the ROOT — one transaction for the whole batch. The root becomes the recipient
     // address, exactly as a single-leaf anchor does, so the same verification works.
@@ -342,7 +349,9 @@ fn flush_batch(
     // A failed submit must NEVER lose messages — put the whole batch back and let the next
     // tick retry. (This restore used to sit after a `?`, so any submit error silently dropped
     // every leaf in the batch.)
-    let submitted = rpc.submit_tx(&tx, api_key);
+    let prepared_ms = started.elapsed().as_millis();
+    let submitted = rpc.submit_tx_all(&tx, api_key);
+    let submitted_ms = started.elapsed().as_millis();
     let sig = tx
         .get("signature")
         .and_then(Value::as_str)
@@ -409,8 +418,11 @@ fn flush_batch(
     s.anchor_failures = 0;
     s.last_anchor_error = None;
     println!(
-        "batcher: anchored {n} leaves under root {} (tx {sig})",
-        hex::encode(&root[..8])
+        "batcher: anchored {n} leaves under root {} (tx {sig}) in {} ms: blockhash+sign {prepared_ms}, submit {}, confirm+finality {}",
+        hex::encode(&root[..8]),
+        started.elapsed().as_millis(),
+        submitted_ms - prepared_ms,
+        started.elapsed().as_millis() - submitted_ms
     );
     Ok(n)
 }
@@ -439,6 +451,9 @@ pub fn serve_batcher(addr: &str) -> Result<()> {
     let store = Arc::new(Mutex::new(loaded));
 
     let rpc = crate::WcahtRpcPool::from_env().map(Arc::new);
+    if let Some(pool) = &rpc {
+        pool.start_background_refresh();
+    }
     let signer = std::env::var("WCAHT_BATCHER_SEED")
         .ok()
         .and_then(|h| hex::decode(h.trim()).ok())

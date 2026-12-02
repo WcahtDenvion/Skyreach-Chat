@@ -530,51 +530,78 @@ func httpGet(_ urlStr: String) async -> String? {
           (resp as? HTTPURLResponse)?.statusCode == 200 else { return nil }
     return String(data: data, encoding: .utf8)
 }
+/// Mailbox poll interval while a conversation is on screen. A poll is one small GET per relay;
+/// at 3 s the wait for the next poll alone added up to 3 s to every message.
+let CONVERSATION_POLL_NANOS: UInt64 = 1_500_000_000
+/// Mailbox poll interval on the chat list (no conversation open).
+let CHAT_LIST_POLL_NANOS: UInt64 = 2_000_000_000
+
+/// The signed leaf + sender key a gateway reads the timelock window from (`/finalize` body).
+func finalizeWindow(_ bundle: [String: Any]?) -> String {
+    guard let b = bundle, let leaf = b["signed_leaf"] else { return "{}" }
+    let payload: [String: Any] = ["signed_leaf": leaf, "sender_id_pub": b["sender_id_pub"] as? String ?? ""]
+    return (try? JSONSerialization.data(withJSONObject: payload)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+}
+
 /// Ship a seal; returns true only when one batcher, one relay, and a threshold of gateways accept it.
+///
+/// The batcher, the relays and the gateways are independent, so they are contacted at the same
+/// time. Done one after another (as before) a send cost about ten WAN round trips, several of
+/// them to the far server, before the message was fully out.
 @discardableResult
 func shipSeal(_ ship: [String: Any]) async -> Bool {
     let tag = ship["mailbox_tag"] as? String ?? ""
     let sealId = ship["seal_id"] as? String ?? ""
-    var relayOk = false
-    // Submit once to the canonical batcher. Later entries are failovers, not extra anchors.
     let bundle = ship["bundle"] as? [String: Any]
-    var batchAccepted = false
-    if let bundle { batchAccepted = await submitLeafForBatching(sealId, bundle) }
     // carry seal_id alongside the ciphertext so the recipient (who has neither) can collect shares.
-    // replicate to every relay so any one of them can serve the recipient.
-    if let bundle = ship["bundle"] {
-        let item: [String: Any] = ["seal_id": sealId, "bundle": bundle]
-        if let d = try? JSONSerialization.data(withJSONObject: item), let s = String(data: d, encoding: .utf8) {
-            for r in relayURLs {
-                let code = await httpPost("\(r)/inbox/\(tag)", s)
-                if (200..<300).contains(code) { relayOk = true }
-            }
+    let itemJSON: String? = ship["bundle"]
+        .flatMap { b -> Data? in
+            let item: [String: Any] = ["seal_id": sealId, "bundle": b]
+            return try? JSONSerialization.data(withJSONObject: item)
         }
-    }
+        .flatMap { String(data: $0, encoding: .utf8) }
     // The timelock travels to the gateways as the SIGNED LEAF, not as bare numbers: the
     // gateway verifies the sender signature and reads the window out of the leaf, so nobody
     // else can install a different one.
-    var window = "{}"
-    if let b = ship["bundle"] as? [String: Any], let leaf = b["signed_leaf"] {
-        let payload: [String: Any] = ["signed_leaf": leaf, "sender_id_pub": b["sender_id_pub"] as? String ?? ""]
-        window = (try? JSONSerialization.data(withJSONObject: payload))
-            .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+    let window = finalizeWindow(bundle)
+    let shareBodies: [String] = ((ship["shares"] as? [Any]) ?? []).compactMap { sh in
+        (try? JSONSerialization.data(withJSONObject: sh)).flatMap { String(data: $0, encoding: .utf8) }
     }
-    var depositedShares = 0
-    if let shares = ship["shares"] as? [Any] {
-        let gws = gatewayURLs
-        for (i, sh) in shares.enumerated() where i < gws.count {
-            if let d = try? JSONSerialization.data(withJSONObject: sh), let s = String(data: d, encoding: .utf8) {
-                let code = await httpPost("\(gws[i])/deposit", s)
-                if (200..<300).contains(code) { depositedShares += 1 }
-                await httpPost("\(gws[i])/finalize/\(sealId)", window)
+    let gws = gatewayURLs
+    let relays = relayURLs
+
+    // Submit once to the canonical batcher. Later entries are failovers, not extra anchors.
+    // Started first: the anchor (what the recipient waits for) cannot begin before the leaf.
+    // (An empty bundle has no signed leaf, which submitLeafForBatching answers with false.)
+    async let batchAccepted: Bool = submitLeafForBatching(sealId, bundle ?? [:])
+    // replicate to every relay so any one of them can serve the recipient.
+    async let relayOk: Bool = withTaskGroup(of: Bool.self) { group in
+        guard let s = itemJSON else { return false }
+        for r in relays { group.addTask { (200..<300).contains(await httpPost("\(r)/inbox/\(tag)", s)) } }
+        var any = false
+        for await ok in group { any = any || ok }
+        return any
+    }
+    // Per gateway the order stays deposit THEN finalize (finalize checks the leaf against the
+    // held share); different gateways run side by side.
+    async let depositedShares: Int = withTaskGroup(of: Bool.self) { group in
+        for (i, s) in shareBodies.enumerated() where i < gws.count {
+            let gw = gws[i]
+            group.addTask {
+                let held = (200..<300).contains(await httpPost("\(gw)/deposit", s))
+                await httpPost("\(gw)/finalize/\(sealId)", window)
+                return held
             }
         }
+        var n = 0
+        for await held in group { if held { n += 1 } }
+        return n
     }
     let signedLeaf = bundle?["signed_leaf"] as? [String: Any]
     let leaf = signedLeaf?["leaf"] as? [String: Any]
     let threshold = max(1, leaf?["threshold_t"] as? Int ?? 2)
-    return relayOk && batchAccepted && depositedShares >= threshold
+    let (b, r, d) = await (batchAccepted, relayOk, depositedShares)
+    return r && b && d >= threshold
 }
 // ───────────────────────────── media send / receive ─────────────────────────
 //
@@ -727,8 +754,22 @@ func receiveMedia(_ deviceSeed: String, _ sealId: String, _ bundle: String, _ sh
 func fetchInboxAll(_ tag: String) async -> [[String: Any]] {
     var byId = [String: [String: Any]]()
     var order = [String]()
-    for r in relayURLs {
-        guard let body = await httpGet("\(r)/inbox/\(tag)"),
+    // Replicas are independent: ask them all at once, so a poll costs one round trip to the
+    // slowest relay instead of the sum of all of them. Merge in the configured relay order.
+    let relays = relayURLs
+    let bodies: [Int: String] = await withTaskGroup(of: (Int, String?).self) { group in
+        for (i, r) in relays.enumerated() {
+            group.addTask {
+                let body = await httpGet("\(r)/inbox/\(tag)")
+                return (i, body)
+            }
+        }
+        var out = [Int: String]()
+        for await (i, body) in group { if let body { out[i] = body } }
+        return out
+    }
+    for i in relays.indices {
+        guard let body = bodies[i],
               let arr = (try? JSONSerialization.jsonObject(with: Data(body.utf8))) as? [[String: Any]] else { continue }
         for o in arr {
             if let id = o["seal_id"] as? String, !id.isEmpty, byId[id] == nil { byId[id] = o; order.append(id) }
@@ -763,13 +804,31 @@ func verifiedAnchorSlot(_ sealId: String, _ bundle: String) async -> Int64 {
         "anchor commits a different batch root",
         "proof slot does not match anchor transaction",
     ]
-    for batcher in batcherURLs(for: sealId) {
-        guard let proofJson = await httpGet("\(batcher)/proof/\(sealId)"),
+    // A proof may live on whichever shard host accepted the submission. Ask them all at once and
+    // check each proof AS IT ARRIVES: it normally sits on one host, and waiting on the other
+    // (possibly far) host first only added delay.
+    let batchers = batcherURLs(for: sealId)
+    let proofStream = AsyncStream<String?> { cont in
+        let task = Task {
+            await withTaskGroup(of: String?.self) { group in
+                for b in batchers { group.addTask { await httpGet("\(b)/proof/\(sealId)") } }
+                for await p in group { cont.yield(p) }
+            }
+            cont.finish()
+        }
+        cont.onTermination = { _ in task.cancel() }
+    }
+    for await answer in proofStream {
+        guard let proofJson = answer,
               let proof = (try? JSONSerialization.jsonObject(with: Data(proofJson.utf8))) as? [String: Any],
               let sig = proof["anchor_signature"] as? String, !sig.isEmpty else { continue }
         for rpc in await chainRPCURLs() {
-            guard let txJson = await httpGet("\(rpc)/transaction/\(sig)"),
-                  let health = await httpGet("\(rpc)/health"),
+            // the transaction and the node's finality are independent reads: one round trip
+            async let txRequest = httpGet("\(rpc)/transaction/\(sig)")
+            async let healthRequest = httpGet("\(rpc)/health")
+            let (txAnswer, healthAnswer) = await (txRequest, healthRequest)
+            guard let txJson = txAnswer,
+                  let health = healthAnswer,
                   let healthJson = (try? JSONSerialization.jsonObject(with: Data(health.utf8))) as? [String: Any]
             else { continue }
             let finalized = (healthJson["finalized_slot"] as? NSNumber)?.int64Value ?? 0
@@ -814,12 +873,41 @@ func fetchVerifiedProof(_ sealId: String, _ bundle: String) async -> Int64? {
     return nil
 }
 
-func collectShares(_ sealId: String) async -> String {
-    var all: [Any] = []
-    for gw in gatewayURLs {
-        if let body = await httpGet("\(gw)/release/\(sealId)"), let arr = (try? JSONSerialization.jsonObject(with: Data(body.utf8))) as? [Any] {
-            all.append(contentsOf: arr)
+/// The shares the gateways will release right now, asked of all gateways at once. Returns as
+/// soon as `threshold` are in hand, so a slow or far gateway no longer holds up a message the
+/// nearer ones can already open (the remaining requests are cancelled).
+func collectReleasedShares(_ sealId: String, threshold: Int) async -> [Any] {
+    let gws = gatewayURLs
+    // Child tasks hand back the raw body (a Sendable String); it is parsed here.
+    return await withTaskGroup(of: String?.self) { group in
+        for gw in gws {
+            group.addTask { await httpGet("\(gw)/release/\(sealId)") }
         }
+        var all: [Any] = []
+        for await body in group {
+            guard let body,
+                  let arr = (try? JSONSerialization.jsonObject(with: Data(body.utf8))) as? [Any] else { continue }
+            all.append(contentsOf: arr)
+            if all.count >= threshold { group.cancelAll(); break }
+        }
+        return all
+    }
+}
+
+/// Collect a threshold of key shares. If a first round comes up short, repeat the signed
+/// `/finalize` on every gateway (a gateway that answered "wait" asks the chain again) and fetch
+/// once more — the same as the Android app.
+func collectShares(_ sealId: String, bundle: [String: Any]? = nil) async -> String {
+    let leaf = (bundle?["signed_leaf"] as? [String: Any])?["leaf"] as? [String: Any]
+    let threshold = max(1, leaf?["threshold_t"] as? Int ?? 2)
+    var all = await collectReleasedShares(sealId, threshold: threshold)
+    if all.count < threshold, let bundle {
+        let window = finalizeWindow(bundle)
+        let gws = gatewayURLs
+        await withTaskGroup(of: Void.self) { group in
+            for gw in gws { group.addTask { _ = await httpPost("\(gw)/finalize/\(sealId)", window) } }
+        }
+        all = await collectReleasedShares(sealId, threshold: threshold)
     }
     if let d = try? JSONSerialization.data(withJSONObject: all), let s = String(data: d, encoding: .utf8) { return s }
     return "[]"
@@ -937,7 +1025,7 @@ struct ContentView: View {
                       let bundle = item["bundle"],
                       let bd = try? JSONSerialization.data(withJSONObject: bundle),
                       let bundleStr = String(data: bd, encoding: .utf8) else { continue }
-                let shares = await collectShares(sealId)
+                let shares = await collectShares(sealId, bundle: bundle as? [String: Any])
                 let openStr = SealCore.openReceived(deviceSeed, bundleStr, shares)
                 if let r = (try? JSONSerialization.jsonObject(with: Data(openStr.utf8))) as? [String: Any],
                    (r["ok"] as? Bool) == true, let plain = r["plaintext"] as? String {
@@ -961,7 +1049,7 @@ struct ContentView: View {
                     }
                 }
             }
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            try? await Task.sleep(nanoseconds: CHAT_LIST_POLL_NANOS)
         }
     }
 
@@ -1686,7 +1774,7 @@ struct ConversationView: View {
                 }
                 while !Task.isCancelled {
                     await poll()
-                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    try? await Task.sleep(nanoseconds: CONVERSATION_POLL_NANOS)
                 }
             } else if messages.isEmpty {
                 messages = seedThread()
@@ -1789,7 +1877,7 @@ struct ConversationView: View {
             let anchorSlot = await verifiedAnchorSlot(sealId, bundleStr)
             if anchorSlot < 0 { seen.insert(sealId); continue }
             if anchorSlot == 0 { continue } // proof/transaction still pending; retry next pass
-            let shares = await collectShares(sealId)
+            let shares = await collectShares(sealId, bundle: item["bundle"] as? [String: Any])
 
             // Media arrives as a manifest, not as bytes: open the manifest, pull the chunks
             // the relay is holding, then decrypt and reassemble locally.
