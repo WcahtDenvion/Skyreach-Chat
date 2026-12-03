@@ -920,6 +920,28 @@ struct ContentView: View {
     @State private var scanned: [String: Any]? = nil
     @State private var codeError = false
     @State private var seenGlobal = Set<String>()
+    // ── Squad live (Live.swift) ──
+    /// Picking the squad for a new live (identity pubs ticked to start with), or nil.
+    @State private var liveSetup: Set<String>? = nil
+    @State private var watchingLive: LiveInvite? = nil
+    @ObservedObject private var liveHost = LiveHost.shared
+
+    /// Who I am and which contacts can share lives with me, for the live threads.
+    private func syncLiveMe() {
+        let id = identity
+        let tag = myMailboxTag()
+        let friends = contacts.filter { !$0.devicePub.isEmpty && !$0.identityPub.isEmpty }
+            .map { LiveFriend(name: $0.name, identityPub: $0.identityPub, devicePub: $0.devicePub) }
+        LiveMe.update { me in
+            me.identitySeed = id["identity_seed"] as? String ?? ""
+            me.identityPub = id["identity_pub"] as? String ?? ""
+            me.deviceSeed = id["device_seed"] as? String ?? ""
+            me.devicePub = id["device_pub"] as? String ?? ""
+            me.name = id["name"] as? String ?? ""
+            me.tag = tag
+            me.friends = friends
+        }
+    }
 
     /// My own inbox tag — every seal addressed to me lands here; also purged when I delete a chat.
     private func myMailboxTag() -> String {
@@ -995,7 +1017,13 @@ struct ContentView: View {
         for o in Store.inbox(tag) { if let id = o["id"] as? String { seenGlobal.insert(id) } }
         while !Task.isCancelled {
             let deviceSeed = identity["device_seed"] as? String ?? ""
+            syncLiveMe()
             for item in await fetchInboxAll(tag, identity["device_pub"] as? String ?? "") {
+                // A friend went live (or changed its key, or ended it): Live.swift
+                if item["live"] != nil {
+                    LiveInvites.shared.consider(item)
+                    continue
+                }
                 // "A video is on its way": start pulling its locked pieces down now.
                 if item["prefetch"] != nil {
                     Prefetch.consider(item, myDevicePub: identity["device_pub"] as? String ?? "",
@@ -1036,14 +1064,30 @@ struct ContentView: View {
 
     var body: some View {
         Group {
-            if let c = openChat {
+            if let host = liveHost.current {
+                LiveHostView(session: host) { summary in
+                    liveHost.current = nil
+                    // The fingerprint goes out as an ordinary sealed message: the chain records it.
+                    let id = identity
+                    Task.detached { await sendLiveSummary(id, summary) }
+                }
+            } else if let setup = liveSetup {
+                LiveSetupView(friends: LiveMe.current.friends, preselected: setup, onCancel: { liveSetup = nil }) { squad, title in
+                    liveSetup = nil
+                    liveHost.current = LiveSession(audience: squad, title: title)
+                }
+            } else if let watch = watchingLive {
+                LiveWatchView(inv: watch) { watchingLive = nil }.id(watch.stream)
+            } else if let c = openChat {
                 ConversationView(
                     chat: c,
                     myDeviceSeed: identity["device_seed"] as? String ?? "",
                     myDevicePub: identity["device_pub"] as? String ?? "",
                     myIdentitySeed: identity["identity_seed"] as? String ?? "",
                     myCard: identity["card"] as? String ?? "",
-                    onBack: { openChat = nil }
+                    onBack: { openChat = nil },
+                    onGoLive: { syncLiveMe(); liveSetup = [c.identityPub] },
+                    onWatchLive: { watchingLive = $0 }
                 )
             } else if showNew {
                 NewContactView(
@@ -1068,7 +1112,8 @@ struct ContentView: View {
                     Task { _ = await directoryPublish(phone, card) }
                 })
             } else {
-                ChatListView(contacts: contacts, hidden: hidden, onOpen: { openChat = $0 }, onAdd: { showNew = true; scanned = nil }, onDelete: deleteChat, tab: tab, onTab: { tab = $0 })
+                ChatListView(contacts: contacts, hidden: hidden, onOpen: { openChat = $0 }, onAdd: { showNew = true; scanned = nil }, onDelete: deleteChat, tab: tab, onTab: { tab = $0 },
+                             onGoLive: { syncLiveMe(); liveSetup = [] }, onWatchLive: { watchingLive = $0 })
             }
         }
         .fullScreenCover(isPresented: $showScanner) {
@@ -1085,9 +1130,29 @@ struct ContentView: View {
         } message: {
             Text("Copy the full \"denvion:…\" code from the other person's Settings (under \"Share this code\") — not their address.")
         }
-        .onAppear { requestNotifs() }
+        .onAppear { requestNotifs(); syncLiveMe() }
+        .onChange(of: contacts.map { $0.identityPub }) { syncLiveMe() }
         // run the always-on inbox poll whenever we're NOT inside a conversation
         .task(id: openChat == nil) { await globalPoll() }
+    }
+}
+
+/// After a live: each friend in the squad gets "Live ended · 2:31" with the stream's fingerprint
+/// (the last segment's name, which every earlier segment chains to). It is an ordinary sealed
+/// message, so the WCAHT chain records it: proof of exactly what was streamed, and by when.
+func sendLiveSummary(_ identity: [String: Any], _ s: LiveSummary) async {
+    guard s.segments > 0, !s.fingerprint.isEmpty else { return }
+    let text = "🔴 Live ended · \(s.seconds / 60):\(String(format: "%02d", s.seconds % 60)) · \(s.segments) parts\n" +
+        "Fingerprint \(s.fingerprint)"
+    let seed = identity["identity_seed"] as? String ?? ""
+    let card = identity["card"] as? String ?? ""
+    for f in s.audience {
+        let shipStr = SealCore.sealShippable(seed, card, f.devicePub, text, false)
+        guard let ship = (try? JSONSerialization.jsonObject(with: Data(shipStr.utf8))) as? [String: Any],
+              (ship["ok"] as? Bool) == true else { continue }
+        let ok = await shipSeal(ship)
+        Store.addThreadMsg(f.identityPub, ship["seal_id"] as? String ?? "out-\(UUID().uuidString)", text, false)
+        print("Live: summary to \(f.name): \(ok ? "sent" : "not fully sent")")
     }
 }
 
@@ -1100,6 +1165,9 @@ struct ChatListView: View {
     let onDelete: (Chat) -> Void
     let tab: Int
     let onTab: (Int) -> Void
+    var onGoLive: () -> Void = {}
+    var onWatchLive: (LiveInvite) -> Void = { _ in }
+    @ObservedObject private var lives = LiveInvites.shared
     @State private var pendingDelete: Chat? = nil
     @State private var searching = false
     @State private var query = ""
@@ -1118,10 +1186,23 @@ struct ChatListView: View {
                 Image(systemName: "shield.fill").foregroundColor(.white).font(.system(size: 20))
                 Text(title).font(.system(size: 21, weight: .bold)).foregroundColor(.white)
                 Spacer()
+                // Squad live: stream to the friends you pick (LiveScreens.swift)
+                Button(action: onGoLive) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "video.fill").font(.system(size: 14))
+                        Text("Go live").font(.system(size: 14, weight: .semibold))
+                    }
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 12).padding(.vertical, 6)
+                    .background(Color.white.opacity(0.2)).clipShape(Capsule())
+                }
             }
             .padding(.horizontal, 16).padding(.vertical, 14)
             .frame(maxWidth: .infinity)
             .background(Color.dvBlue.ignoresSafeArea(edges: .top))
+
+            // friends live right now, and you're invited
+            ForEach(lives.current) { inv in LiveBanner(inv: inv) { onWatchLive(inv) } }
 
             if searching {
                 HStack(spacing: 10) {
@@ -1615,6 +1696,9 @@ struct ConversationView: View {
     let myIdentitySeed: String
     let myCard: String
     let onBack: () -> Void
+    var onGoLive: () -> Void = {}
+    var onWatchLive: (LiveInvite) -> Void = { _ in }
+    @ObservedObject private var lives = LiveInvites.shared
     @State private var messages: [Msg] = []
     @State private var draft = ""
     @State private var fastMode = false
@@ -1688,6 +1772,12 @@ struct ConversationView: View {
                 Button(action: { fastMode.toggle() }) {
                     Image(systemName: fastMode ? "bolt.fill" : "lock.fill").font(.system(size: 19)).foregroundColor(.dvBlue)
                 }
+                // Squad live: start one with this friend already picked (LiveScreens.swift)
+                if real {
+                    Button(action: onGoLive) { Image(systemName: "video.fill").font(.system(size: 19)).foregroundColor(.dvBlue) }
+                        .padding(.leading, 4)
+                        .accessibilityLabel("Go live")
+                }
                 Button(action: {}) { Image(systemName: "phone.fill").font(.system(size: 19)).foregroundColor(.dvBlue) }
                     .padding(.leading, 4)
             }
@@ -1695,6 +1785,8 @@ struct ConversationView: View {
             .frame(maxWidth: .infinity)
             .background(Color.white.ignoresSafeArea(edges: .top))
             Rectangle().fill(Color.dvHair).frame(height: 1)
+            // they're live right now, and I'm invited
+            if let inv = lives.liveFrom(chat.identityPub) { LiveBanner(inv: inv) { onWatchLive(inv) } }
 
             ScrollViewReader { proxy in
                 ScrollView {
@@ -1956,6 +2048,11 @@ struct ConversationView: View {
         // longer passed — a slot behind the seal's finality floor made the open fail outright,
         // see the note below — so the read is dropped rather than left as dead work.)
         for item in inbox {
+            // A friend went live (or changed its key, or ended it): Live.swift
+            if item["live"] != nil {
+                LiveInvites.shared.consider(item)
+                continue
+            }
             // "A video is on its way": start pulling its locked pieces down now.
             if item["prefetch"] != nil {
                 Prefetch.consider(item, myDevicePub: myDevicePub,
@@ -2756,7 +2853,7 @@ private struct Bubble: View {
 }
 
 // ─────────────────────────────── avatar ─────────────────────────────────────
-private struct Avatar: View {
+struct Avatar: View {
     let name: String; let size: CGFloat
     init(_ name: String, _ size: CGFloat) { self.name = name; self.size = size }
     var body: some View {

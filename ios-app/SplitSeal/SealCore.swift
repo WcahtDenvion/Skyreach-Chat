@@ -177,6 +177,54 @@ enum SealCore {
         note.withCString { n in myDevicePub.withCString { d in copy(ss_verify_prefetch_note(n, d)) } }
     }
 
+    // ── squad live (Live.swift; seal-ffi live.rs) ──
+
+    /// A new live: `{ok, stream, token, key}` (its id, the relay list token, the first key).
+    static func liveNew() -> String { copy(ss_live_new()) }
+
+    /// A fresh key, after someone is removed: `{ok, key}`.
+    static func liveKey() -> String { copy(ss_live_key()) }
+
+    /// `{ok, part_id, watch_id}`: the relay list of one 30 s part, and the "watching" note id.
+    static func liveIds(_ stream: String, _ part: Int) -> String {
+        stream.withCString { copy(ss_live_ids($0, UInt32(max(0, part)))) }
+    }
+
+    /// Encrypt + sign one segment file into `outPath`: `{ok, name, size}`. `prev` is the name of
+    /// the segment before ("" for the first): every segment names the one before it.
+    static func liveSealSegment(_ identitySeed: String, _ stream: String, _ epoch: Int, _ n: Int64,
+                                _ prev: String, _ key: String, _ inPath: String, _ outPath: String) -> String {
+        identitySeed.withCString { i in stream.withCString { s in prev.withCString { p in
+        key.withCString { k in inPath.withCString { ip in outPath.withCString { op in
+            copy(ss_live_seal_segment(i, s, UInt32(epoch), UInt64(max(0, n)), p, k, ip, op))
+        } } } } } }
+    }
+
+    /// Check and decrypt a segment: `{ok, epoch, n, prev, name}`, or `{ok:false, reason, epoch, n}`
+    /// ("no key" = sealed with a key this phone does not hold). `keysJson` = `{"<epoch>": key}`.
+    static func liveOpenSegment(_ stream: String, _ from: String, _ keysJson: String,
+                                _ inPath: String, _ outPath: String) -> String {
+        stream.withCString { s in from.withCString { f in keysJson.withCString { k in
+        inPath.withCString { ip in outPath.withCString { op in
+            copy(ss_live_open_segment(s, f, k, ip, op))
+        } } } } }
+    }
+
+    /// A signed invite carrying the key of `epoch`, sealed to ONE device (key "" = a notice):
+    /// `{ok, mailbox_tag, live}`.
+    static func liveInvite(_ identitySeed: String, _ stream: String, _ epoch: Int, _ key: String,
+                           _ devicePub: String, _ meta: String) -> String {
+        identitySeed.withCString { i in stream.withCString { s in key.withCString { k in
+        devicePub.withCString { d in meta.withCString { m in
+            copy(ss_live_invite(i, s, UInt32(epoch), k, d, m))
+        } } } } }
+    }
+
+    /// Open an invite from my mailbox: `{ok, stream, epoch, from, ts, meta, key}` (`from` must be a contact).
+    static func liveAccept(_ deviceSeed: String, _ liveJson: String) -> String {
+        deviceSeed.withCString { d in liveJson.withCString { l in copy(ss_live_accept(d, l)) } }
+    }
+
     /// Copy a Rust-owned C string into a Swift String and free the original.
     private static func copy(_ ptr: UnsafeMutablePointer<CChar>?) -> String {
         guard let ptr = ptr else { return "{}" }

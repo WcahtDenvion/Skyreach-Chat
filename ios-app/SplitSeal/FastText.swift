@@ -216,6 +216,8 @@ func sendTypingNote(_ myIdentitySeed: String, _ peerDevicePub: String) async {
         // Signed by `from`, for this device. Old notes replayed by someone else are ignored.
         let ts = (v["ts"] as? NSNumber)?.doubleValue ?? 0
         guard abs(Date().timeIntervalSince1970 - ts) <= 60 else { return }
+        // Someone watching my live sends the same note under the live's watch id (Live.swift).
+        if LiveHost.shared.onWatchNote(v["seal"] as? String ?? "", from) { return }
         TypingState.shared.noted(from)
     }
 }
