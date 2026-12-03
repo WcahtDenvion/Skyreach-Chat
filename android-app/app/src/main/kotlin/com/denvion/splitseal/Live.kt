@@ -1,0 +1,617 @@
+package com.denvion.splitseal
+
+import android.content.Context
+import android.os.SystemClock
+import android.util.Log
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingDeque
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+// ───────────────────────────── squad live ──────────────────────────────────────
+//
+// Live video to a group of friends, sealed end to end:
+//
+//   camera ──▶ ½-second segments (LiveMedia.kt) ──▶ encrypted, signed, chained (seal-ffi
+//   live.rs) ──▶ one relay (copies to the other) ──▶ friends' phones follow the streamer's
+//   piece list, check every signature and the chain, decrypt, play.
+//
+// * Only invited friends hold the key. Each gets it in a signed invite wrapped to their phone.
+// * Remove someone and the key changes: everyone else gets the new one, the removed phone can
+//   still download pieces but can never open them again.
+// * Every segment is signed by the streamer and names the one before it. When the live ends,
+//   its fingerprint (the last segment's name) goes out as an ordinary sealed message, which the
+//   WCAHT chain records: proof of exactly what was streamed, and when.
+// * The relays carry ciphertext and piece lists. They never see a key or a picture.
+//
+// Watchers tell the streamer they are there with the signed note "typing" uses (FastText.kt),
+// under the stream's watch id: memory-only on the relays, gone after 15 s.
+
+private const val TAG = "Live"
+
+/** A contact who can be invited to (or stream) a live. */
+internal data class LiveFriend(val name: String, val identityPub: String, val devicePub: String)
+
+/** Invites older than this are not shown: a live that never sent its end notice is long over. */
+private const val INVITE_MAX_AGE_S = 6 * 3600L
+
+private fun liveIds(stream: String, part: Int): JSONObject = JSONObject(SealCore.liveIds(stream, part))
+
+private fun randomTag(): String {
+    val b = ByteArray(6)
+    java.security.SecureRandom().nextBytes(b)
+    return b.joinToString("") { "%02x".format(it) }
+}
+
+private fun putBlob(relay: String, name: String, bytes: ByteArray): Boolean = try {
+    val conn = (java.net.URL("$relay/blob/$name").openConnection() as java.net.HttpURLConnection).apply {
+        requestMethod = "PUT"; doOutput = true
+        connectTimeout = 4000; readTimeout = 8000
+        setRequestProperty("Content-Type", "application/octet-stream")
+        setFixedLengthStreamingMode(bytes.size)
+    }
+    conn.outputStream.use { it.write(bytes) }
+    val code = conn.responseCode
+    runCatching { (if (code < 400) conn.inputStream else conn.errorStream)?.use { it.readBytes() } }
+    code in 200..299
+} catch (_: Exception) {
+    false
+}
+
+private fun getBlob(relay: String, name: String): ByteArray? = try {
+    val conn = (java.net.URL("$relay/blob/$name").openConnection() as java.net.HttpURLConnection).apply {
+        connectTimeout = 4000; readTimeout = 8000
+    }
+    if (conn.responseCode == 200) conn.inputStream.use { it.readBytes() } else null
+} catch (_: Exception) {
+    null
+}
+
+/** GET a relay piece list: (http code, body). */
+private fun getList(relay: String, id: String): Pair<Int, JSONObject?> = try {
+    val conn = (java.net.URL("$relay/pending/$id").openConnection() as java.net.HttpURLConnection).apply {
+        connectTimeout = 3000; readTimeout = 4000
+    }
+    val code = conn.responseCode
+    code to (if (code == 200) runCatching { JSONObject(conn.inputStream.bufferedReader().use { it.readText() }) }.getOrNull() else null)
+} catch (_: Exception) {
+    -1 to null
+}
+
+/** Who I am, and the contacts I may watch: set by the app (MainActivity) once known. */
+internal object LiveMe {
+    @Volatile var identitySeed = ""
+    @Volatile var identityPub = ""
+    @Volatile var deviceSeed = ""
+    @Volatile var devicePub = ""
+    @Volatile var tag = ""
+    @Volatile var name = ""
+    @Volatile var friends: List<LiveFriend> = emptyList()
+}
+
+// ───────────────────────────── invites (viewer side) ─────────────────────────────
+
+internal class LiveInvite(
+    val stream: String,
+    val from: String,
+    val fromName: String,
+    val fromDevicePub: String,
+    val title: String,
+    val started: Long,
+) {
+    val keys = ConcurrentHashMap<Int, String>()
+    @Volatile var ended = false
+    /** The streamer removed me from this live (their signed notice said so). */
+    @Volatile var removed = false
+
+    fun keysJson(): String = JSONObject().apply { for ((e, k) in keys) put(e.toString(), k) }.toString()
+
+    val fresh: Boolean get() = !ended && System.currentTimeMillis() / 1000 - started < INVITE_MAX_AGE_S
+}
+
+internal object LiveInvites {
+    /** stream id -> invite, for lives I was invited to. */
+    val active = MutableStateFlow<Map<String, LiveInvite>>(emptyMap())
+    private val handled: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    /** A mailbox item with a "live" invite or notice. Only contacts' invites count. */
+    fun consider(item: JSONObject) {
+        val id = item.optString("seal_id")
+        if (id.isEmpty() || id in handled || LiveMe.deviceSeed.isBlank()) return
+        val live = item.optJSONObject("live") ?: return
+        val a = runCatching { JSONObject(SealCore.liveAccept(LiveMe.deviceSeed, live.toString())) }.getOrNull() ?: return
+        if (!a.optBoolean("ok")) {
+            handled.add(id)
+            Log.w(TAG, "invite refused: ${a.optString("reason")}")
+            return
+        }
+        val from = a.optString("from")
+        // Not (yet) a contact: look again next time; the contact list may still be loading.
+        val friend = LiveMe.friends.firstOrNull { it.identityPub == from } ?: return
+        handled.add(id)
+        val meta = runCatching { JSONObject(a.optString("meta")) }.getOrDefault(JSONObject())
+        val stream = a.optString("stream")
+        val started = meta.optLong("started", a.optLong("ts"))
+        if (System.currentTimeMillis() / 1000 - started > INVITE_MAX_AGE_S) return
+        val inv = active.value[stream]
+            ?: LiveInvite(stream, from, friend.name, friend.devicePub, meta.optString("title"), started)
+        val key = a.optString("key")
+        if (key.isNotEmpty()) inv.keys[a.optInt("epoch")] = key
+        if (meta.optBoolean("ended") || stream in over) inv.ended = true
+        if (meta.optBoolean("removed")) {
+            inv.removed = true
+            inv.ended = true
+        }
+        // One live at a time per person: their newer live ends any older one here, even if
+        // that one's end notice never reached me (their app closed, or I was removed from it).
+        if (active.value.values.any { it.from == from && it.stream != stream && it.started > started }) inv.ended = true
+        if (!inv.ended) for (old in active.value.values) {
+            if (old.from == from && old.stream != stream && old.started <= started) old.ended = true
+        }
+        val what = if (inv.removed) " (removed)" else if (inv.ended) " (ended)" else ""
+        Log.i(TAG, "invite from ${friend.name}: stream ${stream.take(12)} epoch ${a.optInt("epoch")}$what")
+        active.update { it + (stream to inv) }
+    }
+
+    /** Lives found over by watching them (ended, or I was removed): no banner for them again. */
+    private val over: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    fun markOver(stream: String) {
+        over.add(stream)
+        val inv = active.value[stream] ?: return
+        inv.ended = true
+        active.update { it - stream }
+    }
+
+    /** The live this contact is running right now, if I'm invited. */
+    fun liveFrom(identityPub: String, all: Map<String, LiveInvite> = active.value): LiveInvite? =
+        all.values.filter { it.from == identityPub && it.fresh }.maxByOrNull { it.started }
+
+    fun current(all: Map<String, LiveInvite> = active.value): List<LiveInvite> =
+        all.values.filter { it.fresh }.sortedByDescending { it.started }
+
+    /** Read my mailbox now (a new key may be on its way after someone was removed). */
+    suspend fun refresh() {
+        if (LiveMe.tag.isBlank()) return
+        for (item in InboxSync.fetch(LiveMe.tag, LiveMe.devicePub)) if (item.has("live")) consider(item)
+    }
+}
+
+// ───────────────────────────── streaming (host side) ─────────────────────────────
+
+/** The one live this phone is streaming, if any. */
+internal object LiveHost {
+    val current = MutableStateFlow<LiveSession?>(null)
+
+    /** A signed note from my mailbox: true if it was someone watching my live (not typing). */
+    fun onWatchNote(seal: String, from: String): Boolean = current.value?.onWatchNote(seal, from) == true
+}
+
+internal class LiveSummary(val seconds: Long, val segments: Long, val fingerprint: String, val audience: List<LiveFriend>)
+
+internal class LiveSession(ctx: Context, audience: List<LiveFriend>, val title: String) {
+    val stream: String
+    private val token: String
+    private val keys = ConcurrentHashMap<Int, String>()
+    @Volatile private var epoch = 0
+    val watchId: String
+    private val startedAt = System.currentTimeMillis()
+    private val running = AtomicBoolean(true)
+
+    /** Friends who may watch (removed ones leave this list). */
+    val audience = MutableStateFlow(audience)
+    /** identity pub -> when (SystemClock) their last "watching" note arrived. */
+    val watching = MutableStateFlow<Map<String, Long>>(emptyMap())
+    val removed = MutableStateFlow<Set<String>>(emptySet())
+    /** Segments delivered so far, and how many wait to upload. */
+    val sent = MutableStateFlow(0L)
+    val backlog = MutableStateFlow(0)
+    val error = MutableStateFlow<String?>(null)
+
+    private val dir = File(ctx.cacheDir, "live-out").apply { mkdirs() }
+    private val queue = LinkedBlockingDeque<ByteArray>()
+    private var n = 0L
+    private var prev = ""
+    private var partReady = -1
+    /** One thread per relay, so each relay's piece list grows strictly in order. */
+    private val listWriters = ConcurrentHashMap<String, java.util.concurrent.ExecutorService>()
+
+    val encoder = LiveEncoder { seg -> enqueue(seg) }
+
+    init {
+        val s = JSONObject(SealCore.liveNew())
+        stream = s.getString("stream")
+        token = s.getString("token")
+        keys[0] = s.getString("key")
+        watchId = liveIds(stream, 0).getString("watch_id")
+    }
+
+    private fun meta(ended: Boolean = false, extra: JSONObject.() -> Unit = {}): String =
+        JSONObject().put("title", title).put("name", LiveMe.name).put("started", startedAt / 1000)
+            .put("seg_ms", LIVE_SEG_MS).put("part", LIVE_PART_SEGMENTS)
+            .apply { if (ended) put("ended", true) }.apply(extra).toString()
+
+    /** Signed invites (with the key of `ep`) or plain notices (empty key) to these friends. */
+    private fun notify(friends: List<LiveFriend>, ep: Int, key: String, meta: String) {
+        val relays = Pieces.relays()
+        val later = ArrayList<Pair<String, String>>()
+        for (f in friends) {
+            val inv = runCatching { JSONObject(SealCore.liveInvite(LiveMe.identitySeed, stream, ep, key, f.devicePub, meta)) }.getOrNull()
+            if (inv == null || !inv.optBoolean("ok")) continue
+            val tag = inv.getString("mailbox_tag")
+            val item = JSONObject()
+                .put("seal_id", "live-${stream.take(16)}-$ep-${randomTag()}")
+                .put("live", inv.getJSONObject("live"))
+                .toString()
+            // The nearest relay now (it copies to the others); the far one behind, as a backup.
+            relays.firstOrNull()?.let { httpPost("$it/inbox/$tag", item) }
+            for (r in relays.drop(1)) later += "$r/inbox/$tag" to item
+        }
+        if (later.isNotEmpty()) Thread({ for ((url, body) in later) httpPost(url, body) }, "live-notify").start()
+    }
+
+    private val uploader = Thread({ upload() }, "live-up")
+    /** Parts whose piece list is on every relay. */
+    private val made: MutableSet<Int> = ConcurrentHashMap.newKeySet()
+
+    private fun makeList(part: Int) {
+        if (part in made) return
+        val body = JSONObject().put("token", token).put("add", JSONArray()).toString()
+        val id = liveIds(stream, part).getString("part_id")
+        for (r in Server.relays) httpPost("$r/pending/$id", body)
+        made.add(part)
+    }
+
+    fun start() {
+        Thread({ makeList(0) }, "live-list").start() // ready before the first segment is
+        uploader.start()
+        Thread({ notify(audience.value, 0, keys[0]!!, meta()) }, "live-invite").start()
+        Log.i(TAG, "live ${stream.take(12)} started for ${audience.value.joinToString { it.name }}")
+    }
+
+    private fun enqueue(seg: ByteArray) {
+        if (!running.get()) return
+        queue.addLast(seg)
+        backlog.value = queue.size
+    }
+
+    private fun upload() {
+        var slow = false
+        while (running.get() || queue.isNotEmpty()) {
+            val plain = queue.pollFirst(200, TimeUnit.MILLISECONDS) ?: continue
+            // More than 3 s waiting: the upload can't keep up. Drop the backlog (the next key
+            // frame restarts the picture) and spend fewer bits until it recovers.
+            if (queue.size > 6) {
+                Log.w(TAG, "upload behind by ${queue.size} segments: dropping them, lowering the bit rate")
+                queue.clear()
+                encoder.scaleBitrate(0.6)
+                encoder.requestKeyFrame()
+                slow = true
+                continue
+            }
+            if (slow && queue.isEmpty()) {
+                encoder.scaleBitrate(1.0)
+                slow = false
+            }
+            backlog.value = queue.size
+            val part = (n / LIVE_PART_SEGMENTS).toInt()
+            val partId = liveIds(stream, part).getString("part_id")
+            if (part != partReady) {
+                // A part's list exists on every relay BEFORE its first piece (a relay deletes only
+                // pieces stored after their list existed when the live is wiped at the end). The
+                // next part's list is made now, in the background, so no part boundary waits on it.
+                if (part !in made) makeList(part)
+                partReady = part
+                Thread({ makeList(part + 1) }, "live-list").start()
+            }
+            val inF = File(dir, "plain-$n")
+            val outF = File(dir, "seg-$n")
+            try {
+                inF.writeBytes(plain)
+                val ep = epoch
+                val r = JSONObject(SealCore.liveSealSegment(LiveMe.identitySeed, stream, ep, n, prev, keys[ep]!!, inF.path, outF.path))
+                if (!r.optBoolean("ok")) {
+                    Log.w(TAG, "seal failed: ${r.optString("reason")}")
+                    continue
+                }
+                val name = r.getString("name")
+                val bytes = outF.readBytes()
+                val t0 = SystemClock.elapsedRealtime()
+                val relays = Pieces.relays()
+                val home = relays.firstOrNull { putBlob(it, name, bytes) }
+                if (home == null) {
+                    // Not stored anywhere: skip it without breaking the chain (n and prev stay).
+                    Log.w(TAG, "segment $n: no relay took it")
+                    error.value = "Connection problem: some video didn't go out"
+                    encoder.requestKeyFrame()
+                    continue
+                }
+                error.value = null
+                val add = JSONObject().put("token", token).put("add", JSONArray().put(name)).toString()
+                // The nearest relay's list first (most viewers read there), the rest in order behind it.
+                httpPost("$home/pending/$partId", add)
+                for (other in relays) if (other != home) {
+                    listWriters.getOrPut(other) { Executors.newSingleThreadExecutor() }.execute { httpPost("$other/pending/$partId", add) }
+                }
+                if (n % 20 == 0L) Log.i(TAG, "segment $n (${bytes.size / 1000} KB, epoch $ep) out in ${SystemClock.elapsedRealtime() - t0} ms")
+                prev = name
+                n++
+                sent.value = n
+            } catch (e: Exception) {
+                Log.w(TAG, "segment $n: ${e.message}")
+            } finally {
+                inF.delete()
+                outF.delete()
+            }
+        }
+    }
+
+    fun onWatchNote(seal: String, from: String): Boolean {
+        if (seal != watchId) return false
+        if (from in removed.value || audience.value.none { it.identityPub == from }) return true
+        val isNew = from !in watching.value
+        watching.update { it + (from to SystemClock.elapsedRealtime()) }
+        if (isNew) {
+            Log.i(TAG, "${audience.value.firstOrNull { it.identityPub == from }?.name} is watching")
+            encoder.requestKeyFrame() // their picture starts now, not at the next scheduled key frame
+        }
+        return true
+    }
+
+    /**
+     * Remove a friend from this live. Everyone left gets a new key first; then the segments
+     * switch to it. The removed phone keeps nothing that opens them.
+     */
+    fun remove(f: LiveFriend) {
+        removed.update { it + f.identityPub }
+        audience.update { list -> list.filter { it.identityPub != f.identityPub } }
+        watching.update { it - f.identityPub }
+        Thread({
+            val key = JSONObject(SealCore.liveKey()).getString("key")
+            val ep = epoch + 1
+            keys[ep] = key
+            notify(audience.value, ep, key, meta())
+            epoch = ep
+            encoder.requestKeyFrame()
+            // Tell them too (no key in it): their phone stops at once and drops the banner.
+            notify(listOf(f), ep, "", meta(ended = true) { put("removed", true) })
+            Log.i(TAG, "removed ${f.name}: now on key $ep")
+        }, "live-remove").start()
+    }
+
+    /** End the live: last pieces out, everyone told, pieces wiped from the relays shortly after. */
+    fun end(): LiveSummary {
+        encoder.stop()
+        running.set(false)
+        runCatching { uploader.join(4000) }
+        val parts = if (n == 0L) 0 else ((n - 1) / LIVE_PART_SEGMENTS).toInt() + 1
+        val seconds = (System.currentTimeMillis() - startedAt) / 1000
+        val lastPart = (parts - 1).coerceAtLeast(0)
+        val done = JSONObject().put("token", token).put("done", true).toString()
+        for (r in Server.relays) httpPost("$r/pending/${liveIds(stream, lastPart).getString("part_id")}", done)
+        val friends = audience.value
+        notify(friends, epoch, "", meta(ended = true) { put("segments", n); put("fingerprint", prev) })
+        // Live means live: a minute later the pieces are deleted from the relays (viewers a few
+        // seconds behind still get the end). Parts whose list expires first go with it anyway.
+        val cancel = JSONObject().put("token", token).put("cancel", true).toString()
+        Thread({
+            runCatching { Thread.sleep(60_000) }
+            // every list made, the empty one made ahead for the next part included
+            for (p in made.sorted()) for (r in Server.relays) httpPost("$r/pending/${liveIds(stream, p).getString("part_id")}", cancel)
+            Log.i(TAG, "live ${stream.take(12)}: ${made.size} piece list(s) wiped")
+        }, "live-wipe").start()
+        listWriters.values.forEach { it.shutdown() }
+        Log.i(TAG, "live ${stream.take(12)} ended after ${seconds}s, $n segments, fingerprint ${prev.take(16)}")
+        return LiveSummary(seconds, n, prev, friends)
+    }
+}
+
+// ───────────────────────────── watching (viewer side) ─────────────────────────────
+
+internal enum class WatchState { CONNECTING, LIVE, REMOVED, ENDED }
+
+internal class LiveWatch(ctx: Context, val inv: LiveInvite) {
+    val state = MutableStateFlow(WatchState.CONNECTING)
+    /** Every segment so far carried the streamer's signature and named the one before it. */
+    val verified = MutableStateFlow(true)
+    val delayMs = MutableStateFlow(-1L)
+    val size = MutableStateFlow<Pair<Int, Int>?>(null)
+
+    private val dir = File(ctx.cacheDir, "live-in").apply { mkdirs() }
+    private val running = AtomicBoolean(true)
+    @Volatile private var player: LivePlayer? = null
+    private val watchId = liveIds(inv.stream, 0).getString("watch_id")
+
+    fun attach(p: LivePlayer) {
+        player = p
+    }
+
+    fun stop() {
+        running.set(false)
+        player?.release()
+        player = null
+    }
+
+    private val loop = Thread({ follow() }, "live-watch").apply { start() }
+
+    private fun follow() {
+        var part = findPart()
+        // nothing to show it on yet: don't use up segments (and the key frame) before the screen is ready
+        while (running.get() && player == null) runCatching { Thread.sleep(20) }
+        var cursor = -1 // -1: just joined, start near the end of the list
+        var lastN = -1L
+        var lastName = ""
+        var lastNew = SystemClock.elapsedRealtime()
+        var lastNote = 0L
+        val relays = Pieces.relays()
+        while (running.get()) {
+            if (inv.removed) {
+                state.value = WatchState.REMOVED
+                break
+            }
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastNote > 4000) {
+                lastNote = now
+                Thread { sayWatching() }.start()
+            }
+            val id = liveIds(inv.stream, part).getString("part_id")
+            var list: JSONObject? = null
+            var code = -1
+            for (r in relays) {
+                val (c, body) = getList(r, id)
+                code = c
+                if (body != null) { list = body; break }
+            }
+            val hashes = list?.optJSONArray("hashes")
+            if (list?.optBoolean("cancelled") == true || (code == 404 && state.value == WatchState.LIVE && inv.ended)) {
+                state.value = WatchState.ENDED
+                break
+            }
+            if (hashes != null) {
+                // Joining: load the last few segments (a key frame is among them) before playing,
+                // so the player can start right at the live edge instead of at the oldest one.
+                val joining = cursor < 0
+                if (joining) {
+                    cursor = (hashes.length() - 3).coerceAtLeast(0)
+                    player?.holding = true
+                }
+                while (cursor < hashes.length() && running.get()) {
+                    val name = hashes.getString(cursor)
+                    when (val r = take(name, relays)) {
+                        is Took.Ok -> {
+                            if (lastN >= 0 && r.n == lastN + 1 && r.prev != lastName) {
+                                verified.value = false
+                                Log.w(TAG, "segment ${r.n} does not follow ${lastN}: chain broken")
+                            }
+                            lastN = r.n
+                            lastName = name
+                            lastNew = SystemClock.elapsedRealtime()
+                            if (state.value == WatchState.CONNECTING) state.value = WatchState.LIVE
+                            cursor++
+                        }
+                        is Took.NoKey -> {
+                            // A new key after someone was removed: it is in my mailbox, or I am the one removed.
+                            if (!waitForKey(r.epoch)) {
+                                state.value = WatchState.REMOVED
+                                running.set(false)
+                            }
+                        }
+                        Took.Bad -> {
+                            verified.value = false
+                            cursor++
+                        }
+                        Took.Missing -> break // not reachable yet: try again next round
+                    }
+                }
+                if (joining) player?.holding = false
+                if (hashes.length() >= LIVE_PART_SEGMENTS && cursor >= hashes.length()) {
+                    part++
+                    cursor = 0
+                    continue
+                }
+                if (list?.optBoolean("done") == true && cursor >= hashes.length()) {
+                    state.value = WatchState.ENDED
+                    break
+                }
+            }
+            val quiet = SystemClock.elapsedRealtime() - lastNew
+            if ((inv.ended && quiet > 3000) || quiet > 20_000) {
+                state.value = WatchState.ENDED
+                break
+            }
+            player?.let { p ->
+                delayMs.value = p.delayMs()
+                if (size.value == null) p.size?.let { size.value = it }
+            }
+            // Segments come every LIVE_SEG_MS: rest until the next one is due, then look often
+            // until it is there (a late one: back off). Few requests, little waiting.
+            val since = SystemClock.elapsedRealtime() - lastNew
+            val wait = when {
+                since < LIVE_SEG_MS - 120 -> LIVE_SEG_MS - 120 - since
+                since < LIVE_SEG_MS * 4 -> 50L
+                else -> 250L
+            }
+            runCatching { Thread.sleep(wait) }
+        }
+        if (state.value == WatchState.ENDED || state.value == WatchState.REMOVED) LiveInvites.markOver(inv.stream)
+    }
+
+    private sealed class Took {
+        class Ok(val n: Long, val prev: String) : Took()
+        class NoKey(val epoch: Int) : Took()
+        object Bad : Took()
+        object Missing : Took()
+    }
+
+    private fun take(name: String, relays: List<String>): Took {
+        val bytes = relays.firstNotNullOfOrNull { getBlob(it, name) } ?: return Took.Missing
+        val inF = File(dir, "in-$name")
+        val outF = File(dir, "out-$name")
+        try {
+            inF.writeBytes(bytes)
+            val r = JSONObject(SealCore.liveOpenSegment(inv.stream, inv.from, inv.keysJson(), inF.path, outF.path))
+            if (!r.optBoolean("ok")) {
+                return when (r.optString("reason")) {
+                    "no key" -> Took.NoKey(r.optInt("epoch"))
+                    else -> {
+                        Log.w(TAG, "segment refused: ${r.optString("reason")}")
+                        Took.Bad
+                    }
+                }
+            }
+            if (r.optString("name") != name) return Took.Bad // the relay handed back something else
+            val parsed = LiveFormat.read(outF.readBytes()) ?: return Took.Bad
+            player?.push(parsed.first, parsed.second)
+            if (r.optLong("n") % 20 == 0L) parsed.second.lastOrNull { it.track == 1 }?.let { f ->
+                val age = (System.currentTimeMillis() * 1000L - (parsed.first.wallAtPts0Us + f.ptsUs)) / 1000
+                Log.i(TAG, "segment ${r.optLong("n")} here: newest picture $age ms old")
+            }
+            return Took.Ok(r.optLong("n"), r.optString("prev"))
+        } finally {
+            inF.delete()
+            outF.delete()
+        }
+    }
+
+    /** Up to 8 s for the new key to reach my mailbox. */
+    private fun waitForKey(epoch: Int): Boolean {
+        val until = SystemClock.elapsedRealtime() + 8000
+        while (running.get() && SystemClock.elapsedRealtime() < until) {
+            if (inv.keys.containsKey(epoch)) return true
+            runCatching { kotlinx.coroutines.runBlocking { LiveInvites.refresh() } }
+            if (inv.keys.containsKey(epoch)) return true
+            if (inv.removed) return false
+            runCatching { Thread.sleep(700) }
+        }
+        return inv.keys.containsKey(epoch)
+    }
+
+    /** The streamer's list holds 30 s per part: find the one being written now. */
+    private fun findPart(): Int {
+        val relays = Pieces.relays()
+        // A part counts once it holds pieces: the streamer makes the next part's list ahead, empty.
+        fun exists(p: Int) = relays.any {
+            (getList(it, liveIds(inv.stream, p).getString("part_id")).second?.optJSONArray("hashes")?.length() ?: 0) > 0
+        }
+        val elapsed = (System.currentTimeMillis() / 1000 - inv.started).coerceAtLeast(0)
+        var p = (elapsed * 1000 / LIVE_SEG_MS / LIVE_PART_SEGMENTS).toInt()
+        while (p > 0 && !exists(p)) p--
+        while (exists(p + 1)) p++
+        return p
+    }
+
+    /** "I'm watching": the same signed note as typing, under this live's watch id. */
+    private fun sayWatching() {
+        val note = runCatching { JSONObject(SealCore.prefetchNote(LiveMe.identitySeed, watchId, inv.fromDevicePub)) }.getOrNull() ?: return
+        if (!note.optBoolean("ok")) return
+        val tag = note.optString("mailbox_tag")
+        val body = note.getJSONObject("note").toString()
+        for (r in Server.relays) httpPost("$r/typing/$tag", body)
+    }
+}

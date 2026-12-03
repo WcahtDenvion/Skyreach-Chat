@@ -12,6 +12,9 @@ use seal_core::*;
 use seal_crypto as sc;
 use serde_json::{json, Value};
 
+/// Squad live: live video for a group of friends (its C ABI and JNI entry points live there).
+mod live;
+
 fn to_c(s: String) -> *mut c_char {
     CString::new(s).unwrap_or_else(|_| CString::new("{}").unwrap()).into_raw()
 }

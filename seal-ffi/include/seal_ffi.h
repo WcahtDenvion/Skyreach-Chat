@@ -141,6 +141,28 @@ char *ss_verify_seal_proof(const char *bundle, const char *proof_json);
 char *ss_verify_batched_anchor(const char *bundle, const char *proof_json,
                                const char *tx_json, long long chain_finalized_slot);
 
+/* Squad live: friends-only live video, end-to-end encrypted, every segment signed and chained.
+ *   new                -> { ok, stream, token, key }   (a live: its id, relay list token, first key)
+ *   key                -> { ok, key }                  (a fresh key, after someone is removed)
+ *   ids(stream, part)  -> { ok, part_id, watch_id }    (relay list id of a 30 s part; "watching" id)
+ *   seal_segment       -> { ok, name, size }           (encrypts + signs in_path into out_path;
+ *                                                       `prev` = name of the segment before, "" first)
+ *   open_segment       -> { ok, epoch, n, prev, name } or { ok:false, reason, epoch, n };
+ *                         reason "no key" = a key this phone doesn't hold (wait for it, or removed)
+ *   invite             -> { ok, mailbox_tag, live }    (key sealed to ONE device; key "" = notice)
+ *   accept             -> { ok, stream, epoch, from, ts, meta, key }  (check `from` is a contact) */
+char *ss_live_new(void);
+char *ss_live_key(void);
+char *ss_live_ids(const char *stream, uint32_t part);
+char *ss_live_seal_segment(const char *identity_seed, const char *stream, uint32_t epoch,
+                           uint64_t n, const char *prev, const char *key,
+                           const char *in_path, const char *out_path);
+char *ss_live_open_segment(const char *stream, const char *from, const char *keys_json,
+                           const char *in_path, const char *out_path);
+char *ss_live_invite(const char *identity_seed, const char *stream, uint32_t epoch,
+                     const char *key, const char *device_pub, const char *meta);
+char *ss_live_accept(const char *device_seed, const char *live_json);
+
 /* Free a string returned by any ss_* function. Safe on NULL. */
 void ss_free(char *ptr);
 

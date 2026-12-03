@@ -191,6 +191,8 @@ internal object InboxSync {
         // Signed by `from`, for this device. Old notes replayed by someone else are ignored.
         if (kotlin.math.abs(System.currentTimeMillis() / 1000L - v.optLong("ts")) > 60) return
         val from = v.optString("from")
+        // Someone watching my live sends the same note under the live's watch id (Live.kt).
+        if (LiveHost.onWatchNote(v.optString("seal"), from)) return
         val at = SystemClock.elapsedRealtime()
         typing.update { it + (from to at) }
     }

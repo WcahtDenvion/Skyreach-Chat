@@ -1159,6 +1159,24 @@ private fun App(proto: String) {
     }
     var openChat by remember { mutableStateOf<Chat?>(null) }
 
+    // ── Squad live (Live.kt) ──
+    LaunchedEffect(identity, myTag) {
+        LiveMe.identitySeed = identity.optString("identity_seed")
+        LiveMe.identityPub = identity.optString("identity_pub")
+        LiveMe.deviceSeed = identity.optString("device_seed")
+        LiveMe.devicePub = identity.optString("device_pub")
+        LiveMe.name = identity.optString("name")
+        LiveMe.tag = myTag
+    }
+    LaunchedEffect(contacts) {
+        LiveMe.friends = contacts.filter { it.devicePub.isNotBlank() && it.identityPub.isNotBlank() }
+            .map { LiveFriend(it.name, it.identityPub, it.devicePub) }
+    }
+    /** Picking the squad for a new live (identity pubs ticked to start with), or null. */
+    var liveSetup by remember { mutableStateOf<Set<String>?>(null) }
+    var watchingLive by remember { mutableStateOf<LiveInvite?>(null) }
+    val hosting by LiveHost.current.collectAsState()
+
     // ── Always-on inbox poll (while on the chat list) ──
     // Receive messages even when the specific chat isn't open: fetch → open → auto-create the
     // sender as a replyable contact (from the card embedded in the bundle) → store → notify.
@@ -1191,6 +1209,11 @@ private fun App(proto: String) {
                         ctx, item, identity.optString("device_pub"),
                         contacts.map { it.identityPub }.toSet(),
                     ) { it in seenGlobal }
+                    continue
+                }
+                // A friend went live (or changed the key, or ended): Live.kt
+                if (item.has("live")) {
+                    LiveInvites.consider(item)
                     continue
                 }
                 val bundle = item.optJSONObject("bundle") ?: continue
@@ -1331,7 +1354,24 @@ private fun App(proto: String) {
     }
 
     val chat = openChat
+    val host = hosting
+    val watch = watchingLive
+    val setup = liveSetup
     when {
+        host != null -> LiveHostScreen(host) { summary ->
+            LiveHost.current.value = null
+            // The fingerprint goes out as an ordinary sealed message: the chain records it.
+            scope.launch(Dispatchers.IO) { sendLiveSummary(store, identity, summary) }
+        }
+        setup != null -> LiveSetupScreen(
+            friends = LiveMe.friends,
+            preselected = setup,
+            onCancel = { liveSetup = null },
+        ) { squad, title ->
+            liveSetup = null
+            LiveHost.current.value = LiveSession(ctx, squad, title)
+        }
+        watch != null -> LiveWatchScreen(watch) { watchingLive = null }
         chat != null -> ConversationScreen(
             chat,
             myDeviceSeed = identity.optString("device_seed"),
@@ -1339,6 +1379,8 @@ private fun App(proto: String) {
             myIdentitySeed = identity.optString("identity_seed"),
             myCard = identity.optString("card"),
             store = store,
+            onGoLive = { liveSetup = setOf(chat.identityPub) },
+            onWatchLive = { watchingLive = it },
         ) { openChat = null }
         showNew -> NewContactScreen(
             scanned = scanned,
@@ -1416,7 +1458,34 @@ private fun App(proto: String) {
             onDelete = { deleteChat(it) },
             tab = tab,
             onTab = { tab = it },
+            onGoLive = { liveSetup = emptySet() },
+            onWatchLive = { watchingLive = it },
         )
+    }
+}
+
+/**
+ * After a live: each friend in the squad gets "Live ended · 2:31" with the stream's fingerprint
+ * (the last segment's name, which every earlier segment chains to). It is an ordinary sealed
+ * message, so the WCAHT chain records it: proof of exactly what was streamed, and by when.
+ */
+private suspend fun sendLiveSummary(store: Store, identity: JSONObject, s: LiveSummary) {
+    if (s.segments == 0L || s.fingerprint.isBlank()) return
+    val text = "🔴 Live ended · ${s.seconds / 60}:${"%02d".format(s.seconds % 60)} · ${s.segments} parts\n" +
+        "Fingerprint ${s.fingerprint}"
+    for (f in s.audience) {
+        val ship = runCatching {
+            JSONObject(
+                SealCore.sealShippable(
+                    identity.optString("identity_seed"), identity.optString("card"), f.devicePub,
+                    text, false, 0L, 0L, 0L,
+                ),
+            )
+        }.getOrNull() ?: continue
+        if (!ship.optBoolean("ok")) continue
+        val ok = runCatching { shipSeal(ship) }.getOrDefault(false)
+        store.addThreadMsg(f.identityPub, ship.optString("seal_id"), text, false)
+        android.util.Log.i("Live", "summary to ${f.name}: ${if (ok) "sent" else "not fully sent"}")
     }
 }
 
@@ -1430,9 +1499,12 @@ private fun ChatListScreen(
     onDelete: (Chat) -> Unit,
     tab: Int,
     onTab: (Int) -> Unit,
+    onGoLive: () -> Unit = {},
+    onWatchLive: (LiveInvite) -> Unit = {},
 ) {
     SystemBars(Blue, darkIcons = false)
     var pendingDelete by remember { mutableStateOf<Chat?>(null) }
+    val lives by LiveInvites.active.collectAsState()
     var searching by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
     // real contacts first (address / phone as subtitle), then the demo threads (minus hidden ones)
@@ -1467,7 +1539,19 @@ private fun ChatListScreen(
             Spacer(Modifier.width(8.dp))
             Text(title, color = Color.White, fontSize = 21.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.weight(1f))
+            // Squad live: stream to the friends you pick (LiveScreens.kt)
+            Row(
+                Modifier.clip(RoundedCornerShape(16.dp)).background(Color(0x33FFFFFF)).clickable(onClick = onGoLive)
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.Filled.Videocam, null, tint = Color.White, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Go live", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            }
         }
+        // friends live right now, and you're invited
+        for (inv in LiveInvites.current(lives)) LiveBanner(inv) { onWatchLive(inv) }
         if (searching) {
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
@@ -2073,6 +2157,8 @@ private fun ConversationScreen(
     myIdentitySeed: String,
     myCard: String,
     store: Store,
+    onGoLive: () -> Unit = {},
+    onWatchLive: (LiveInvite) -> Unit = {},
     onBack: () -> Unit,
 ) {
     SystemBars(Color.White, darkIcons = true)
@@ -2208,6 +2294,10 @@ private fun ConversationScreen(
                         ctx, item, myDevicePub,
                         loadContacts(store).map { it.identityPub }.toSet(),
                     ) { it in seen }
+                    continue
+                }
+                if (item.has("live")) {
+                    LiveInvites.consider(item) // a friend went live: Live.kt
                     continue
                 }
                 val bundle = item.optJSONObject("bundle") ?: continue
@@ -2807,9 +2897,14 @@ private fun ConversationScreen(
                     tint = Blue, modifier = Modifier.size(21.dp),
                 )
             }
+            // Squad live: start one with this friend already picked (LiveScreens.kt)
+            if (real) IconButton(onClick = onGoLive) { Icon(Icons.Filled.Videocam, "Go live", tint = Blue, modifier = Modifier.size(24.dp)) }
             IconButton(onClick = {}) { Icon(Icons.Filled.Call, "Call", tint = Blue, modifier = Modifier.size(22.dp)) }
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(Hair))
+        // they're live right now, and I'm invited
+        val lives by LiveInvites.active.collectAsState()
+        LiveInvites.liveFrom(chat.identityPub, lives)?.let { inv -> LiveBanner(inv) { onWatchLive(inv) } }
 
         // messages
         LazyColumn(

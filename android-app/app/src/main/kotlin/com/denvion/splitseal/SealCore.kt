@@ -41,6 +41,42 @@ object SealCore {
     private external fun nativeMediaStreamAbort(stream: String): String
     private external fun nativePrefetchNote(identitySeed: String, sealId: String, devicePub: String): String
     private external fun nativeVerifyPrefetchNote(note: String, myDevicePub: String): String
+    private external fun nativeLiveNew(): String
+    private external fun nativeLiveKey(): String
+    private external fun nativeLiveIds(stream: String, part: Int): String
+    private external fun nativeLiveSealSegment(
+        identitySeed: String, stream: String, epoch: Int, n: Long, prev: String, key: String, inPath: String, outPath: String,
+    ): String
+    private external fun nativeLiveOpenSegment(stream: String, from: String, keysJson: String, inPath: String, outPath: String): String
+    private external fun nativeLiveInvite(identitySeed: String, stream: String, epoch: Int, key: String, devicePub: String, meta: String): String
+    private external fun nativeLiveAccept(deviceSeed: String, liveJson: String): String
+
+    // ── Squad live (Live.kt; seal-ffi/src/live.rs) ──
+
+    /** A new stream: `{ok, stream, token, key}` (token = owner of its relay piece lists). */
+    fun liveNew(): String = nativeLiveNew()
+
+    /** A fresh key for the next epoch: `{ok, key}`. */
+    fun liveKey(): String = nativeLiveKey()
+
+    /** `{ok, part_id, watch_id}`: the relay piece list of `part`, and the "watching" note id. */
+    fun liveIds(stream: String, part: Int): String = nativeLiveIds(stream, part)
+
+    /** Seal segment `n` from `inPath` into a signed, chained blob at `outPath`: `{ok, name, size}`. */
+    fun liveSealSegment(
+        identitySeed: String, stream: String, epoch: Int, n: Long, prev: String, key: String, inPath: String, outPath: String,
+    ): String = nativeLiveSealSegment(identitySeed, stream, epoch, n, prev, key, inPath, outPath)
+
+    /** Check + open a segment from streamer `from`: `{ok, epoch, n, prev, name}` (or `{ok:false, reason, epoch}`). */
+    fun liveOpenSegment(stream: String, from: String, keysJson: String, inPath: String, outPath: String): String =
+        nativeLiveOpenSegment(stream, from, keysJson, inPath, outPath)
+
+    /** Signed invite for one device: `{ok, mailbox_tag, live}`; an empty key makes a plain notice. */
+    fun liveInvite(identitySeed: String, stream: String, epoch: Int, key: String, devicePub: String, meta: String): String =
+        nativeLiveInvite(identitySeed, stream, epoch, key, devicePub, meta)
+
+    /** Check an invite from my mailbox: `{ok, stream, epoch, from, ts, meta, key}`. */
+    fun liveAccept(deviceSeed: String, liveJson: String): String = nativeLiveAccept(deviceSeed, liveJson)
 
     /** `{ "protocol":"DSCP-2", "version":2, "chain_id":7789 }` */
     fun version(): String = nativeVersion()
