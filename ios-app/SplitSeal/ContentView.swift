@@ -1660,6 +1660,13 @@ struct ConversationView: View {
 
     // A "real" conversation is linked to a contact's device key (vs. the demo threads).
     private var real: Bool { !chat.devicePub.isEmpty }
+    /// Is the other person typing to us? Drives the header line and the "…" bubble at the end of
+    /// the chat. nowSecs ticks every second, so both also go away on their own.
+    @MainActor private var peerTyping: Bool {
+        typingState.isTyping(chat.identityPub, at: Date(timeIntervalSince1970: TimeInterval(nowSecs)))
+    }
+    /// The end of the chat is on screen: only then does the typing bubble scroll into view.
+    @State private var atBottom = true
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1671,7 +1678,7 @@ struct ConversationView: View {
                     // Send-before-Send, receiving end: their video is already landing here.
                     if let coming = prefetchState.incoming[chat.identityPub] {
                         Text("Sending you something · \(mbLabel(coming)) here").font(.system(size: 12)).foregroundColor(.dvGreen)
-                    } else if typingState.isTyping(chat.identityPub, at: Date(timeIntervalSince1970: TimeInterval(nowSecs))) {
+                    } else if peerTyping {
                         Text("typing…").font(.system(size: 12)).foregroundColor(.dvGreen)
                     } else {
                         Text("Online").font(.system(size: 12)).foregroundColor(.dvGreen)
@@ -1704,11 +1711,22 @@ struct ConversationView: View {
                             }
                             .id(m.id)
                         }
+                        // their message is on its way: "…" until it lands (typingState.stop) or they stop
+                        if peerTyping { TypingBubble().id("typing") }
+                        // marks the end of the chat: is the reader at the bottom?
+                        Color.clear.frame(height: 1)
+                            .onAppear { atBottom = true }
+                            .onDisappear { atBottom = false }
                     }
                     .padding(.horizontal, 12).padding(.vertical, 8)
                 }
                 .onChange(of: messages.count) { _ in
                     if let last = messages.last { withAnimation { proxy.scrollTo(last.id, anchor: .bottom) } }
+                }
+                // Bring the bubble into view, but only for a reader already at the bottom: never
+                // pull someone away from older messages they scrolled up to read.
+                .onChange(of: peerTyping) { _, typing in
+                    if typing && atBottom { withAnimation { proxy.scrollTo("typing", anchor: .bottom) } }
                 }
             }
             .background(Color.dvConv)
@@ -2471,6 +2489,33 @@ private struct RevealHalo: View {
             withAnimation(.linear(duration: 2.6).repeatForever(autoreverses: false)) { travel = 0 }
             withAnimation(.easeOut(duration: 1.4).delay(revealGlowSeconds)) { lit = false }
         }
+    }
+}
+
+/// The other person is typing to us: three dots rising in turn, in an incoming bubble.
+private struct TypingBubble: View {
+    var body: some View {
+        HStack {
+            TimelineView(.animation) { ctx in
+                // 0..3 over 1.2 s: dot i is lifted while the phase is between i and i + 1
+                let phase = ctx.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.2) / 0.4
+                HStack(spacing: 5) {
+                    ForEach(0..<3, id: \.self) { i in
+                        let d = (phase - Double(i) + 3).truncatingRemainder(dividingBy: 3)
+                        let lift = d < 1 ? sin(d * .pi) : 0
+                        Circle()
+                            .fill(Color.dvSub.opacity(0.45 + 0.55 * lift))
+                            .frame(width: 8, height: 8)
+                            .offset(y: -3 * lift)
+                    }
+                }
+            }
+            .padding(.horizontal, 14).padding(.vertical, 14)
+            .background(Color.white)
+            .clipShape(RoundedRectangle(cornerRadius: 18))
+            .accessibilityLabel("typing")
+            Spacer(minLength: 40)
+        }.padding(.vertical, 3)
     }
 }
 

@@ -2761,6 +2761,21 @@ private fun ConversationScreen(
         }
     }
 
+    // Is the other person typing to us? Drives the header line and the "…" bubble at the end of
+    // the chat. nowSecs ticks every second, so both also go away on their own.
+    val typingNow by InboxSync.typing.collectAsState()
+    val peerTyping = nowSecs > 0 && typingNow[chat.identityPub]?.let {
+        android.os.SystemClock.elapsedRealtime() - it < TYPING_SHOWN_MS
+    } == true
+    // Bring the bubble into view, but only for a reader already at the bottom: never pull
+    // someone away from older messages they scrolled up to read.
+    LaunchedEffect(peerTyping) {
+        if (!peerTyping) return@LaunchedEffect
+        val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: return@LaunchedEffect
+        // items: the date chip, the messages, then the bubble
+        if (lastVisible >= messages.size - 1) listState.animateScrollToItem(messages.size + 1)
+    }
+
     Column(Modifier.fillMaxSize().background(ConvBg)) {
         // top bar (white)
         Row(
@@ -2775,11 +2790,6 @@ private fun ConversationScreen(
                 // Send-before-Send, receiving end: their video is already landing here.
                 val incoming by Prefetch.incoming.collectAsState()
                 val coming = incoming[chat.identityPub]
-                val typingNow by InboxSync.typing.collectAsState()
-                // nowSecs ticks every second, so "typing…" also goes away on its own
-                val peerTyping = nowSecs > 0 && typingNow[chat.identityPub]?.let {
-                    android.os.SystemClock.elapsedRealtime() - it < TYPING_SHOWN_MS
-                } == true
                 Text(
                     when {
                         coming != null -> "Sending you something · ${mbLabel(coming)} here"
@@ -2816,6 +2826,8 @@ private fun ConversationScreen(
                     if (m.mediaPath.isNotBlank()) runCatching { java.io.File(m.mediaPath).delete() }
                 }
             }
+            // their message is on its way: "…" until it lands (InboxSync.stopTyping) or they stop
+            if (peerTyping) item(key = "typing") { TypingBubble() }
         }
 
         val timerLabel = when {
@@ -3440,6 +3452,38 @@ private fun LockedContent(m: Msg, now: Long, caption: String = "") {
         if (caption.isNotBlank() && caption != "Photo" && caption != "Video") {
             Spacer(Modifier.height(6.dp))
             Text(caption, color = Ink, fontSize = 15.sp, modifier = Modifier.widthIn(max = 220.dp))
+        }
+    }
+}
+
+/** The other person is typing to us: three dots rising in turn, in an incoming bubble. */
+@Composable
+private fun TypingBubble() {
+    val t = rememberInfiniteTransition(label = "typing")
+    // 0..3 over 1.2 s: dot i is lifted while the phase is between i and i + 1
+    val phase by t.animateFloat(
+        0f, 3f, infiniteRepeatable(tween(1200, easing = LinearEasing), RepeatMode.Restart), label = "dots",
+    )
+    Row(Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
+        Row(
+            Modifier
+                .clip(RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp, bottomStart = 4.dp, bottomEnd = 18.dp))
+                .background(Incoming)
+                .padding(horizontal = 14.dp, vertical = 14.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            repeat(3) { i ->
+                val d = (phase - i + 3f) % 3f
+                val lift = if (d < 1f) kotlin.math.sin(d * Math.PI).toFloat() else 0f
+                Box(
+                    Modifier
+                        .offset(y = (-3f * lift).dp)
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(Sub.copy(alpha = 0.45f + 0.55f * lift)),
+                )
+            }
         }
     }
 }
