@@ -487,6 +487,17 @@ internal class LiveSession(
     private val turns = Executors.newSingleThreadExecutor()
     /** Post the public card now, not at its next turn (someone was just let back in or kicked out). */
     @Volatile private var cardNow = false
+
+    /** The live's folder (LiveShow.kt): things I can show viewers, newest last. */
+    val folder = MutableStateFlow<List<ShowItem>>(emptyList())
+    /** What I'm showing over the picture (null: just me). Viewers get it once [sendingShow] is done. */
+    val showing = MutableStateFlow<ShowItem?>(null)
+    /** Being sealed and sent: item id -> how much (0..1). */
+    val sendingShow = MutableStateFlow<Map<String, Float>>(emptyMap())
+    /** Something couldn't go out (shown once, then cleared by the screen). */
+    val showError = MutableStateFlow<String?>(null)
+    private val showSender = Executors.newSingleThreadExecutor()
+    @Volatile private var showN = SHOW_N0
     /** Segments delivered so far, and how many wait to upload. */
     val sent = MutableStateFlow(0L)
     val backlog = MutableStateFlow(0)
@@ -946,7 +957,110 @@ internal class LiveSession(
             // Tell them too (no key in it): their phone stops at once and drops the banner.
             notify(listOf(f), ep, "", meta(ended = true) { put("removed", true); put("at", at) })
             Log.i(TAG, "removed ${f.name}: now on key $ep")
+            // What I'm showing goes again under the new key (the old pieces stay up meanwhile),
+            // so someone who joins or is let back in from now on can open it, and they can't.
+            showing.value?.let { show(it) }
         }
+    }
+
+    // ── the folder: show a photo, a video or a file over the picture (LiveShow.kt) ──
+
+    fun addToFolder(item: ShowItem) {
+        folder.update { it + item }
+    }
+
+    /** Show this to viewers: sealed and sent first, unless it already went under the key in use now. */
+    fun show(item: ShowItem) {
+        if (!running.get()) return
+        val was = showing.value
+        showing.value = item
+        if (item.pieces.isNotEmpty() && item.epoch == epoch) {
+            encoder.showFrame = item.meta().frame()
+            Log.i(TAG, "showing ${item.kind.wire} ${item.name}")
+            return
+        }
+        if (was !== item) encoder.showFrame = null // viewers keep the picture until this one is there
+        sendingShow.update { it + (item.id to 0f) }
+        runCatching { showSender.execute { send(item) } }
+    }
+
+    fun stopShowing() {
+        showing.value = null
+        encoder.showFrame = null
+        Log.i(TAG, "showing nothing")
+    }
+
+    /** Out of the folder (and off the screen if shown). Viewers who saved it keep their copy. */
+    fun removeFromFolder(item: ShowItem) {
+        if (showing.value === item) stopShowing()
+        folder.update { list -> list.filter { it !== item } }
+        item.local.delete()
+    }
+
+    /** On the sender thread: seal and store the pieces, then (if still wanted) put it on screen. */
+    private fun send(item: ShowItem) {
+        val t0 = SystemClock.elapsedRealtime()
+        try {
+            while (item.pieces.isEmpty() || item.epoch != epoch) {
+                val ep = epoch
+                item.pieces = sealPieces(item, ep) ?: error("no relay took it")
+                item.epoch = ep
+            }
+            Log.i(TAG, "${item.name} (${sizeText(item.size)}, ${item.pieces.size} piece(s)) sent in ${SystemClock.elapsedRealtime() - t0} ms")
+            if (showing.value === item && running.get()) {
+                encoder.showFrame = item.meta().frame()
+                Log.i(TAG, "showing ${item.kind.wire} ${item.name}")
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "couldn't send ${item.name}: ${e.message}")
+            if (showing.value === item) {
+                showing.value = null
+                encoder.showFrame = null
+            }
+            if (running.get() && item in folder.value) showError.value = "Couldn't send ${item.name} to your viewers"
+        } finally {
+            sendingShow.update { it - item.id }
+        }
+    }
+
+    /** The file sealed under key `ep` in pieces, each stored on a relay and listed for the end wipe. */
+    private fun sealPieces(item: ShowItem, ep: Int): List<String>? {
+        val key = keys[ep] ?: return null
+        if (SHOW_PART !in made) makeList(SHOW_PART)
+        val partId = liveIds(stream, SHOW_PART).getString("part_id")
+        val names = ArrayList<String>()
+        val total = item.local.length().coerceAtLeast(1)
+        var done = 0L
+        val buf = ByteArray(SHOW_PIECE_BYTES)
+        item.local.inputStream().use { input ->
+            while (true) {
+                val got = input.fill(buf)
+                if (got <= 0) break
+                val inF = File(dir, "show-in")
+                val outF = File(dir, "show-out")
+                try {
+                    inF.writeBytes(if (got == buf.size) buf else buf.copyOf(got))
+                    val r = JSONObject(SealCore.liveSealSegment(LiveMe.identitySeed, stream, ep, showN++, "", key, inF.path, outF.path))
+                    if (!r.optBoolean("ok")) error(r.optString("reason"))
+                    val name = r.getString("name")
+                    val bytes = outF.readBytes()
+                    val relays = Pieces.relays()
+                    // A big piece takes a while to go up: no second copy to the far relay unless this one fails.
+                    val home = storeOnFirstRelay(relays, putPool, hedgeMs = 30_000, note = { Log.w(TAG, "${item.name}: $it") }) {
+                        putBlob(it, name, bytes)
+                    } ?: return null
+                    addToLists(listOf(home) + relays.filter { it != home }, partId, name)
+                    names += name
+                } finally {
+                    inF.delete()
+                    outF.delete()
+                }
+                done += got
+                sendingShow.update { it + (item.id to done.toFloat() / total) }
+                if (got < buf.size) break
+            }
+        }
+        return names.ifEmpty { null }
     }
 
     /**
@@ -988,6 +1102,9 @@ internal class LiveSession(
      */
     fun end(): LiveSummary? {
         if (!ended.compareAndSet(false, true)) return null
+        showing.value = null
+        encoder.showFrame = null
+        showSender.shutdownNow()
         screen?.stop() // the screen stops feeding the encoder before the encoder goes
         camera?.stop()
         encoder.stop()
@@ -1000,6 +1117,7 @@ internal class LiveSession(
         listWriters.values.forEach { runCatching { it.awaitTermination(4, TimeUnit.SECONDS) } }
         putPool.shutdown()
         turns.shutdown() // anything queued still goes out
+        for (item in folder.value) item.local.delete()
         for ((relay, s) in listStats) Log.i(TAG, "list on $relay: ${s[0]} pieces in ${s[1]} updates, ${listBacklog[relay]?.size ?: 0} left")
         val parts = if (n == 0L) 0 else ((n - 1) / LIVE_PART_SEGMENTS).toInt() + 1
         val seconds = (System.currentTimeMillis() - startedAt) / 1000
@@ -1049,6 +1167,14 @@ internal class LiveWatch(ctx: Context, val inv: LiveInvite) {
     private val dir = File(ctx.cacheDir, "live-in").apply { mkdirs() }
     private val running = AtomicBoolean(true)
     @Volatile private var player: LivePlayer? = null
+
+    /** What the streamer shows over the picture now (null: nothing), and the file once it's here. */
+    val shown = MutableStateFlow<Shown?>(null)
+    internal data class Shown(val meta: ShowMeta, val file: File? = null, val progress: Float = 0f, val failed: Boolean = false)
+    private val showDir = File(ctx.cacheDir, "live-show").apply { mkdirs() }
+    /** Fetched already, by first piece: shown again, it's there at once. */
+    private val fetched = ConcurrentHashMap<String, File>()
+    private val fetching: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val watchId = liveIds(inv.stream, 0).getString("watch_id")
 
     fun attach(p: LivePlayer) {
@@ -1111,6 +1237,9 @@ internal class LiveWatch(ctx: Context, val inv: LiveInvite) {
         running.set(false)
         player?.release()
         player = null
+        // What was shown goes with the live (saving it, where allowed, made a copy).
+        val mine = inv.stream.take(12) + "-"
+        Thread({ showDir.listFiles()?.filter { it.name.startsWith(mine) }?.forEach { it.delete() } }, "live-show-clean").start()
     }
 
     private val loop = Thread({ follow() }, "live-watch").apply { start() }
@@ -1253,6 +1382,7 @@ internal class LiveWatch(ctx: Context, val inv: LiveInvite) {
             if (r.optString("name") != name) return Took.Bad // the relay handed back something else
             val parsed = LiveFormat.read(outF.readBytes()) ?: return Took.Bad
             parsed.second.lastOrNull { it.track == 4 }?.let { checkOut(it.data) }
+            onShow(parsed.second.lastOrNull { it.track == 5 }?.data)
             player?.push(parsed.first, parsed.second)
             if (r.optLong("n") % 20 == 0L) parsed.second.lastOrNull { it.track == 1 }?.let { f ->
                 val age = (System.currentTimeMillis() * 1000L - (parsed.first.wallAtPts0Us + f.ptsUs)) / 1000
@@ -1263,6 +1393,66 @@ internal class LiveWatch(ctx: Context, val inv: LiveInvite) {
             inF.delete()
             outF.delete()
         }
+    }
+
+    /** The segment's show frame (or none: nothing is shown). Something new is fetched on its own thread. */
+    private fun onShow(data: ByteArray?) {
+        val m = data?.let { ShowMeta.parse(it) }
+        if (m == null) {
+            if (shown.value != null) {
+                shown.value = null
+                Log.i(TAG, "${inv.fromName} stopped showing")
+            }
+            return
+        }
+        if (shown.value?.meta == m) return
+        val first = m.pieces.first()
+        fetched[first]?.let {
+            shown.value = Shown(m, it, 1f)
+            return
+        }
+        shown.value = Shown(m)
+        Log.i(TAG, "${inv.fromName} is showing ${m.kind.wire} ${m.name} (${sizeText(m.size)})")
+        if (fetching.add(first)) Thread({ fetchShow(m) }, "live-show").start()
+    }
+
+    /** Every piece: fetched, its signature checked, that it is the piece named, opened; in order. */
+    private fun fetchShow(m: ShowMeta) {
+        val first = m.pieces.first()
+        val out = File(showDir, "${inv.stream.take(12)}-${first.take(16)}")
+        val t0 = SystemClock.elapsedRealtime()
+        val ok = runCatching {
+            out.outputStream().use { sink ->
+                for ((i, name) in m.pieces.withIndex()) {
+                    if (!running.get()) error("closed")
+                    var bytes: ByteArray? = null
+                    for (attempt in 0 until 4) { // the far relay may not have its copy yet
+                        bytes = Pieces.relays().firstNotNullOfOrNull { getBlob(it, name) }
+                        if (bytes != null) break
+                        Thread.sleep(700)
+                    }
+                    val inF = File(dir, "show-$name")
+                    val plainF = File(dir, "show-plain-$name")
+                    try {
+                        inF.writeBytes(bytes ?: error("piece ${i + 1} isn't on the relays"))
+                        val r = JSONObject(SealCore.liveOpenSegment(inv.stream, inv.from, inv.keysJson(), inF.path, plainF.path))
+                        if (!r.optBoolean("ok")) error(r.optString("reason"))
+                        if (r.optString("name") != name || r.optLong("n") < SHOW_N0) error("not the piece named")
+                        plainF.inputStream().use { it.copyTo(sink) }
+                    } finally {
+                        inF.delete()
+                        plainF.delete()
+                    }
+                    shown.update { s -> if (s?.meta == m) s.copy(progress = (i + 1f) / m.pieces.size) else s }
+                }
+            }
+        }.onFailure { Log.w(TAG, "couldn't get ${m.name} from ${inv.fromName}: ${it.message}") }.isSuccess
+        fetching.remove(first)
+        if (ok) {
+            fetched[first] = out
+            Log.i(TAG, "${m.name} here in ${SystemClock.elapsedRealtime() - t0} ms")
+        } else out.delete()
+        shown.update { s -> if (s?.meta == m) s.copy(file = if (ok) out else null, failed = !ok) else s }
     }
 
     /** The streamer's signed out list (a public live): am I on it? Then this live is over for me. */

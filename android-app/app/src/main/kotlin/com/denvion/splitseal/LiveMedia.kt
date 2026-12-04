@@ -26,7 +26,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 //
 //   "DLV1" | i64 wall_at_pts0_us | u16 width | u16 height | u16 sps_len | sps | u16 pps_len | pps
 //          | u32 audio_rate (0 = no audio) | u8 channels | u16 asc_len | asc
-//          | u32 frames | per frame: u8 track (1 video, 2 audio, 3 chat, 4 out) | u8 flags (1 = key frame)
+//          | u32 frames | per frame: u8 track (1 video, 2 audio, 3 chat, 4 out, 5 show) | u8 flags (1 = key frame)
 //                                    | i64 pts_us | u32 len | bytes
 //
 // A chat frame is one signed message (UTF-8 JSON, seal-ffi live.rs "comment") at the moment of
@@ -37,6 +37,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 // kicked out or banned. It rides in every segment, signed like the rest, so a viewer's app can't
 // be told it was removed by anyone but the streamer, and a removed viewer who comes back to a
 // public live (whose key anyone can read) is turned away again. Older players skip it.
+//
+// A "show" frame (track 5, UTF-8 JSON {"show": {...}}, LiveShow.kt) says what the streamer is
+// showing over the picture now: a photo, a video or a file from the live's folder, sealed under
+// the live's key into pieces of its own on the relays, which the frame names. It rides in every
+// segment while something is shown; a segment without one means nothing is. Older players skip it.
 //
 // Little-endian. Every segment repeats the codec setup, so a viewer can start at any segment
 // holding a key frame. Video is H.264 (baseline, no B-frames), audio AAC-LC: both phones
@@ -175,6 +180,8 @@ internal class LiveEncoder(private val onSegment: (ByteArray) -> Unit) {
     @Volatile var muted = false
     /** The signed "out" list (track 4) put into every segment; null while nobody is out. */
     @Volatile var outList: ByteArray? = null
+    /** What I'm showing over the picture (track 5) in every segment; null while nothing is. */
+    @Volatile var showFrame: ByteArray? = null
     /** Whose playing sound to mix in (a screen live's projection); swapped when sharing starts again. */
     @Volatile private var phoneSound: MediaProjection? = null
 
@@ -541,8 +548,11 @@ internal class LiveEncoder(private val onSegment: (ByteArray) -> Unit) {
             System.currentTimeMillis() * 1000L - nowUs(),
         )
         val kept = if (withAudio) frames else frames.filter { it.track != 2 }
-        val out = outList
-        if (kept.isNotEmpty()) onSegment(LiveFormat.write(cfg, if (out == null) kept else kept + LiveFrame(4, false, kept.last().ptsUs, out)))
+        if (kept.isNotEmpty()) {
+            val at = kept.last().ptsUs
+            val extra = listOfNotNull(outList?.let { LiveFrame(4, false, at, it) }, showFrame?.let { LiveFrame(5, false, at, it) })
+            onSegment(LiveFormat.write(cfg, kept + extra))
+        }
         val newest = frames.lastOrNull { it.track == 1 }?.ptsUs
         if (cuts++ % 20 == 0 && newest != null) {
             Log.i(TAG, "cut: ${kept.size} frames, newest picture ${(nowUs() - newest) / 1000} ms old, encoder ${encLatencyUs / 1000} ms")

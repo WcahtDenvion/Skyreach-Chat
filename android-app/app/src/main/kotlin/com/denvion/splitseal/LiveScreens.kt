@@ -9,6 +9,7 @@ import android.view.Surface
 import android.view.TextureView
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.background
@@ -54,6 +55,8 @@ import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Verified
 import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
@@ -106,9 +109,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private val LiveRed = Color(0xFFE0403A)
-private val LiveInk = Color(0xFF101720)
-private val LiveSub = Color(0xFF8C99A6)
+internal val LiveRed = Color(0xFFE0403A)
+internal val LiveInk = Color(0xFF101720)
+internal val LiveSub = Color(0xFF8C99A6)
 private val LiveBlue = Color(0xFF2F9BF0)
 private val LiveGreen = Color(0xFF34C759)
 private val Scrim = Color(0x99000000)
@@ -588,6 +591,21 @@ internal fun LiveHostScreen(
     val bans by LiveBans.list.collectAsState()
     val error by session.error.collectAsState()
     val chat by session.chat.collectAsState()
+    // the live's folder: things to show over the picture (LiveShow.kt)
+    val folder by session.folder.collectAsState()
+    val showing by session.showing.collectAsState()
+    val sendingShow by session.sendingShow.collectAsState()
+    val showError by session.showError.collectAsState()
+    var folderOpen by remember { mutableStateOf(false) }
+    var picked by remember { mutableStateOf<android.net.Uri?>(null) }
+    var preparing by remember { mutableStateOf(false) }
+    val pickMedia = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri -> if (uri != null) picked = uri }
+    val pickFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> if (uri != null) picked = uri }
+    LaunchedEffect(showError) {
+        val e = showError ?: return@LaunchedEffect
+        android.widget.Toast.makeText(ctx, e, android.widget.Toast.LENGTH_LONG).show()
+        session.showError.value = null
+    }
 
     DisposableEffect(Unit) {
         view.keepScreenOn = true
@@ -637,13 +655,24 @@ internal fun LiveHostScreen(
     key(full) { BackHandler(enabled = full) { onMinimize() } }
 
     Box(Modifier.liveLayer(full)) {
-        // The picture: full screen, or the floating window. Always this same view, so the
-        // camera never restarts when it changes size.
-        Box(if (full) Modifier.fillMaxSize() else Modifier.align(Alignment.BottomEnd).floating(108.dp, 192.dp, onExpand)) {
+        // Something from the folder on show: it fills the screen, and I go small in the corner.
+        val pip = full && showing != null
+        if (full) showing?.let { item ->
+            ShownContent(item.kind, item.name, item.size, item.local, 1f, false, Modifier.fillMaxSize())
+        }
+        // The picture: full screen, small in the corner, or the floating window. Always this same
+        // view, so the camera never restarts when it changes size.
+        Box(
+            when {
+                pip -> Modifier.align(Alignment.BottomEnd).padding(end = 12.dp, bottom = 150.dp).size(96.dp, 170.dp).clip(RoundedCornerShape(12.dp))
+                full -> Modifier.fillMaxSize()
+                else -> Modifier.align(Alignment.BottomEnd).floating(108.dp, 192.dp, onExpand)
+            },
+        ) {
             if (sharing) {
                 // My own screen: a picture of it here would only mirror itself.
                 Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0xFF1B2533), Color(0xFF0B1118)))))
-                if (full) Column(
+                if (full && !pip) Column(
                     Modifier.align(Alignment.Center).padding(horizontal = 32.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
@@ -684,7 +713,7 @@ internal fun LiveHostScreen(
                 } else Icon(Icons.AutoMirrored.Filled.ScreenShare, null, tint = Color.White, modifier = Modifier.align(Alignment.Center).size(30.dp))
             } else if (cameraOk && cameras != 0) {
                 AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
-            } else if (full) {
+            } else if (full && !pip) {
                 Text(
                     if (cameraOk) "This phone has no camera we can use" else "Camera permission is needed to go live", color = Color.White,
                     modifier = Modifier.align(Alignment.Center).padding(24.dp), textAlign = TextAlign.Center,
@@ -790,9 +819,63 @@ internal fun LiveHostScreen(
                     }
                 }
             }
+
+            // what's on show: is it with the viewers yet, and stop showing it
+            showing?.let { item ->
+                val sent = sendingShow[item.id]
+                Row(
+                    Modifier.align(Alignment.TopEnd).padding(top = 92.dp, end = 10.dp).clip(RoundedCornerShape(16.dp)).background(Scrim)
+                        .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        if (sent != null) "Sending to viewers · ${(sent * 100).toInt()}%" else "Viewers see this",
+                        color = Color.White, fontSize = 13.sp,
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Icon(
+                        Icons.Filled.Close, "Stop showing", tint = Color.White,
+                        modifier = Modifier.size(30.dp).clip(CircleShape).clickable { session.stopShowing() }.padding(5.dp),
+                    )
+                }
+            }
+            // the folder, on the right
+            if (folderOpen) LiveFolderPanel(
+                folder, showing, sendingShow, preparing,
+                modifier = Modifier.align(Alignment.CenterEnd).padding(end = 10.dp),
+                onAddMedia = { runCatching { pickMedia.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) } },
+                onAddFile = { runCatching { pickFile.launch(arrayOf("*/*")) } },
+                onShow = { session.show(it); folderOpen = false },
+                onStop = { session.stopShowing() },
+                onDelete = { session.removeFromFolder(it) },
+                onClose = { folderOpen = false },
+            ) else LiveFolderButton(folder.size, Modifier.align(Alignment.CenterEnd).padding(end = 10.dp)) { folderOpen = true }
         }
     }
 
+    picked?.let { uri ->
+        val kind = remember(uri) { showKindOf(ctx.contentResolver.getType(uri) ?: "") }
+        val name = remember(uri) { pickedName(ctx, uri) }
+        ShowPickedDialog(
+            name, kind,
+            onPick = { save ->
+                picked = null
+                preparing = true
+                scope.launch {
+                    val made = withContext(Dispatchers.IO) { prepareShowItem(ctx, uri, save) }
+                    preparing = false
+                    made.onSuccess {
+                        session.addToFolder(it)
+                        session.show(it)
+                        folderOpen = false
+                    }.onFailure {
+                        android.widget.Toast.makeText(ctx, it.message ?: "Couldn't add it", android.widget.Toast.LENGTH_LONG).show()
+                    }
+                }
+            },
+            onCancel = { picked = null },
+        )
+    }
     removing?.let { f ->
         KickOrBanDialog(
             f, public = session.mode == LiveMode.PUBLIC,
@@ -903,6 +986,27 @@ internal fun LiveWatchScreen(
     val delayMs by watch.delayMs.collectAsState()
     val size by watch.size.collectAsState()
     val chat by watch.chat.collectAsState()
+    val shown by watch.shown.collectAsState()
+    // Saving what the streamer shows (where they allow it): ids saved, or being saved.
+    var saved by remember { mutableStateOf(setOf<String>()) }
+    var saving by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+    fun save(s: LiveWatch.Shown) {
+        val f = s.file ?: return
+        saving = s.meta.id
+        scope.launch {
+            val err = withContext(Dispatchers.IO) { saveShown(ctx, f, s.meta) }
+            saving = null
+            if (err == null) saved = saved + s.meta.id
+            android.widget.Toast.makeText(ctx, err ?: "Saved to your phone", android.widget.Toast.LENGTH_SHORT).show()
+        }
+    }
+    // Before Android 10 saving to the gallery needs the storage permission.
+    var toSave by remember { mutableStateOf<LiveWatch.Shown?>(null) }
+    val askStorage = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        toSave?.let { if (ok) save(it) else android.widget.Toast.makeText(ctx, "Saving needs storage permission", android.widget.Toast.LENGTH_SHORT).show() }
+        toSave = null
+    }
     val over = state == WatchState.ENDED || state == WatchState.REMOVED
     // Over (the live ended, or I was removed): the message shows for a moment, then the screen
     // closes by itself, full screen or floating. Full screen used to stay on the last picture until ✕.
@@ -917,8 +1021,19 @@ internal fun LiveWatchScreen(
         val ratio = size?.let { (w, h) -> if (w > 0 && h > 0) w.toFloat() / h else null }
         val miniW = 110.dp
         val miniH = miniW / (ratio ?: (9f / 16f))
-        // The picture: full screen, or the floating window. Always this same view (and player).
-        Box(if (full) Modifier.fillMaxSize() else Modifier.align(Alignment.BottomEnd).floating(miniW, miniH, onExpand)) {
+        // What the streamer is showing fills the screen, and their picture goes small in the corner.
+        val pip = full && shown != null
+        if (full) shown?.let { s ->
+            ShownContent(s.meta.kind, s.meta.name, s.meta.size, s.file, s.progress, s.failed, Modifier.fillMaxSize())
+        }
+        // The picture: full screen, small in the corner, or the floating window. Always this same view (and player).
+        Box(
+            when {
+                pip -> Modifier.align(Alignment.BottomEnd).padding(end = 12.dp, bottom = 100.dp).size(miniW, miniH).clip(RoundedCornerShape(10.dp))
+                full -> Modifier.fillMaxSize()
+                else -> Modifier.align(Alignment.BottomEnd).floating(miniW, miniH, onExpand)
+            },
+        ) {
             AndroidView(
                 factory = { c ->
                     TextureView(c).apply {
@@ -989,6 +1104,35 @@ internal fun LiveWatchScreen(
                     modifier = Modifier.padding(start = 12.dp, top = 6.dp).clip(RoundedCornerShape(10.dp))
                         .background(Scrim).padding(horizontal = 12.dp, vertical = 6.dp),
                 )
+            }
+            // What's shown, if the streamer lets viewers keep it: save it to this phone.
+            shown?.takeIf { it.meta.save && it.file != null }?.let { s ->
+                val done = s.meta.id in saved
+                Row(
+                    Modifier.align(Alignment.TopEnd).padding(top = 100.dp, end = 12.dp).clip(RoundedCornerShape(18.dp))
+                        .background(if (done) Scrim else Color.White)
+                        .clickable(enabled = !done && saving == null) {
+                            if (android.os.Build.VERSION.SDK_INT < 29 &&
+                                ContextCompat.checkSelfPermission(ctx, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+                            ) {
+                                toSave = s
+                                askStorage.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                            } else save(s)
+                        }
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(if (done) Icons.Filled.Check else Icons.Filled.Download, null, tint = if (done) Color.White else LiveInk, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        when {
+                            done -> "Saved"
+                            saving == s.meta.id -> "Saving…"
+                            else -> "Save"
+                        },
+                        color = if (done) Color.White else LiveInk, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                    )
+                }
             }
             val message = when (state) {
                 WatchState.CONNECTING -> "Joining ${inv.fromName}'s live…"
