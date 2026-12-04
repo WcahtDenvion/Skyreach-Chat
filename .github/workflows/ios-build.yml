@@ -3,17 +3,10 @@
 # the Rust core and every Swift file compile and link. Errors: open the run, step "Build app".
 name: iOS build
 
+# Manual for now (Actions tab -> iOS build -> Run workflow): GitHub has Actions locked on this
+# account over a billing issue, so a run on every push would only fail. Put the push trigger
+# back (paths: ios-app/**, seal-*/**, Cargo.*) once runs start again.
 on:
-  push:
-    branches: [main]
-    paths:
-      - "ios-app/**"
-      - "seal-ffi/**"
-      - "seal-core/**"
-      - "seal-crypto/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - ".github/workflows/ios-build.yml"
   workflow_dispatch:
 
 concurrency:
