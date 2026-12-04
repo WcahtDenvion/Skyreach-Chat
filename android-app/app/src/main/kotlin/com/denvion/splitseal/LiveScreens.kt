@@ -578,11 +578,14 @@ internal fun LiveHostScreen(
     var muted by remember { mutableStateOf(session.encoder.muted) }
     var confirmEnd by remember { mutableStateOf(false) }
     var removing by remember { mutableStateOf<LiveFriend?>(null) }
+    var lettingBack by remember { mutableStateOf<LiveFriend?>(null) }
     var ending by remember { mutableStateOf(false) }
     val startedAt = remember { SystemClock.elapsedRealtime() - session.elapsedMs() }
     var elapsed by remember { mutableLongStateOf(0L) }
     val watching by session.watching.collectAsState()
     val audience by session.audience.collectAsState()
+    val outHere by session.outHere.collectAsState()
+    val bans by LiveBans.list.collectAsState()
     val error by session.error.collectAsState()
     val chat by session.chat.collectAsState()
 
@@ -737,7 +740,8 @@ internal fun LiveHostScreen(
                 )
             }
 
-            // bottom: chat (tap a message to kick out or ban who wrote it), the squad, then say / mute / flip
+            // bottom: chat (tap a message to kick out or ban who wrote it), the squad and who I
+            // put out (tap to let them back in), then say / mute / flip
             Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(bottom = 28.dp)) {
                 LiveChatList(chat, onTap = { m -> audience.firstOrNull { it.identityPub == m.from }?.let { removing = it } })
                 Spacer(Modifier.height(10.dp))
@@ -756,6 +760,18 @@ internal fun LiveHostScreen(
                             Text(f.name, color = Color.White, fontSize = 13.sp)
                             Spacer(Modifier.width(6.dp))
                             Icon(Icons.Filled.Close, "Kick out or ban ${f.name}", tint = Color(0xCCFFFFFF), modifier = Modifier.size(14.dp))
+                        }
+                    }
+                    items(outHere, key = { "out-" + it.identityPub }) { f ->
+                        val banned = bans.any { it.identityPub == f.identityPub }
+                        Row(
+                            Modifier.clip(RoundedCornerShape(18.dp)).background(Color(0x99B3261E)).clickable { lettingBack = f }
+                                .padding(start = 9.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(Icons.Filled.Block, "Let ${f.name} back in", tint = Color.White, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("${f.name} · ${if (banned) "banned" else "out"}", color = Color.White, fontSize = 13.sp)
                         }
                     }
                 }
@@ -783,6 +799,25 @@ internal fun LiveHostScreen(
             onKick = { session.kick(f); removing = null },
             onBan = { session.ban(f); removing = null },
             onCancel = { removing = null },
+        )
+    }
+    lettingBack?.let { f ->
+        val banned = bans.any { it.identityPub == f.identityPub }
+        AlertDialog(
+            onDismissRequest = { lettingBack = null },
+            title = { Text("Let ${f.name} back in?") },
+            text = {
+                Text(
+                    when {
+                        banned && session.mode == LiveMode.PUBLIC -> "This lifts the ban: they can watch this live again, and your next ones."
+                        banned -> "This lifts the ban: this live shows on their phone again, and they're invited to your next ones."
+                        session.mode == LiveMode.PUBLIC -> "They can watch this live again."
+                        else -> "This live shows on their phone again, with the key in use now."
+                    },
+                )
+            },
+            confirmButton = { TextButton(onClick = { session.letBackIn(f); lettingBack = null }) { Text("Let back in") } },
+            dismissButton = { TextButton(onClick = { lettingBack = null }) { Text("Cancel") } },
         )
     }
     if (confirmEnd) AlertDialog(
@@ -827,10 +862,11 @@ private fun KickOrBanDialog(f: LiveFriend, public: Boolean, onKick: () -> Unit, 
                 )
                 RemoveChoice(
                     "Ban",
-                    "Out of this live and every live of yours after it, until you unban them " +
+                    "Out of this live and every live of yours after it, until you lift it " +
                         "(Go live → Banned).",
                     onBan,
                 )
+                Text("Changed your mind? Tap their name at the bottom of your live to let them back in.", color = LiveSub, fontSize = 11.sp)
                 if (public) Text(
                     "A public live isn't encrypted for one person: Denvion's app keeps them out, but a modified one could still watch.",
                     color = LiveSub, fontSize = 11.sp,

@@ -54,6 +54,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 // the same, and for every later live too until lifted (LiveBans, on the streamer's phone): no
 // invite, no key, and on the out list of public lives.
 //
+// Let back in (during the live; lifts a ban too): off the out list, and a signed notice ("back",
+// with the current key) puts the live on their phone again. Someone in a public live who isn't
+// my contact can't be sent a notice: the public card lists them under "back" instead. Kick and
+// let-back-in notices carry the time they were sent ("at"), so the newest wins in any order.
+//
 // What a live shows: the camera, or the phone's screen (a game, say) with its sound mixed under
 // the microphone (LiveCapture.kt). Either keeps going outside the app (LiveService.kt).
 
@@ -75,6 +80,8 @@ private const val CARD_EVERY_MS = 10_000L
 private const val CARD_GONE_MS = 45_000L
 /** Viewers from outside my contacts that one public live keeps track of. */
 private const val MAX_STRANGERS = 500
+/** Room in a public card for the app's meta (seal-core public_live.rs MAX_META). */
+private const val CARD_META_MAX = 600
 
 /** A contact who can be invited to (or stream) a live. */
 internal data class LiveFriend(val name: String, val identityPub: String, val devicePub: String)
@@ -206,17 +213,31 @@ internal object LiveInvites {
         val stream = a.optString("stream")
         val started = meta.optLong("started", a.optLong("ts"))
         if (System.currentTimeMillis() / 1000 - started > INVITE_MAX_AGE_S) return
-        val inv = active.value[stream]
+        val removedNow = meta.optBoolean("removed")
+        val back = meta.optBoolean("back") && !meta.optBoolean("ended")
+        // Kicked out and let back in quickly: the two notices may come in either order.
+        if ((removedNow || back) && !newestTurn(stream, meta)) {
+            Log.i(TAG, "an older notice from ${friend.name} (${if (back) "let back in" else "removed"}): ignored")
+            return
+        }
+        if (back) {
+            // Let back in: this live counts again (watching it had marked it over), as a new invite.
+            over.remove(stream)
+            outOf.remove(stream)
+        }
+        val inv = active.value[stream]?.takeUnless { back && (it.removed || it.ended) }
             ?: LiveInvite(stream, from, friend.name, friend.devicePub, meta.optString("title"), started,
                 public = meta.optString("mode") == LiveMode.PUBLIC.wire)
         inv.invited = true
         val key = a.optString("key")
         if (key.isNotEmpty()) inv.keys[a.optInt("epoch")] = key
         if (meta.optBoolean("ended") || stream in over) inv.ended = true
-        if (meta.optBoolean("removed")) {
+        if (removedNow) {
             inv.removed = true
             inv.ended = true
+            if (inv.public) outOf.add(stream)
         }
+        if (back) Log.i(TAG, "${friend.name} let me back into their live")
         // One live at a time per person: their newer live ends any older one here, even if
         // that one's end notice never reached me (their app closed, or I was removed from it).
         if (active.value.values.any { it.from == from && it.stream != stream && it.started > started }) inv.ended = true
@@ -230,12 +251,37 @@ internal object LiveInvites {
 
     /** Lives found over by watching them (ended, or I was removed): no banner for them again. */
     private val over: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    /** Public lives that turned me away: their card may later say I'm let back in. */
+    private val outOf: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    /** Per live: when (the streamer's clock, ms) the newest kick-out or let-back-in I acted on was sent. */
+    private val turnAt = ConcurrentHashMap<String, Long>()
 
-    fun markOver(stream: String) {
-        over.add(stream)
-        val inv = active.value[stream] ?: return
+    /** A kick-out or let-back-in notice: true if it is the newest one so far for this live. */
+    private fun newestTurn(stream: String, meta: JSONObject): Boolean {
+        val at = meta.optLong("at", 0L)
+        if (at == 0L) return true // from a build that doesn't say when
+        var newest = true
+        turnAt.compute(stream) { _, before ->
+            if (before != null && at < before) {
+                newest = false
+                before
+            } else at
+        }
+        return newest
+    }
+
+    /** A public live's out list named me (watching it): its card may let me back in later. */
+    fun turnedAway(stream: String) {
+        outOf.add(stream)
+    }
+
+    /** Watching this live found it over for me. Not if I've been let back in since (a newer invite took its place). */
+    fun markOver(inv: LiveInvite) {
         inv.ended = true
-        publish { it - stream }
+        val now = active.value[inv.stream]
+        if (now != null && now !== inv) return
+        over.add(inv.stream)
+        publish { it - inv.stream }
     }
 
     /** The live this contact is running right now, if I'm invited or it is public. */
@@ -279,12 +325,23 @@ internal object LiveInvites {
         if (!c.optBoolean("ok")) return null
         val from = c.optString("from")
         val stream = c.optString("stream")
-        if (from == LiveMe.identityPub || stream in over) return null // mine, or one I saw end
+        if (from == LiveMe.identityPub) return null // mine
         if (kotlin.math.abs(System.currentTimeMillis() / 1000 - c.optLong("ts")) > 90) return null // a stale card
         val meta = runCatching { JSONObject(c.optString("meta")) }.getOrDefault(JSONObject())
+        val letBack = stream in over
+        if (letBack) {
+            // One I saw end, or one that turned me away: unless its streamer has let me back in
+            // since (their signed card lists me, how someone who isn't their contact hears it).
+            val back = meta.optJSONArray("back")
+            val me = outId(LiveMe.identityPub)
+            if (c.optBoolean("ended") || stream !in outOf || back == null || (0 until back.length()).none { back.optString(it) == me }) return null
+            over.remove(stream)
+            outOf.remove(stream)
+            Log.i(TAG, "let back into a public live: stream ${stream.take(12)}")
+        }
         val friend = LiveMe.friends.firstOrNull { it.identityPub == from }
-        val known = all[stream]
-        if (known != null && known.from != from) return null
+        val known = all[stream]?.takeUnless { letBack } // let back in: a new invite, not the one that turned me away
+        if (all[stream]?.let { it.from != from } == true) return null
         val inv = known ?: LiveInvite(
             stream, from,
             // a stranger names themselves: the screens say they are not a contact
@@ -422,6 +479,14 @@ internal class LiveSession(
     val watching = MutableStateFlow<Map<String, Long>>(emptyMap())
     /** Kicked out of this live, or banned from all of mine (those from the start). */
     val removed = MutableStateFlow<Set<String>>(LiveBans.list.value.map { it.identityPub }.toSet())
+    /** Kicked out or banned during this live, newest last: the live's screen shows them, to let back in. */
+    val outHere = MutableStateFlow<List<LiveFriend>>(emptyList())
+    /** Let back in during this live and not kicked out again since, newest last: a public card lists them. */
+    private val letBack = MutableStateFlow<List<String>>(emptyList())
+    /** Key changes and kick / let-back-in notices, one at a time in the order I made them. */
+    private val turns = Executors.newSingleThreadExecutor()
+    /** Post the public card now, not at its next turn (someone was just let back in or kicked out). */
+    @Volatile private var cardNow = false
     /** Segments delivered so far, and how many wait to upload. */
     val sent = MutableStateFlow(0L)
     val backlog = MutableStateFlow(0)
@@ -647,9 +712,10 @@ internal class LiveSession(
     /** A public live: its signed card on every relay, repeated (with the viewer count) until the end. */
     private fun postCards() {
         while (running.get()) {
+            cardNow = false
             postCard(ended = false)
             var waited = 0L
-            while (running.get() && waited < CARD_EVERY_MS) {
+            while (running.get() && waited < CARD_EVERY_MS && !cardNow) {
                 runCatching { Thread.sleep(250) }
                 waited += 250
             }
@@ -657,7 +723,7 @@ internal class LiveSession(
     }
 
     private fun postCard(ended: Boolean) {
-        val meta = meta(ended) { put("watching", watching.value.size) }
+        val meta = cardMeta(ended)
         val made = runCatching {
             JSONObject(SealCore.livePublicCard(LiveMe.identitySeed, stream, LiveMe.devicePub, 0, if (ended) "" else keys[0]!!, ended, meta))
         }.getOrNull() ?: return
@@ -668,6 +734,19 @@ internal class LiveSession(
         val body = made.getJSONObject("card").toString()
         val ok = Server.relays.count { httpPost("$it/lives", body) == 200 }
         if (cardsPosted++ == 0 || ended || ok == 0) Log.i(TAG, "public card${if (ended) " (ended)" else ""} on $ok of ${Server.relays.size} relays")
+    }
+
+    /** The card's meta, with as many of the newest people let back in as fit. */
+    private fun cardMeta(ended: Boolean): String {
+        var back = if (ended) emptyList() else letBack.value.asReversed().map { outId(it) }
+        while (true) {
+            val m = meta(ended) {
+                put("watching", watching.value.size)
+                if (back.isNotEmpty()) put("back", JSONArray(back))
+            }
+            if (back.isEmpty() || m.toByteArray(Charsets.UTF_8).size <= CARD_META_MAX) return m
+            back = back.dropLast(1)
+        }
     }
 
     /** Someone outside my contacts, in a public live: known by their key, named as they say. */
@@ -841,7 +920,10 @@ internal class LiveSession(
      * on the signed out list in every segment, so their app closes the live and turns them away.
      */
     fun kick(f: LiveFriend) {
+        val at = System.currentTimeMillis()
         removed.update { (it - f.identityPub) + f.identityPub } // newest last: the out list keeps the newest 100
+        outHere.update { list -> list.filter { it.identityPub != f.identityPub } + f }
+        letBack.update { it - f.identityPub }
         audience.update { list -> list.filter { it.identityPub != f.identityPub } }
         watching.update { it - f.identityPub }
         updateOutList()
@@ -849,11 +931,12 @@ internal class LiveSession(
             // The key is on the public card: a new one would be there too. Their messages and
             // "watching" notes are dropped, the out list closes it on their phone, and a
             // contact's app is told at once as well.
-            if (f.devicePub.isNotBlank()) Thread({ notify(listOf(f), epoch, "", meta(ended = true) { put("removed", true) }) }, "live-remove").start()
+            cardNow = true
+            if (f.devicePub.isNotBlank()) turn { notify(listOf(f), epoch, "", meta(ended = true) { put("removed", true); put("at", at) }) }
             Log.i(TAG, "kicked ${f.name} out of this public live")
             return
         }
-        Thread({
+        turn {
             val key = JSONObject(SealCore.liveKey()).getString("key")
             val ep = epoch + 1
             keys[ep] = key
@@ -861,9 +944,42 @@ internal class LiveSession(
             epoch = ep
             encoder.requestKeyFrame()
             // Tell them too (no key in it): their phone stops at once and drops the banner.
-            notify(listOf(f), ep, "", meta(ended = true) { put("removed", true) })
+            notify(listOf(f), ep, "", meta(ended = true) { put("removed", true); put("at", at) })
             Log.i(TAG, "removed ${f.name}: now on key $ep")
-        }, "live-remove").start()
+        }
+    }
+
+    /**
+     * Let someone I kicked out or banned back into this live (a ban is lifted too). For friends:
+     * back on the list, with the key in use now (after any change a kick-out made). Public: off
+     * the out list, and the card names them, for someone who isn't my contact to hear it.
+     */
+    fun letBackIn(f: LiveFriend) {
+        if (f.identityPub !in removed.value) return
+        val at = System.currentTimeMillis()
+        LiveBans.unban(f.identityPub)
+        removed.update { it - f.identityPub }
+        outHere.update { list -> list.filter { it.identityPub != f.identityPub } }
+        updateOutList()
+        if (mode == LiveMode.PUBLIC) {
+            letBack.update { (it - f.identityPub) + f.identityPub }
+            cardNow = true
+        }
+        // A contact is back on the list now, and told; anyone else joins it again when they watch.
+        if (f.devicePub.isNotBlank()) {
+            audience.update { list -> if (list.any { it.identityPub == f.identityPub }) list else list + f }
+            turn {
+                val ep = epoch
+                val key = keys[ep] ?: return@turn
+                notify(listOf(f), ep, key, meta { put("back", true); put("at", at) })
+                Log.i(TAG, "${f.name} told they're back in (key $ep)")
+            }
+        }
+        Log.i(TAG, "let ${f.name} back in")
+    }
+
+    private fun turn(block: () -> Unit) {
+        runCatching { turns.execute(block) }.onFailure { Log.w(TAG, "too late: the live has ended") }
     }
 
     /**
@@ -883,6 +999,7 @@ internal class LiveSession(
         listWriters.values.forEach { it.shutdown() }
         listWriters.values.forEach { runCatching { it.awaitTermination(4, TimeUnit.SECONDS) } }
         putPool.shutdown()
+        turns.shutdown() // anything queued still goes out
         for ((relay, s) in listStats) Log.i(TAG, "list on $relay: ${s[0]} pieces in ${s[1]} updates, ${listBacklog[relay]?.size ?: 0} left")
         val parts = if (n == 0L) 0 else ((n - 1) / LIVE_PART_SEGMENTS).toInt() + 1
         val seconds = (System.currentTimeMillis() - startedAt) / 1000
@@ -1054,6 +1171,11 @@ internal class LiveWatch(ctx: Context, val inv: LiveInvite) {
                             cursor++
                         }
                         is Took.NoKey -> {
+                            if (inv.keys.keys.any { it > r.epoch }) {
+                                // An older key than any I hold (let back in just as the key changed): skip it.
+                                cursor++
+                                continue
+                            }
                             // A new key after someone was removed: it is in my mailbox, or I am the one removed.
                             if (!waitForKey(r.epoch)) {
                                 state.value = WatchState.REMOVED
@@ -1102,7 +1224,7 @@ internal class LiveWatch(ctx: Context, val inv: LiveInvite) {
             }
             runCatching { Thread.sleep(wait) }
         }
-        if (state.value == WatchState.ENDED || state.value == WatchState.REMOVED) LiveInvites.markOver(inv.stream)
+        if (state.value == WatchState.ENDED || state.value == WatchState.REMOVED) LiveInvites.markOver(inv)
     }
 
     private sealed class Took {
@@ -1150,6 +1272,7 @@ internal class LiveWatch(ctx: Context, val inv: LiveInvite) {
         val me = outId(LiveMe.identityPub)
         if ((0 until out.length()).any { out.optString(it) == me }) {
             inv.removed = true
+            LiveInvites.turnedAway(inv.stream)
             Log.i(TAG, "${inv.fromName} removed me from their live")
         }
     }
