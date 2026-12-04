@@ -8,6 +8,7 @@ import android.media.projection.MediaProjection
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import android.util.Size
 import android.view.Display
@@ -35,6 +36,9 @@ import java.util.concurrent.Executors
 
 private const val TAG = "Live"
 
+/** A camera live with no frame for this long (at first) gets its camera started again. */
+private const val STALL_MS = 4_000L
+
 private fun onMain(block: () -> Unit) {
     if (Looper.myLooper() == Looper.getMainLooper()) block() else Handler(Looper.getMainLooper()).post(block)
 }
@@ -49,12 +53,24 @@ internal class LiveCamera(private val ctx: Context, private val encoder: LiveEnc
     val back = MutableStateFlow(false) // a live starts on the front camera
 
     private val analyzer = Executors.newSingleThreadExecutor()
+    private val main = Handler(Looper.getMainLooper())
     private var provider: ProcessCameraProvider? = null
     private var preview: Preview? = null
     private var previewTo: Preview.SurfaceProvider? = null
     private var stopped = false
 
-    private val analysis = ImageAnalysis.Builder()
+    // When the camera last gave a frame, when it was last bound, and how long a silence makes the
+    // watchdog start it again (doubling while it stays silent, e.g. another app has the camera).
+    @Volatile private var frameAt = 0L
+    private var boundAt = 0L
+    private var silence = STALL_MS
+
+    /**
+     * Frames as the sensor gives them: the encoder turns them upright (CameraX's own turning
+     * stopped the camera after a re-bind). A new one for each start-again, so nothing of a stuck
+     * one is reused.
+     */
+    private fun newAnalysis() = ImageAnalysis.Builder()
         .setResolutionSelector(
             ResolutionSelector.Builder().setResolutionStrategy(
                 ResolutionStrategy(Size(1280, 720), ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER),
@@ -62,9 +78,34 @@ internal class LiveCamera(private val ctx: Context, private val encoder: LiveEnc
         )
         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
         .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
-        .setOutputImageRotationEnabled(true) // upright frames: viewers need no rotation
         .build()
-        .also { a -> a.setAnalyzer(analyzer) { img -> encoder.onImage(img) } }
+        .also { a ->
+            a.setAnalyzer(analyzer) { img ->
+                frameAt = SystemClock.elapsedRealtime()
+                encoder.onImage(img)
+            }
+        }
+
+    private var analysis = newAnalysis()
+
+    /** Every second while live: a camera that went quiet (CameraX stuck, say) is started again. */
+    private val watchdog = object : Runnable {
+        override fun run() {
+            if (stopped) return
+            val now = SystemClock.elapsedRealtime()
+            val quiet = now - maxOf(frameAt, boundAt)
+            if (provider != null && cameras.value > 0 && quiet > silence) {
+                Log.w(TAG, "camera gave no picture for ${quiet / 1000} s: starting it again")
+                analysis.clearAnalyzer()
+                analysis = newAnalysis()
+                bind()
+                silence = (silence * 2).coerceAtMost(30_000L)
+            } else if (now - frameAt < 2_000L) {
+                silence = STALL_MS
+            }
+            main.postDelayed(this, 1_000L)
+        }
+    }
 
     fun start() = onMain {
         if (stopped || provider != null) return@onMain
@@ -75,6 +116,7 @@ internal class LiveCamera(private val ctx: Context, private val encoder: LiveEnc
                 if (stopped) return@addListener
                 provider = future.get()
                 bind()
+                main.postDelayed(watchdog, 1_000L)
             }.onFailure { Log.w(TAG, "camera start failed: ${it.message}") }
         }, ContextCompat.getMainExecutor(ctx))
     }
@@ -114,6 +156,7 @@ internal class LiveCamera(private val ctx: Context, private val encoder: LiveEnc
             val to = previewTo
             preview = if (to != null) Preview.Builder().build().also { it.setSurfaceProvider(to) } else null
             val cases = listOfNotNull(analysis, preview).toTypedArray()
+            boundAt = SystemClock.elapsedRealtime()
             p.bindToLifecycle(this, selector, *cases)
         }.onFailure { Log.w(TAG, "camera bind failed: ${it.message}") }
     }
@@ -121,6 +164,7 @@ internal class LiveCamera(private val ctx: Context, private val encoder: LiveEnc
     fun stop() = onMain {
         if (stopped) return@onMain
         stopped = true
+        main.removeCallbacks(watchdog)
         runCatching { provider?.unbindAll() }
         registry.currentState = Lifecycle.State.DESTROYED
         analyzer.shutdown()

@@ -205,14 +205,23 @@ internal class LiveEncoder(private val onSegment: (ByteArray) -> Unit) {
 
     // ── video ──
 
-    /** One camera frame (CameraX ImageAnalysis, rotated upright). Always closes the image. */
+    /**
+     * One camera frame (CameraX ImageAnalysis, as the sensor gives it), turned upright here while
+     * it is copied into the encoder. Always closes the image. (CameraX can turn frames itself, but
+     * that stopped the camera for good when the live's camera was re-bound: "Surface has been
+     * abandoned" in its rotation step, 2026-12-04, after the streamer opened the file picker.)
+     */
     fun onImage(image: ImageProxy) {
         try {
             if (!running.get()) return
             val t = nowUs()
             if (t - lastFrameUs < 1_000_000L / FPS - 8_000) return // keep to ~24 fps
-            val w = image.width and 1.inv()
-            val h = image.height and 1.inv()
+            val rot = when (image.imageInfo.rotationDegrees) { 90 -> 90; 180 -> 180; 270 -> 270; else -> 0 }
+            val sw = image.width and 1.inv()
+            val sh = image.height and 1.inv()
+            val sideways = rot == 90 || rot == 270
+            val w = if (sideways) sh else sw
+            val h = if (sideways) sw else sh
             synchronized(lock) {
                 if (video == null || w != vw || h != vh) startVideo(w, h) // first frame, or the camera flipped
             }
@@ -224,7 +233,7 @@ internal class LiveEncoder(private val onSegment: (ByteArray) -> Unit) {
                 codec.queueInputBuffer(idx, 0, 0, t, 0)
                 return
             }
-            copyYuv(image, dst, w, h)
+            if (rot == 0) copyYuv(image, dst, w, h) else copyYuvTurned(image, dst, sw, sh, rot)
             codec.queueInputBuffer(idx, 0, w * h * 3 / 2, t, 0)
             lastFrameUs = t
         } catch (e: Exception) {
@@ -391,6 +400,60 @@ internal class LiveEncoder(private val onSegment: (ByteArray) -> Unit) {
                     val so = r * sRow
                     val dO = r * dRow
                     for (c in 0 until pw) d.put(dO + c * dPix, s.get(so + c * sPix))
+                }
+            }
+        }
+    }
+
+    private var plane = ByteArray(0)
+    private var turnedRow = ByteArray(0)
+
+    /**
+     * [copyYuv] for a frame that needs turning [rot] degrees clockwise to stand upright: each
+     * source plane is read in one go, and each row of the upright picture is gathered from it
+     * (a column of the source) and written in one go. [sw] x [sh] is the frame as the sensor gave it.
+     */
+    private fun copyYuvTurned(src: ImageProxy, dst: Image, sw: Int, sh: Int, rot: Int) {
+        for (p in 0 until 3) {
+            val sp = src.planes[p]
+            val dp = dst.planes[p]
+            val pw = if (p == 0) sw else sw / 2 // this plane in the source
+            val ph = if (p == 0) sh else sh / 2
+            val s = sp.buffer
+            val d = dp.buffer
+            val sRow = sp.rowStride
+            val sPix = sp.pixelStride
+            val dRow = dp.rowStride
+            val dPix = dp.pixelStride
+            val len = s.limit()
+            if (plane.size < len) plane = ByteArray(len)
+            s.position(0)
+            s.get(plane, 0, len)
+            val dw = if (rot == 180) pw else ph // this plane upright
+            val dh = if (rot == 180) ph else pw
+            if (turnedRow.size < dw) turnedRow = ByteArray(dw)
+            val out = turnedRow
+            val buf = plane
+            for (y in 0 until dh) {
+                // Where row y of the upright picture starts in the source, and the step along it.
+                val start: Int
+                val step: Int
+                when (rot) {
+                    90 -> { start = (ph - 1) * sRow + y * sPix; step = -sRow }
+                    180 -> { start = (ph - 1 - y) * sRow + (pw - 1) * sPix; step = -sPix }
+                    else -> { start = (pw - 1 - y) * sPix; step = sRow } // 270
+                }
+                var i = start
+                for (x in 0 until dw) {
+                    out[x] = buf[i]
+                    i += step
+                }
+                val o = y * dRow
+                if (dPix == 1) {
+                    d.position(o)
+                    d.put(out, 0, dw)
+                } else {
+                    for (x in 0 until dw) d.put(o + x * dPix, out[x])
                 }
             }
         }
