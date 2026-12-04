@@ -53,6 +53,8 @@ object SealCore {
     private external fun nativeLiveComment(identitySeed: String, stream: String, epoch: Int, key: String, name: String, text: String): String
     private external fun nativeLiveOpenComment(stream: String, keysJson: String, noteJson: String): String
     private external fun nativeLiveCheckComment(stream: String, commentJson: String): String
+    private external fun nativeLivePublicCard(identitySeed: String, stream: String, devicePub: String, epoch: Int, key: String, ended: Int, meta: String): String
+    private external fun nativeLiveCheckPublic(card: String): String
 
     // ── Squad live (Live.kt; seal-ffi/src/live.rs) ──
 
@@ -90,6 +92,13 @@ object SealCore {
 
     /** A viewer checks a message found in the stream -> {ok, from, name, text, ts}. */
     fun liveCheckComment(stream: String, commentJson: String): String = nativeLiveCheckComment(stream, commentJson)
+
+    /** My public live's card for the relays' /lives list -> {ok, card}. Key "" with ended. */
+    fun livePublicCard(identitySeed: String, stream: String, devicePub: String, epoch: Int, key: String, ended: Boolean, meta: String): String =
+        nativeLivePublicCard(identitySeed, stream, devicePub, epoch, key, if (ended) 1 else 0, meta)
+
+    /** Check a card from /lives -> {ok, stream, from, device, epoch, key, ts, ended, meta}. */
+    fun liveCheckPublic(card: String): String = nativeLiveCheckPublic(card)
 
     /** `{ "protocol":"DSCP-2", "version":2, "chain_id":7789 }` */
     fun version(): String = nativeVersion()

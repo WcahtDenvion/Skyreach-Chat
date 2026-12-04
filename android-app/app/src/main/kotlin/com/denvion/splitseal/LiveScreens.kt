@@ -48,6 +48,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cameraswitch
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Group
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
@@ -139,7 +141,10 @@ internal fun LiveBanner(inv: LiveInvite, onWatch: () -> Unit) {
         Spacer(Modifier.width(10.dp))
         Column(Modifier.weight(1f)) {
             Text("${inv.fromName} is live", color = LiveInk, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-            Text(inv.title.ifBlank { "Only you and their squad can watch" }, color = LiveSub, fontSize = 12.sp, maxLines = 1)
+            Text(
+                inv.title.ifBlank { if (inv.public) "Public live: anyone can watch" else "Only you and their squad can watch" },
+                color = LiveSub, fontSize = 12.sp, maxLines = 1,
+            )
         }
         Text(
             "Watch", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
@@ -148,17 +153,41 @@ internal fun LiveBanner(inv: LiveInvite, onWatch: () -> Unit) {
     }
 }
 
-/** Pick the squad and a title, then go live. */
+/** One "who can watch" choice on the Go live screen. */
+@Composable
+private fun ModeRow(title: String, sub: String, icon: androidx.compose.ui.graphics.vector.ImageVector, on: Boolean, onPick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+            .background(if (on) Color(0xFFEAF4FE) else Color(0xFFF6F8FA))
+            .clickable(onClick = onPick).padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(icon, null, tint = if (on) LiveBlue else LiveSub, modifier = Modifier.size(24.dp))
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, color = LiveInk, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+            Text(sub, color = LiveSub, fontSize = 12.sp)
+        }
+        Icon(
+            if (on) Icons.Filled.CheckCircle else Icons.Filled.RadioButtonUnchecked, null,
+            tint = if (on) LiveBlue else LiveSub, modifier = Modifier.size(24.dp),
+        )
+    }
+}
+
+/** A title, who can watch (anyone, all my contacts, or the friends I pick), then go live. */
 @Composable
 internal fun LiveSetupScreen(
     friends: List<LiveFriend>,
     preselected: Set<String>,
     onCancel: () -> Unit,
-    onStart: (List<LiveFriend>, String) -> Unit,
+    onStart: (List<LiveFriend>, String, LiveMode) -> Unit,
 ) {
     BackHandler(onBack = onCancel)
     var picked by remember { mutableStateOf(preselected) }
     var title by remember { mutableStateOf("") }
+    // Never public unless chosen: a live starts as friends you pick.
+    var mode by remember { mutableStateOf(LiveMode.PICK) }
     Column(Modifier.fillMaxSize().background(Color.White)) {
         Row(Modifier.fillMaxWidth().padding(top = 36.dp, start = 8.dp, end = 16.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onCancel) { Icon(Icons.Filled.Close, "Cancel", tint = LiveInk) }
@@ -177,45 +206,147 @@ internal fun LiveSetupScreen(
             }
             Spacer(Modifier.height(18.dp))
             Text("WHO CAN WATCH", color = LiveSub, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(8.dp))
+            ModeRow("Anyone on Denvion", "Listed under Live now for anyone with the app", Icons.Filled.Public, mode == LiveMode.PUBLIC) { mode = LiveMode.PUBLIC }
+            Spacer(Modifier.height(8.dp))
+            ModeRow("All my contacts", "Every contact (${friends.size}) can watch, nobody else", Icons.Filled.Group, mode == LiveMode.CONTACTS) { mode = LiveMode.CONTACTS }
+            Spacer(Modifier.height(8.dp))
+            ModeRow("Choose who", "Only the friends you tick", Icons.Filled.Lock, mode == LiveMode.PICK) { mode = LiveMode.PICK }
         }
-        LazyColumn(Modifier.weight(1f).padding(top = 6.dp)) {
-            items(friends) { f ->
-                val on = f.identityPub in picked
-                Row(
-                    Modifier.fillMaxWidth().clickable { picked = if (on) picked - f.identityPub else picked + f.identityPub }
-                        .padding(horizontal = 20.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Box(Modifier.size(40.dp).clip(CircleShape).background(Color(0xFFF0A64A)), contentAlignment = Alignment.Center) {
-                        Text(f.name.take(1).uppercase(), color = Color.White, fontWeight = FontWeight.Bold)
+        if (mode == LiveMode.PICK) {
+            LazyColumn(Modifier.weight(1f).padding(top = 6.dp)) {
+                items(friends) { f ->
+                    val on = f.identityPub in picked
+                    Row(
+                        Modifier.fillMaxWidth().clickable { picked = if (on) picked - f.identityPub else picked + f.identityPub }
+                            .padding(horizontal = 20.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(Modifier.size(40.dp).clip(CircleShape).background(Color(0xFFF0A64A)), contentAlignment = Alignment.Center) {
+                            Text(f.name.take(1).uppercase(), color = Color.White, fontWeight = FontWeight.Bold)
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Text(f.name, color = LiveInk, fontSize = 16.sp, modifier = Modifier.weight(1f))
+                        Icon(
+                            if (on) Icons.Filled.CheckCircle else Icons.Filled.RadioButtonUnchecked, null,
+                            tint = if (on) LiveBlue else LiveSub, modifier = Modifier.size(26.dp),
+                        )
                     }
-                    Spacer(Modifier.width(12.dp))
-                    Text(f.name, color = LiveInk, fontSize = 16.sp, modifier = Modifier.weight(1f))
-                    Icon(
-                        if (on) Icons.Filled.CheckCircle else Icons.Filled.RadioButtonUnchecked, null,
-                        tint = if (on) LiveBlue else LiveSub, modifier = Modifier.size(26.dp),
-                    )
                 }
             }
+        } else {
+            Spacer(Modifier.weight(1f))
         }
         Column(Modifier.padding(20.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Filled.Lock, null, tint = LiveSub, modifier = Modifier.size(14.dp))
+                Icon(if (mode == LiveMode.PUBLIC) Icons.Filled.Public else Icons.Filled.Lock, null,
+                    tint = if (mode == LiveMode.PUBLIC) LiveRed else LiveSub, modifier = Modifier.size(14.dp))
                 Spacer(Modifier.width(6.dp))
                 Text(
-                    "Only the friends you pick can watch. Encrypted end to end: our servers can't see it.",
-                    color = LiveSub, fontSize = 12.sp,
+                    when (mode) {
+                        LiveMode.PUBLIC -> "Anyone can watch and chat, including people you don't know, and it isn't secret. " +
+                            "It's still signed by you, and you can block people."
+                        LiveMode.CONTACTS -> "Only your contacts can watch. Encrypted end to end: our servers can't see it."
+                        LiveMode.PICK -> "Only the friends you pick can watch. Encrypted end to end: our servers can't see it."
+                    },
+                    color = if (mode == LiveMode.PUBLIC) LiveRed else LiveSub, fontSize = 12.sp,
                 )
             }
             Spacer(Modifier.height(12.dp))
-            val ready = picked.isNotEmpty()
+            val squad = when (mode) {
+                LiveMode.PICK -> friends.filter { it.identityPub in picked }
+                else -> friends
+            }
+            val ready = mode == LiveMode.PUBLIC || squad.isNotEmpty()
             Text(
-                if (ready) "Go live to ${picked.size} friend${if (picked.size == 1) "" else "s"}" else "Pick at least one friend",
+                when {
+                    mode == LiveMode.PUBLIC -> "Go live to anyone"
+                    !ready && mode == LiveMode.CONTACTS -> "No contacts yet"
+                    !ready -> "Pick at least one friend"
+                    mode == LiveMode.CONTACTS -> "Go live to all ${squad.size} contact${if (squad.size == 1) "" else "s"}"
+                    else -> "Go live to ${squad.size} friend${if (squad.size == 1) "" else "s"}"
+                },
                 color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center,
                 modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(if (ready) LiveRed else LiveSub)
-                    .clickable(enabled = ready) { onStart(friends.filter { it.identityPub in picked }, title.trim()) }
+                    .clickable(enabled = ready) { onStart(squad, title.trim(), mode) }
                     .padding(vertical = 14.dp),
             )
+        }
+    }
+}
+
+/** "Live now": a row on the chat list while public lives are on. */
+@Composable
+internal fun LiveNowRow(count: Int, onOpen: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp).clip(RoundedCornerShape(14.dp))
+            .background(Color(0xFFF6F8FA)).clickable(onClick = onOpen).padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(Icons.Filled.Public, null, tint = LiveRed, modifier = Modifier.size(22.dp))
+        Spacer(Modifier.width(10.dp))
+        Text("Live now", color = LiveInk, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.width(6.dp))
+        Text("· $count public live${if (count == 1) "" else "s"}", color = LiveSub, fontSize = 14.sp, modifier = Modifier.weight(1f))
+        Text("See all", color = LiveBlue, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+/** Every public live on right now, anyone's: watch one. */
+@Composable
+internal fun LiveNowScreen(onWatch: (LiveInvite) -> Unit, onClose: () -> Unit) {
+    BackHandler(onBack = onClose)
+    val all by LiveInvites.active.collectAsState()
+    val lives = LiveInvites.publicNow(all)
+    LaunchedEffect(Unit) {
+        while (true) {
+            withContext(Dispatchers.IO) { runCatching { LiveInvites.pollPublic() } }
+            delay(3000)
+        }
+    }
+    Column(Modifier.fillMaxSize().background(Color.White)) {
+        Row(Modifier.fillMaxWidth().padding(top = 36.dp, start = 8.dp, end = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onClose) { Icon(Icons.Filled.Close, "Close", tint = LiveInk) }
+            Text("Live now", color = LiveInk, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        }
+        Text(
+            "Public lives anyone on Denvion can watch. Lives only for friends never show here.",
+            color = LiveSub, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
+        )
+        if (lives.isEmpty()) {
+            Text(
+                "No public lives right now", color = LiveSub, fontSize = 15.sp, textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth().padding(top = 60.dp),
+            )
+        }
+        LazyColumn(Modifier.weight(1f)) {
+            items(lives, key = { it.stream }) { inv ->
+                Row(
+                    Modifier.fillMaxWidth().clickable { onWatch(inv) }.padding(horizontal = 20.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(Modifier.size(44.dp).clip(CircleShape).background(if (inv.contact) Color(0xFFF0A64A) else Color(0xFF9AA7B4)), contentAlignment = Alignment.Center) {
+                        Text(inv.fromName.take(1).uppercase(), color = Color.White, fontWeight = FontWeight.Bold)
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(inv.fromName, color = LiveInk, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                        Text(
+                            listOfNotNull(
+                                inv.title.ifBlank { null },
+                                if (inv.contact) null else "not in your contacts",
+                                if (inv.viewers >= 0) "${inv.viewers} watching" else null,
+                            ).joinToString(" · ").ifBlank { "Live" },
+                            color = LiveSub, fontSize = 12.sp, maxLines = 1,
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        "Watch", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.clip(RoundedCornerShape(16.dp)).background(LiveRed).padding(horizontal = 14.dp, vertical = 6.dp),
+                    )
+                }
+            }
         }
     }
 }
@@ -470,7 +601,7 @@ internal fun LiveHostScreen(
                 IconButton(onClick = onMinimize, modifier = Modifier.padding(end = 4.dp).size(40.dp).clip(CircleShape).background(Scrim)) {
                     Icon(Icons.Filled.KeyboardArrowDown, "Shrink", tint = Color.White, modifier = Modifier.size(28.dp))
                 }
-                LivePill(if (ending) "ENDING" else "LIVE")
+                LivePill(if (ending) "ENDING" else if (session.mode == LiveMode.PUBLIC) "LIVE · PUBLIC" else "LIVE")
                 Spacer(Modifier.width(8.dp))
                 Text(clock(elapsed), color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.clip(RoundedCornerShape(6.dp)).background(Scrim).padding(horizontal = 8.dp, vertical = 3.dp))
@@ -502,8 +633,10 @@ internal fun LiveHostScreen(
             Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(bottom = 28.dp)) {
                 LiveChatList(chat, onTap = { m -> audience.firstOrNull { it.identityPub == m.from }?.let { removing = it } })
                 Spacer(Modifier.height(10.dp))
+                // the squad I picked; for a contacts or public live, whoever is watching now
+                val chips = if (session.mode == LiveMode.PICK) audience else audience.filter { it.identityPub in watching }
                 LazyRow(contentPadding = PaddingValues(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(audience) { f ->
+                    items(chips, key = { it.identityPub }) { f ->
                         val here = f.identityPub in watching
                         Row(
                             Modifier.clip(RoundedCornerShape(18.dp)).background(Scrim).clickable { removing = f }
@@ -514,7 +647,7 @@ internal fun LiveHostScreen(
                             Spacer(Modifier.width(6.dp))
                             Text(f.name, color = Color.White, fontSize = 13.sp)
                             Spacer(Modifier.width(6.dp))
-                            Icon(Icons.Filled.Close, "Remove ${f.name}", tint = Color(0xCCFFFFFF), modifier = Modifier.size(14.dp))
+                            Icon(Icons.Filled.Close, "${if (session.mode == LiveMode.PUBLIC) "Block" else "Remove"} ${f.name}", tint = Color(0xCCFFFFFF), modifier = Modifier.size(14.dp))
                         }
                     }
                 }
@@ -537,18 +670,30 @@ internal fun LiveHostScreen(
     }
 
     removing?.let { f ->
+        val public = session.mode == LiveMode.PUBLIC
         AlertDialog(
             onDismissRequest = { removing = null },
-            title = { Text("Remove ${f.name}?") },
-            text = { Text("They're locked out of this live right away: the key changes and their phone can't open anything after this.") },
-            confirmButton = { TextButton(onClick = { session.remove(f); removing = null }) { Text("Remove", color = LiveRed) } },
+            title = { Text(if (public) "Block ${f.name}?" else "Remove ${f.name}?") },
+            text = {
+                Text(
+                    if (public) "Their messages stop showing and they leave the list. This live is public, so it can't be locked " +
+                        "against one person: end it if you need them gone."
+                    else "They're locked out of this live right away: the key changes and their phone can't open anything after this.",
+                )
+            },
+            confirmButton = { TextButton(onClick = { session.remove(f); removing = null }) { Text(if (public) "Block" else "Remove", color = LiveRed) } },
             dismissButton = { TextButton(onClick = { removing = null }) { Text("Cancel") } },
         )
     }
     if (confirmEnd) AlertDialog(
         onDismissRequest = { confirmEnd = false },
         title = { Text("End your live?") },
-        text = { Text("Your squad gets a message with its fingerprint, recorded on the WCAHT chain as proof.") },
+        text = {
+            Text(
+                if (session.mode == LiveMode.PICK) "Your squad gets a message with its fingerprint, recorded on the WCAHT chain as proof."
+                else "Contacts who watched get a message with its fingerprint, recorded on the WCAHT chain as proof.",
+            )
+        },
         confirmButton = { TextButton(onClick = { confirmEnd = false; end() }) { Text("End live", color = LiveRed) } },
         dismissButton = { TextButton(onClick = { confirmEnd = false }) { Text("Keep going") } },
     )
@@ -631,7 +776,13 @@ internal fun LiveWatchScreen(
                     }
                     LivePill(if (state == WatchState.LIVE || state == WatchState.CONNECTING) "LIVE" else "ENDED")
                     Spacer(Modifier.width(8.dp))
-                    Text(inv.fromName, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                    Column(Modifier.weight(1f)) {
+                        Text(inv.fromName, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                        if (inv.public) Text(
+                            if (inv.contact) "Public live" else "Public live · not in your contacts",
+                            color = Color(0xCCFFFFFF), fontSize = 11.sp, maxLines = 1,
+                        )
+                    }
                     IconButton(onClick = onClose, modifier = Modifier.size(40.dp).clip(CircleShape).background(Scrim)) {
                         Icon(Icons.Filled.Close, "Close", tint = Color.White, modifier = Modifier.size(24.dp))
                     }

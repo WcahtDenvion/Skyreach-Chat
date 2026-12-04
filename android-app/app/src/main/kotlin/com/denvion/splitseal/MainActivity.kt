@@ -1175,7 +1175,16 @@ private fun App(proto: String) {
     /** Picking the squad for a new live (identity pubs ticked to start with), or null. */
     var liveSetup by remember { mutableStateOf<Set<String>?>(null) }
     var watchingLive by remember { mutableStateOf<LiveInvite?>(null) }
+    /** The "Live now" list of public lives is open. */
+    var showLiveNow by remember { mutableStateOf(false) }
     val hosting by LiveHost.current.collectAsState()
+    // Public lives (anyone's, listed on the relays): checked every few seconds while the app is open.
+    LaunchedEffect(Unit) {
+        while (true) {
+            withContext(Dispatchers.IO) { runCatching { LiveInvites.pollPublic() } }
+            delay(6000)
+        }
+    }
     /** The live (mine or one I watch) fills the screen, or floats small over the app. */
     var liveFull by remember { mutableStateOf(true) }
     // One live at a time on this phone: while I stream, Watch does nothing; Go live opens mine.
@@ -1379,12 +1388,13 @@ private fun App(proto: String) {
                     friends = LiveMe.friends,
                     preselected = setup,
                     onCancel = { liveSetup = null },
-                ) { squad, title ->
+                ) { squad, title, mode ->
                     liveSetup = null
                     watchingLive = null
                     liveFull = true
-                    LiveHost.current.value = LiveSession(ctx, squad, title)
+                    LiveHost.current.value = LiveSession(ctx, squad, title, mode)
                 }
+                showLiveNow -> LiveNowScreen(onWatch = startWatching, onClose = { showLiveNow = false })
                 chat != null -> ConversationScreen(
                     chat,
                     myDeviceSeed = identity.optString("device_seed"),
@@ -1473,6 +1483,7 @@ private fun App(proto: String) {
                     onTab = { tab = it },
                     onGoLive = { goLive(emptySet()) },
                     onWatchLive = startWatching,
+                    onLiveNow = { showLiveNow = true },
                 )
             }
         }
@@ -1530,6 +1541,7 @@ private fun ChatListScreen(
     onTab: (Int) -> Unit,
     onGoLive: () -> Unit = {},
     onWatchLive: (LiveInvite) -> Unit = {},
+    onLiveNow: () -> Unit = {},
 ) {
     SystemBars(Blue, darkIcons = false)
     var pendingDelete by remember { mutableStateOf<Chat?>(null) }
@@ -1581,6 +1593,8 @@ private fun ChatListScreen(
         }
         // friends live right now, and you're invited
         for (inv in LiveInvites.current(lives)) LiveBanner(inv) { onWatchLive(inv) }
+        // public lives anyone can watch, mine excepted
+        LiveInvites.publicNow(lives).size.let { n -> if (n > 0) LiveNowRow(n, onLiveNow) }
         if (searching) {
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),

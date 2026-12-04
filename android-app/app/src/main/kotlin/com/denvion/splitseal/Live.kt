@@ -38,8 +38,32 @@ import java.util.concurrent.atomic.AtomicBoolean
 // not removed) and puts it into the next segment as a chat frame, so everyone sees it with the
 // picture it was said over, and the live's fingerprint covers it. Viewers check each message's
 // own signature as well. Someone removed can't read what is said after, and can't say anything.
+//
+// Who a live is for (LiveMode): friends you pick, all your contacts, or anyone on Denvion. A
+// public live is the same stream, but its key goes into a card signed by the streamer on the
+// relays' /lives list (seal-core public_live.rs), so anyone with the app can find and watch it,
+// and contacts still get the usual invite. Not secret, but still signed: nobody can fake what
+// was shown or said, or post a card for someone else's live. Remove becomes block there: their
+// messages stop and they leave the list, but a public live can't be locked to them.
 
 private const val TAG = "Live"
+
+/** Who a live is for. `wire` travels in the live's meta. */
+internal enum class LiveMode(val wire: String) {
+    PUBLIC("public"),
+    CONTACTS("contacts"),
+    PICK("private");
+
+    companion object {
+        fun of(s: String): LiveMode = values().firstOrNull { it.wire == s } ?: PICK
+    }
+}
+
+/** A public live's card is repeated this often; one not seen for [CARD_GONE_MS] is over. */
+private const val CARD_EVERY_MS = 10_000L
+private const val CARD_GONE_MS = 45_000L
+/** Viewers from outside my contacts that one public live keeps track of. */
+private const val MAX_STRANGERS = 500
 
 /** A contact who can be invited to (or stream) a live. */
 internal data class LiveFriend(val name: String, val identityPub: String, val devicePub: String)
@@ -110,15 +134,26 @@ internal class LiveInvite(
     val fromDevicePub: String,
     val title: String,
     val started: Long,
+    /** Listed on the relays for anyone (its key came from the card, or could have). */
+    val public: Boolean = false,
+    /** The streamer is one of my contacts. */
+    val contact: Boolean = true,
 ) {
     val keys = ConcurrentHashMap<Int, String>()
     @Volatile var ended = false
     /** The streamer removed me from this live (their signed notice said so). */
     @Volatile var removed = false
+    /** A key came in an invite to me (not only from the public card). */
+    @Volatile var invited = false
+    /** When (SystemClock) the public card was last seen on a relay, and the viewer count on it. */
+    @Volatile var cardAt = 0L
+    @Volatile var viewers = -1
 
     fun keysJson(): String = JSONObject().apply { for ((e, k) in keys) put(e.toString(), k) }.toString()
 
-    val fresh: Boolean get() = !ended && System.currentTimeMillis() / 1000 - started < INVITE_MAX_AGE_S
+    val fresh: Boolean
+        get() = !ended && System.currentTimeMillis() / 1000 - started < INVITE_MAX_AGE_S &&
+            (invited || SystemClock.elapsedRealtime() - cardAt < CARD_GONE_MS)
 }
 
 internal object LiveInvites {
@@ -146,7 +181,9 @@ internal object LiveInvites {
         val started = meta.optLong("started", a.optLong("ts"))
         if (System.currentTimeMillis() / 1000 - started > INVITE_MAX_AGE_S) return
         val inv = active.value[stream]
-            ?: LiveInvite(stream, from, friend.name, friend.devicePub, meta.optString("title"), started)
+            ?: LiveInvite(stream, from, friend.name, friend.devicePub, meta.optString("title"), started,
+                public = meta.optString("mode") == LiveMode.PUBLIC.wire)
+        inv.invited = true
         val key = a.optString("key")
         if (key.isNotEmpty()) inv.keys[a.optInt("epoch")] = key
         if (meta.optBoolean("ended") || stream in over) inv.ended = true
@@ -175,12 +212,65 @@ internal object LiveInvites {
         active.update { it - stream }
     }
 
-    /** The live this contact is running right now, if I'm invited. */
+    /** The live this contact is running right now, if I'm invited or it is public. */
     fun liveFrom(identityPub: String, all: Map<String, LiveInvite> = active.value): LiveInvite? =
-        all.values.filter { it.from == identityPub && it.fresh }.maxByOrNull { it.started }
+        all.values.filter { it.from == identityPub && it.contact && it.fresh }.maxByOrNull { it.started }
 
+    /** My contacts' lives I can watch now (the banners): invited, or public. */
     fun current(all: Map<String, LiveInvite> = active.value): List<LiveInvite> =
-        all.values.filter { it.fresh }.sortedByDescending { it.started }
+        all.values.filter { it.fresh && it.contact }.sortedByDescending { it.started }
+
+    /** Public lives anyone can watch now ("Live now"): contacts first, then the most watched. */
+    fun publicNow(all: Map<String, LiveInvite> = active.value): List<LiveInvite> =
+        all.values.filter { it.public && it.fresh }
+            .sortedWith(compareByDescending<LiveInvite> { it.contact }.thenByDescending { it.viewers }.thenByDescending { it.started })
+
+    /**
+     * Read the public lives on the relays (GET /lives: the nearest relay, the next if it fails).
+     * Every card is checked (signed by its streamer) before it is shown. Blocking: IO thread.
+     */
+    fun pollPublic() {
+        if (LiveMe.identityPub.isBlank()) return
+        var body: String? = null
+        for (r in Pieces.relays()) {
+            body = httpGet("$r/lives")
+            if (body != null) break
+        }
+        val cards = runCatching { JSONObject(body ?: return).optJSONArray("lives") }.getOrNull() ?: return
+        val now = active.value.toMutableMap()
+        for (i in 0 until cards.length()) {
+            val inv = considerCard(cards.optJSONObject(i) ?: continue, now) ?: continue
+            now[inv.stream] = inv
+        }
+        active.value = now
+    }
+
+    /** One card from /lives: the live it describes (new or updated), or null. */
+    private fun considerCard(card: JSONObject, all: Map<String, LiveInvite>): LiveInvite? {
+        val c = runCatching { JSONObject(SealCore.liveCheckPublic(card.toString())) }.getOrNull() ?: return null
+        if (!c.optBoolean("ok")) return null
+        val from = c.optString("from")
+        val stream = c.optString("stream")
+        if (from == LiveMe.identityPub || stream in over) return null // mine, or one I saw end
+        if (kotlin.math.abs(System.currentTimeMillis() / 1000 - c.optLong("ts")) > 90) return null // a stale card
+        val meta = runCatching { JSONObject(c.optString("meta")) }.getOrDefault(JSONObject())
+        val friend = LiveMe.friends.firstOrNull { it.identityPub == from }
+        val known = all[stream]
+        if (known != null && known.from != from) return null
+        val inv = known ?: LiveInvite(
+            stream, from,
+            // a stranger names themselves: the screens say they are not a contact
+            friend?.name ?: meta.optString("name").trim().take(32).ifBlank { "Someone" },
+            c.optString("device"), meta.optString("title").take(60), meta.optLong("started", c.optLong("ts")),
+            public = true, contact = friend != null,
+        )
+        c.optString("key").takeIf { it.isNotEmpty() }?.let { inv.keys[c.optInt("epoch")] = it }
+        inv.viewers = meta.optInt("watching", -1)
+        inv.cardAt = SystemClock.elapsedRealtime()
+        if (c.optBoolean("ended")) inv.ended = true
+        if (known == null && !inv.ended) Log.i(TAG, "public live from ${inv.fromName}${if (friend == null) " (not a contact)" else ""}: stream ${stream.take(12)}")
+        return inv
+    }
 
     /** Read my mailbox now (a new key may be on its way after someone was removed). */
     suspend fun refresh() {
@@ -231,7 +321,7 @@ internal data class LiveChat(
 
 internal class LiveSummary(val seconds: Long, val segments: Long, val fingerprint: String, val audience: List<LiveFriend>)
 
-internal class LiveSession(ctx: Context, audience: List<LiveFriend>, val title: String) {
+internal class LiveSession(ctx: Context, audience: List<LiveFriend>, val title: String, val mode: LiveMode = LiveMode.PICK) {
     val stream: String
     private val token: String
     private val keys = ConcurrentHashMap<Int, String>()
@@ -253,6 +343,10 @@ internal class LiveSession(ctx: Context, audience: List<LiveFriend>, val title: 
     val chat = MutableStateFlow<List<LiveChat>>(emptyList())
     private val notesSeen: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val chatIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    /** Everyone who watched at some point: in a contacts or public live, the end summary goes to them. */
+    private val everWatched: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private var cardsPosted = 0
+    @Volatile private var cardThread: Thread? = null
 
     private val dir = File(ctx.cacheDir, "live-out").apply { mkdirs() }
     private val queue = LinkedBlockingDeque<ByteArray>()
@@ -273,8 +367,8 @@ internal class LiveSession(ctx: Context, audience: List<LiveFriend>, val title: 
     }
 
     private fun meta(ended: Boolean = false, extra: JSONObject.() -> Unit = {}): String =
-        JSONObject().put("title", title).put("name", LiveMe.name).put("started", startedAt / 1000)
-            .put("seg_ms", LIVE_SEG_MS).put("part", LIVE_PART_SEGMENTS)
+        JSONObject().put("title", title).put("name", LiveMe.name.take(48)).put("started", startedAt / 1000)
+            .put("seg_ms", LIVE_SEG_MS).put("part", LIVE_PART_SEGMENTS).put("mode", mode.wire)
             .apply { if (ended) put("ended", true) }.apply(extra).toString()
 
     /** Signed invites (with the key of `ep`) or plain notices (empty key) to these friends. */
@@ -312,7 +406,51 @@ internal class LiveSession(ctx: Context, audience: List<LiveFriend>, val title: 
         Thread({ makeList(0) }, "live-list").start() // ready before the first segment is
         uploader.start()
         Thread({ notify(audience.value, 0, keys[0]!!, meta()) }, "live-invite").start()
-        Log.i(TAG, "live ${stream.take(12)} started for ${audience.value.joinToString { it.name }}")
+        if (mode == LiveMode.PUBLIC) cardThread = Thread({ postCards() }, "live-card").apply { start() }
+        Log.i(TAG, "live ${stream.take(12)} (${mode.wire}) started for ${if (mode == LiveMode.PUBLIC) "anyone on Denvion, invites to " else ""}${audience.value.joinToString { it.name }}")
+    }
+
+    /** A public live: its signed card on every relay, repeated (with the viewer count) until the end. */
+    private fun postCards() {
+        while (running.get()) {
+            postCard(ended = false)
+            var waited = 0L
+            while (running.get() && waited < CARD_EVERY_MS) {
+                runCatching { Thread.sleep(250) }
+                waited += 250
+            }
+        }
+    }
+
+    private fun postCard(ended: Boolean) {
+        val meta = meta(ended) { put("watching", watching.value.size) }
+        val made = runCatching {
+            JSONObject(SealCore.livePublicCard(LiveMe.identitySeed, stream, LiveMe.devicePub, 0, if (ended) "" else keys[0]!!, ended, meta))
+        }.getOrNull() ?: return
+        if (!made.optBoolean("ok")) {
+            Log.w(TAG, "public card not made: ${made.optString("reason")}")
+            return
+        }
+        val body = made.getJSONObject("card").toString()
+        val ok = Server.relays.count { httpPost("$it/lives", body) == 200 }
+        if (cardsPosted++ == 0 || ended || ok == 0) Log.i(TAG, "public card${if (ended) " (ended)" else ""} on $ok of ${Server.relays.size} relays")
+    }
+
+    /** Someone outside my contacts, in a public live: known by their key, named as they say. */
+    private fun stranger(from: String, name: String): LiveFriend? {
+        if (mode != LiveMode.PUBLIC || from in removed.value) return null
+        val given = name.trim().take(32)
+        audience.value.firstOrNull { it.identityPub == from }?.let { known ->
+            // Known so far as "Viewer ab12" (from a watching note): now they said who they are.
+            if (known.devicePub.isNotBlank() || given.isEmpty() || known.name == given) return known
+            val named = known.copy(name = given)
+            audience.update { list -> list.map { if (it.identityPub == from) named else it } }
+            return named
+        }
+        if (audience.value.size >= MAX_STRANGERS + LiveMe.friends.size) return null
+        val f = LiveFriend(given.ifBlank { "Viewer ${from.take(4)}" }, from, "")
+        audience.update { it + f }
+        return f
     }
 
     private fun enqueue(seg: ByteArray) {
@@ -409,7 +547,8 @@ internal class LiveSession(ctx: Context, audience: List<LiveFriend>, val title: 
             return
         }
         val from = o.optString("from")
-        val friend = audience.value.firstOrNull { it.identityPub == from }
+        val friend = if (mode == LiveMode.PUBLIC) stranger(from, o.optString("name")) ?: audience.value.firstOrNull { it.identityPub == from }
+        else audience.value.firstOrNull { it.identityPub == from }
         if (friend == null || from in removed.value) {
             Log.i(TAG, "message from someone not in the squad: dropped")
             return
@@ -440,9 +579,11 @@ internal class LiveSession(ctx: Context, audience: List<LiveFriend>, val title: 
 
     fun onWatchNote(seal: String, from: String): Boolean {
         if (seal != watchId) return false
-        if (from in removed.value || audience.value.none { it.identityPub == from }) return true
+        if (from in removed.value) return true
+        if (audience.value.none { it.identityPub == from } && stranger(from, "") == null) return true
         val isNew = from !in watching.value
         watching.update { it + (from to SystemClock.elapsedRealtime()) }
+        everWatched.add(from)
         if (isNew) {
             Log.i(TAG, "${audience.value.firstOrNull { it.identityPub == from }?.name} is watching")
             encoder.requestKeyFrame() // their picture starts now, not at the next scheduled key frame
@@ -458,6 +599,13 @@ internal class LiveSession(ctx: Context, audience: List<LiveFriend>, val title: 
         removed.update { it + f.identityPub }
         audience.update { list -> list.filter { it.identityPub != f.identityPub } }
         watching.update { it - f.identityPub }
+        if (mode == LiveMode.PUBLIC) {
+            // The key is on the public card: a new one would be there too. Block instead: their
+            // messages and "watching" notes are dropped, and a contact's app is told to stop.
+            if (f.devicePub.isNotBlank()) Thread({ notify(listOf(f), epoch, "", meta(ended = true) { put("removed", true) }) }, "live-remove").start()
+            Log.i(TAG, "blocked ${f.name} on this public live")
+            return
+        }
         Thread({
             val key = JSONObject(SealCore.liveKey()).getString("key")
             val ep = epoch + 1
@@ -481,8 +629,14 @@ internal class LiveSession(ctx: Context, audience: List<LiveFriend>, val title: 
         val lastPart = (parts - 1).coerceAtLeast(0)
         val done = JSONObject().put("token", token).put("done", true).toString()
         for (r in Server.relays) httpPost("$r/pending/${liveIds(stream, lastPart).getString("part_id")}", done)
-        val friends = audience.value
+        val friends = audience.value.filter { it.devicePub.isNotBlank() }
         notify(friends, epoch, "", meta(ended = true) { put("segments", n); put("fingerprint", prev) })
+        if (mode == LiveMode.PUBLIC) {
+            runCatching { cardThread?.join(9000) } // its last card must not land after the end card
+            postCard(ended = true)
+        }
+        // The fingerprint message: to the squad I picked; for a contacts or public live, to the contacts who watched.
+        val summaryTo = if (mode == LiveMode.PICK) friends else friends.filter { it.identityPub in everWatched }
         // Live means live: a minute later the pieces are deleted from the relays (viewers a few
         // seconds behind still get the end). Parts whose list expires first go with it anyway.
         val cancel = JSONObject().put("token", token).put("cancel", true).toString()
@@ -494,7 +648,7 @@ internal class LiveSession(ctx: Context, audience: List<LiveFriend>, val title: 
         }, "live-wipe").start()
         listWriters.values.forEach { it.shutdown() }
         Log.i(TAG, "live ${stream.take(12)} ended after ${seconds}s, $n segments, fingerprint ${prev.take(16)}")
-        return LiveSummary(seconds, n, prev, friends)
+        return LiveSummary(seconds, n, prev, summaryTo)
     }
 }
 
