@@ -452,6 +452,12 @@ phone everything, even if the "created the group" message is still on its way.
   (`GROUP_MAX_MEMBERS`). A shared group key ("sender keys") would make big groups cheap.
 - An app without groups shows a group message as raw text: everyone in a group needs this
   version.
+- **Left or removed:** the message box and Go live give way to "You can't send messages to this
+  group because you're no longer a member." The always-on poll runs whenever the chat itself is
+  not on screen (also under group info / picking members), so the info page stays current.
+- **Tested 2026-12-05, Android, two phones:** create, text and photo from the admin; text and a
+  30 s 1080p video from a member (about 36 s from Send to shown); remove, add back and leave on
+  both sides; a file from the admin. iOS not compiled yet.
 
 ### Configurable backend in the app
 Both apps default their server host to **N6** (`51.79.176.134`) — nothing to set up to use the
