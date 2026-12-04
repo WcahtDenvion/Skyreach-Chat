@@ -489,6 +489,8 @@ struct LiveHostView: View {
     @State private var muted = false
     @State private var confirmEnd = false
     @State private var removing: LiveFriend?
+    @State private var lettingBack: LiveFriend?
+    @ObservedObject private var bans = LiveBans.shared
     @State private var ending = false
     @State private var cameraOk = true
     @State private var cameras = -1
@@ -588,8 +590,30 @@ struct LiveHostView: View {
             Button("Cancel", role: .cancel) { removing = nil }
         } message: {
             Text(isPublic
-                ? "Kick out: their app closes this live and their messages stop; they can watch your next one. Ban: this live and every one after it, until you unban them (Go live → Banned). A public live isn't encrypted for one person: Denvion's app keeps them out, but a modified one could still watch."
-                : "Kick out: locked out of this live right away (the key changes); they can watch your next one. Ban: this live and every one after it, until you unban them (Go live → Banned).")
+                ? "Kick out: their app closes this live and their messages stop; they can watch your next one. Ban: this live and every one after it, until you lift it (Go live → Banned). A public live isn't encrypted for one person: Denvion's app keeps them out, but a modified one could still watch. Changed your mind? Tap their name at the bottom of your live to let them back in."
+                : "Kick out: locked out of this live right away (the key changes); they can watch your next one. Ban: this live and every one after it, until you lift it (Go live → Banned). Changed your mind? Tap their name at the bottom of your live to let them back in.")
+        }
+        // Tap someone I put out: let them back in (a ban is lifted too).
+        .alert("Let \(lettingBack?.name ?? "them") back in?", isPresented: Binding(get: { lettingBack != nil }, set: { if !$0 { lettingBack = nil } })) {
+            Button("Cancel", role: .cancel) { lettingBack = nil }
+            Button("Let back in") {
+                if let f = lettingBack { session.letBackIn(f) }
+                lettingBack = nil
+            }
+        } message: {
+            Text(letBackText)
+        }
+    }
+
+    private func isBanned(_ f: LiveFriend) -> Bool { bans.list.contains { $0.identityPub == f.identityPub } }
+
+    private var letBackText: String {
+        guard let f = lettingBack else { return "" }
+        switch (isBanned(f), isPublic) {
+        case (true, true): return "This lifts the ban: they can watch this live again, and your next ones."
+        case (true, false): return "This lifts the ban: this live shows on their phone again, and they're invited to your next ones."
+        case (false, true): return "They can watch this live again."
+        case (false, false): return "This live shows on their phone again, with the key in use now."
         }
     }
 
@@ -631,7 +655,8 @@ struct LiveHostView: View {
             }
             Spacer()
 
-            // bottom: chat (tap a message to kick out or ban who wrote it), the squad, then say / mute / flip
+            // bottom: chat (tap a message to kick out or ban who wrote it), the squad and who I
+            // put out (tap to let them back in), then say / mute / flip
             LiveChatList(items: session.chat) { m in
                 if let f = session.audience.first(where: { $0.identityPub == m.from }) { removing = f }
             }
@@ -648,6 +673,17 @@ struct LiveHostView: View {
                             .background(liveScrim).clipShape(Capsule())
                         }
                         .accessibilityLabel("Kick out or ban \(f.name)")
+                    }
+                    ForEach(session.outHere, id: \.identityPub) { f in
+                        Button(action: { lettingBack = f }) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "nosign").font(.system(size: 12, weight: .semibold)).foregroundColor(.white)
+                                Text("\(f.name) · \(isBanned(f) ? "banned" : "out")").font(.system(size: 13)).foregroundColor(.white)
+                            }
+                            .padding(.leading, 9).padding(.trailing, 12).padding(.vertical, 6)
+                            .background(Color(red: 0.70, green: 0.15, blue: 0.12).opacity(0.6)).clipShape(Capsule())
+                        }
+                        .accessibilityLabel("Let \(f.name) back in")
                     }
                 }
                 .padding(.horizontal, 12)

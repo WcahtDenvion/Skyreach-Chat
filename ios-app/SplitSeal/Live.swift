@@ -41,6 +41,11 @@ import Security
 // same, and for every later live too until lifted (LiveBans, on the streamer's phone): no invite,
 // no key, and on the out list of public lives.
 //
+// Let back in (during the live; lifts a ban too): off the out list, and a signed notice ("back",
+// with the current key) puts the live on their phone again. Someone in a public live who isn't
+// my contact can't be sent a notice: the public card lists them under "back" instead. Kick and
+// let-back-in notices carry the time they were sent ("at"), so the newest wins in any order.
+//
 // Leaving the app: the camera stops (iOS allows no camera in the background), but the live goes
 // on with my voice, chat and who's watching (audio background mode) and the picture comes back
 // when I do. Viewers keep the last picture meanwhile.
@@ -57,6 +62,8 @@ enum LiveMode: String {
 
 /// A public live's card is repeated this often; one not seen for CARD_GONE_S is over.
 private let CARD_EVERY_S: TimeInterval = 10
+/// Room in a public card for the app's meta (seal-core public_live.rs MAX_META).
+private let CARD_META_MAX = 600
 private let CARD_GONE_S: TimeInterval = 45
 /// Viewers from outside my contacts that one public live keeps track of.
 private let MAX_STRANGERS = 500
@@ -388,6 +395,22 @@ final class LiveInvite: Identifiable, @unchecked Sendable {
     private var handled = Set<String>()
     /// Lives found over by watching them (ended, or I was removed): no banner for them again.
     private var over = Set<String>()
+    /// Public lives that turned me away: their card may later say I'm let back in.
+    private var outOf = Set<String>()
+    /// Per live: when (the streamer's clock, ms) the newest kick-out or let-back-in I acted on was sent.
+    private var turnAt: [String: Int64] = [:]
+
+    /// A kick-out or let-back-in notice: true if it is the newest one so far for this live.
+    private func newestTurn(_ stream: String, _ meta: [String: Any]) -> Bool {
+        let at = (meta["at"] as? NSNumber)?.int64Value ?? 0
+        if at == 0 { return true } // from a build that doesn't say when
+        if let before = turnAt[stream], at < before { return false }
+        turnAt[stream] = at
+        return true
+    }
+
+    /// A public live's out list named me (watching it): its card may let me back in later.
+    func turnedAway(_ stream: String) { outOf.insert(stream) }
 
     /// A mailbox item with a "live" invite or notice. Only contacts' invites count.
     func consider(_ item: [String: Any]) {
@@ -410,18 +433,33 @@ final class LiveInvite: Identifiable, @unchecked Sendable {
         let ts = (a["ts"] as? NSNumber)?.int64Value ?? 0
         let started = (meta["started"] as? NSNumber)?.int64Value ?? ts
         if Int64(Date().timeIntervalSince1970) - started > INVITE_MAX_AGE_S { return }
-        let inv = active[stream] ?? LiveInvite(stream: stream, from: from, fromName: friend.name,
-                                               fromDevicePub: friend.devicePub,
-                                               title: meta["title"] as? String ?? "", started: started,
-                                               isPublic: (meta["mode"] as? String) == LiveMode.publicLive.rawValue)
+        let removedNow = (meta["removed"] as? Bool) == true
+        let back = (meta["back"] as? Bool) == true && (meta["ended"] as? Bool) != true
+        // Kicked out and let back in quickly: the two notices may come in either order.
+        if (removedNow || back) && !newestTurn(stream, meta) {
+            print("Live: an older notice from \(friend.name) (\(back ? "let back in" : "removed")): ignored")
+            return
+        }
+        if back {
+            // Let back in: this live counts again (watching it had marked it over), as a new invite.
+            over.remove(stream)
+            outOf.remove(stream)
+        }
+        let known = active[stream].flatMap { back && ($0.removed || $0.ended) ? nil : $0 }
+        let inv = known ?? LiveInvite(stream: stream, from: from, fromName: friend.name,
+                                      fromDevicePub: friend.devicePub,
+                                      title: meta["title"] as? String ?? "", started: started,
+                                      isPublic: (meta["mode"] as? String) == LiveMode.publicLive.rawValue)
         inv.invited = true
         let epoch = (a["epoch"] as? NSNumber)?.intValue ?? 0
         if let key = a["key"] as? String, !key.isEmpty { inv.setKey(epoch, key) }
         if (meta["ended"] as? Bool) == true || over.contains(stream) { inv.ended = true }
-        if (meta["removed"] as? Bool) == true {
+        if removedNow {
             inv.removed = true
             inv.ended = true
+            if inv.isPublic { outOf.insert(stream) }
         }
+        if back { print("Live: \(friend.name) let me back into their live") }
         // One live at a time per person: their newer live ends any older one here, even if
         // that one's end notice never reached me (their app closed, or I was removed from it).
         if active.values.contains(where: { $0.from == from && $0.stream != stream && $0.started > started }) { inv.ended = true }
@@ -435,12 +473,13 @@ final class LiveInvite: Identifiable, @unchecked Sendable {
         active = next
     }
 
-    func markOver(_ stream: String) {
-        over.insert(stream)
-        guard let inv = active[stream] else { return }
+    /// Watching this live found it over for me. Not if I've been let back in since (a newer invite took its place).
+    func markOver(_ inv: LiveInvite) {
         inv.ended = true
+        if let now = active[inv.stream], now !== inv { return }
+        over.insert(inv.stream)
         var next = active
-        next[stream] = nil
+        next[inv.stream] = nil
         active = next
     }
 
@@ -485,13 +524,23 @@ final class LiveInvite: Identifiable, @unchecked Sendable {
         let me = LiveMe.current
         let from = c["from"] as? String ?? ""
         let stream = c["stream"] as? String ?? ""
-        if from == me.identityPub || stream.isEmpty || over.contains(stream) { return nil } // mine, or one I saw end
+        if from == me.identityPub || stream.isEmpty { return nil } // mine
         let ts = (c["ts"] as? NSNumber)?.int64Value ?? 0
         if abs(Int64(Date().timeIntervalSince1970) - ts) > 90 { return nil } // a stale card
         let meta = lvParse(c["meta"] as? String ?? "") ?? [:]
+        let letBack = over.contains(stream)
+        if letBack {
+            // One I saw end, or one that turned me away: unless its streamer has let me back in
+            // since (their signed card lists me, how someone who isn't their contact hears it).
+            let back = meta["back"] as? [String] ?? []
+            if (c["ended"] as? Bool) == true || !outOf.contains(stream) || !back.contains(liveOutId(me.identityPub)) { return nil }
+            over.remove(stream)
+            outOf.remove(stream)
+            print("Live: let back into a public live: stream \(stream.prefix(12))")
+        }
         let friend = me.friends.first { $0.identityPub == from }
-        let known = all[stream]
-        if let known, known.from != from { return nil }
+        if let k = all[stream], k.from != from { return nil }
+        let known = letBack ? nil : all[stream] // let back in: a new invite, not the one that turned me away
         let given = (meta["name"] as? String ?? "").trimmingCharacters(in: .whitespaces)
         let inv = known ?? LiveInvite(
             stream: stream, from: from,
@@ -563,6 +612,14 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
     private var removedSet = Set<String>()
     /// The same people, oldest first (the out list keeps the newest 100). Under `lock`.
     private var removedOrder: [String] = []
+    /// Kicked out or banned during this live, newest last: the live's screen shows them, to let back in. Main thread.
+    @Published private(set) var outHere: [LiveFriend] = []
+    /// Let back in during this live and not kicked out again since, newest last: a public card lists them. Under `lock`.
+    private var letBack: [String] = []
+    /// Post the public card now, not at its next turn (someone was just let back in or kicked out). Under `lock`.
+    private var cardNow = false
+    /// Key changes and kick / let-back-in notices, one at a time in the order I made them.
+    private let turns = DispatchQueue(label: "denvion.live.turns")
     private var notesSeen = Set<String>()
     private var chatIds = Set<String>()
     /// Everyone who watched at some point: in a contacts or public live, the end summary goes to them.
@@ -688,9 +745,22 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
     private func postCards() {
         defer { cardDone.signal() }
         while lock.withLock({ running }) {
+            lock.withLock { cardNow = false }
             postCard(ended: false)
             let until = Date().addingTimeInterval(CARD_EVERY_S)
-            while lock.withLock({ running }) && Date() < until { Thread.sleep(forTimeInterval: 0.25) }
+            while lock.withLock({ running && !cardNow }) && Date() < until { Thread.sleep(forTimeInterval: 0.25) }
+        }
+    }
+
+    /// The card's meta, with as many of the newest people let back in as fit.
+    private func cardMeta(ended: Bool, watching count: Int) -> String {
+        var back: [String] = ended ? [] : lock.withLock { letBack.reversed().map(liveOutId) }
+        while true {
+            var extra: [String: Any] = ["watching": count]
+            if !back.isEmpty { extra["back"] = back }
+            let m = meta(ended: ended, extra: extra)
+            if back.isEmpty || m.utf8.count <= CARD_META_MAX { return m }
+            back.removeLast()
         }
     }
 
@@ -699,7 +769,7 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
         let me = LiveMe.current
         let key = ended ? "" : lock.withLock { keys[0] ?? "" }
         guard let made = lvParse(SealCore.livePublicCard(me.identitySeed, stream, me.devicePub, 0, key, ended,
-                                                         meta(ended: ended, extra: ["watching": count]))) else { return }
+                                                         cardMeta(ended: ended, watching: count))) else { return }
         guard (made["ok"] as? Bool) == true, let card = made["card"], let body = lvString(card) else {
             print("Live: public card not made: \(made["reason"] as? String ?? "")")
             return
@@ -967,12 +1037,17 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
     /// segments switch to it, and the kicked phone keeps nothing that opens them, and is told.
     /// Public: they go on the signed out list in every segment, so their app closes the live.
     @MainActor func kick(_ f: LiveFriend) {
+        let at = NSNumber(value: Int64(Date().timeIntervalSince1970 * 1000))
         lock.withLock {
             removedSet.insert(f.identityPub)
             removedOrder.removeAll { $0 == f.identityPub }
             removedOrder.append(f.identityPub)
             audienceNow.removeAll { $0.identityPub == f.identityPub }
+            letBack.removeAll { $0 == f.identityPub }
+            if mode == .publicLive { cardNow = true }
         }
+        outHere.removeAll { $0.identityPub == f.identityPub }
+        outHere.append(f)
         audience.removeAll { $0.identityPub == f.identityPub }
         watching[f.identityPub] = nil
         updateOutList()
@@ -981,14 +1056,13 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
             // "watching" notes are dropped, the out list closes it on their phone, and a
             // contact's app is told at once as well.
             if !f.devicePub.isEmpty {
-                let ep = lock.withLock { epoch }
-                let m = meta(ended: true, extra: ["removed": true])
-                Thread { [self] in notify([f], ep, "", m) }.start()
+                let m = meta(ended: true, extra: ["removed": true, "at": at])
+                turns.async { [self] in notify([f], lock.withLock { epoch }, "", m) }
             }
             print("Live: kicked \(f.name) out of this public live")
             return
         }
-        Thread { [self] in
+        turns.async { [self] in
             guard let key = lvParse(SealCore.liveKey())?["key"] as? String else { return }
             let ep = lock.withLock { () -> Int in
                 let e = epoch + 1
@@ -999,9 +1073,42 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
             lock.withLock { epoch = ep }
             encoder.requestKeyFrame()
             // Tell them too (no key in it): their phone stops at once and drops the banner.
-            notify([f], ep, "", meta(ended: true, extra: ["removed": true]))
+            notify([f], ep, "", meta(ended: true, extra: ["removed": true, "at": at]))
             print("Live: removed \(f.name): now on key \(ep)")
-        }.start()
+        }
+    }
+
+    /// Let someone I kicked out or banned back into this live (a ban is lifted too). For friends:
+    /// back on the list, with the key in use now (after any change a kick-out made). Public: off
+    /// the out list, and the card names them, for someone who isn't my contact to hear it.
+    @MainActor func letBackIn(_ f: LiveFriend) {
+        guard lock.withLock({ removedSet.contains(f.identityPub) }) else { return }
+        let at = NSNumber(value: Int64(Date().timeIntervalSince1970 * 1000))
+        LiveBans.shared.unban(f.identityPub)
+        let contact = !f.devicePub.isEmpty
+        lock.withLock {
+            removedSet.remove(f.identityPub)
+            removedOrder.removeAll { $0 == f.identityPub }
+            if mode == .publicLive {
+                letBack.removeAll { $0 == f.identityPub }
+                letBack.append(f.identityPub)
+                cardNow = true
+            }
+            if contact && !audienceNow.contains(where: { $0.identityPub == f.identityPub }) { audienceNow.append(f) }
+        }
+        outHere.removeAll { $0.identityPub == f.identityPub }
+        updateOutList()
+        // A contact is back on the list now, and told; anyone else joins it again when they watch.
+        if contact {
+            if !audience.contains(where: { $0.identityPub == f.identityPub }) { audience.append(f) }
+            turns.async { [self] in
+                let (ep, key) = lock.withLock { (epoch, keys[epoch]) }
+                guard let key else { return }
+                notify([f], ep, key, meta(extra: ["back": true, "at": at]))
+                print("Live: \(f.name) told they're back in (key \(ep))")
+            }
+        }
+        print("Live: let \(f.name) back in")
     }
 
     /// End the live: last pieces out, everyone told, pieces wiped from the relays shortly after.
@@ -1218,6 +1325,11 @@ final class LiveWatch: ObservableObject, @unchecked Sendable {
                         if lock.withLock({ stateNow }) == .connecting { setState(.live) }
                         cursor += 1
                     case let .noKey(epoch):
+                        if let newest = inv.newestKey(), newest.epoch > epoch {
+                            // An older key than any I hold (let back in just as the key changed): skip it.
+                            cursor += 1
+                            continue segments
+                        }
                         // A new key after someone was removed: it is in my mailbox, or I am the one removed.
                         if !waitForKey(epoch) {
                             setState(.removed)
@@ -1274,8 +1386,8 @@ final class LiveWatch: ObservableObject, @unchecked Sendable {
         }
         let end = lock.withLock { stateNow }
         if end == .ended || end == .removed {
-            let stream = inv.stream
-            Task { @MainActor in LiveInvites.shared.markOver(stream) }
+            let watched = inv
+            Task { @MainActor in LiveInvites.shared.markOver(watched) }
         }
     }
 
@@ -1318,6 +1430,8 @@ final class LiveWatch: ObservableObject, @unchecked Sendable {
         guard !inv.removed, let o = lvParse(String(decoding: data, as: UTF8.self)), let out = o["out"] as? [String] else { return }
         if out.contains(liveOutId(LiveMe.current.identityPub)) {
             inv.removed = true
+            let stream = inv.stream
+            Task { @MainActor in LiveInvites.shared.turnedAway(stream) }
             print("Live: \(inv.fromName) removed me from their live")
         }
     }
