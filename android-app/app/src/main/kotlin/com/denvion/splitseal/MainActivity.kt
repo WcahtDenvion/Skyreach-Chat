@@ -1230,7 +1230,8 @@ private fun App(proto: String) {
     val finishedLive by LiveHost.finished.collectAsState()
     LaunchedEffect(finishedLive) {
         val summary = finishedLive ?: return@LaunchedEffect
-        LiveHost.finished.value = null
+        // Taken once: with the app open twice (launched from two places) each copy would send it.
+        if (!LiveHost.finished.compareAndSet(summary, null)) return@LaunchedEffect
         liveFull = true
         summary.reason?.let { android.widget.Toast.makeText(ctx, "Your live ended: $it", android.widget.Toast.LENGTH_LONG).show() }
         scope.launch(Dispatchers.IO) { sendLiveSummary(store, identity, summary) }
