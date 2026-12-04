@@ -245,6 +245,21 @@ enum SealCore {
         stream.withCString { s in commentJson.withCString { c in copy(ss_live_check_comment(s, c)) } }
     }
 
+    /// My public live's card for the relays' /lives list -> {ok, card}. Key "" with ended.
+    static func livePublicCard(_ identitySeed: String, _ stream: String, _ devicePub: String, _ epoch: Int,
+                               _ key: String, _ ended: Bool, _ meta: String) -> String {
+        identitySeed.withCString { i in stream.withCString { s in devicePub.withCString { d in
+            key.withCString { k in meta.withCString { m in
+                copy(ss_live_public_card(i, s, d, UInt32(max(0, epoch)), k, ended ? 1 : 0, m))
+            } }
+        } } }
+    }
+
+    /// Check a card from /lives -> {ok, stream, from, device, epoch, key, ts, ended, meta}.
+    static func liveCheckPublic(_ card: String) -> String {
+        card.withCString { copy(ss_live_check_public($0)) }
+    }
+
     /// Copy a Rust-owned C string into a Swift String and free the original.
     private static func copy(_ ptr: UnsafeMutablePointer<CChar>?) -> String {
         guard let ptr = ptr else { return "{}" }

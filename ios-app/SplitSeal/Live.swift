@@ -28,8 +28,28 @@ import Security
 // picture it was said over, and the live's fingerprint covers it. Viewers check each message's
 // own signature as well. Someone removed can't read what is said after, and can't say anything.
 //
+// Who a live is for (LiveMode): friends you pick, all your contacts, or anyone on Denvion. A
+// public live is the same stream, but its key goes into a card signed by the streamer on the
+// relays' /lives list (seal-core public_live.rs), so anyone with the app can find and watch it,
+// and contacts still get the usual invite. Not secret, but still signed: nobody can fake what
+// was shown or said, or post a card for someone else's live. Remove becomes block there: their
+// messages stop and they leave the list, but a public live can't be locked to them.
+//
 // The streaming and watching loops run on their own threads with blocking HTTP, like the
 // Android version; anything the screens show is published on the main thread.
+
+/// Who a live is for. The raw value travels in the live's meta.
+enum LiveMode: String {
+    case publicLive = "public"
+    case contacts = "contacts"
+    case pick = "private"
+}
+
+/// A public live's card is repeated this often; one not seen for CARD_GONE_S is over.
+private let CARD_EVERY_S: TimeInterval = 10
+private let CARD_GONE_S: TimeInterval = 45
+/// Viewers from outside my contacts that one public live keeps track of.
+private let MAX_STRANGERS = 500
 
 /// A contact who can be invited to (or stream) a live.
 struct LiveFriend: Hashable {
@@ -173,20 +193,48 @@ final class LiveInvite: Identifiable, @unchecked Sendable {
     let fromDevicePub: String
     let title: String
     let started: Int64
+    /// Listed on the relays for anyone (its key came from the card, or could have).
+    let isPublic: Bool
+    /// The streamer is one of my contacts.
+    let contact: Bool
     var id: String { stream }
 
     private let lock = NSLock()
     private var keys: [Int: String] = [:]
     private var endedFlag = false
     private var removedFlag = false
+    private var invitedFlag = false
+    private var cardSeen = Date.distantPast
+    private var viewerCount = -1
 
-    init(stream: String, from: String, fromName: String, fromDevicePub: String, title: String, started: Int64) {
+    init(stream: String, from: String, fromName: String, fromDevicePub: String, title: String, started: Int64,
+         isPublic: Bool = false, contact: Bool = true) {
         self.stream = stream
         self.from = from
         self.fromName = fromName
         self.fromDevicePub = fromDevicePub
         self.title = title
         self.started = started
+        self.isPublic = isPublic
+        self.contact = contact
+    }
+
+    /// A key came in an invite to me (not only from the public card).
+    var invited: Bool {
+        get { lock.withLock { invitedFlag } }
+        set { lock.withLock { invitedFlag = newValue } }
+    }
+
+    /// When the public card was last seen on a relay.
+    var cardAt: Date {
+        get { lock.withLock { cardSeen } }
+        set { lock.withLock { cardSeen = newValue } }
+    }
+
+    /// The viewer count on the public card (-1: not known).
+    var viewers: Int {
+        get { lock.withLock { viewerCount } }
+        set { lock.withLock { viewerCount = newValue } }
     }
 
     var ended: Bool {
@@ -212,7 +260,10 @@ final class LiveInvite: Identifiable, @unchecked Sendable {
         return lvString(o) ?? "{}"
     }
 
-    var fresh: Bool { !ended && Int64(Date().timeIntervalSince1970) - started < INVITE_MAX_AGE_S }
+    var fresh: Bool {
+        !ended && Int64(Date().timeIntervalSince1970) - started < INVITE_MAX_AGE_S &&
+            (invited || Date().timeIntervalSince(cardAt) < CARD_GONE_S)
+    }
 }
 
 @MainActor final class LiveInvites: ObservableObject {
@@ -246,7 +297,9 @@ final class LiveInvite: Identifiable, @unchecked Sendable {
         if Int64(Date().timeIntervalSince1970) - started > INVITE_MAX_AGE_S { return }
         let inv = active[stream] ?? LiveInvite(stream: stream, from: from, fromName: friend.name,
                                                fromDevicePub: friend.devicePub,
-                                               title: meta["title"] as? String ?? "", started: started)
+                                               title: meta["title"] as? String ?? "", started: started,
+                                               isPublic: (meta["mode"] as? String) == LiveMode.publicLive.rawValue)
+        inv.invited = true
         let epoch = (a["epoch"] as? NSNumber)?.intValue ?? 0
         if let key = a["key"] as? String, !key.isEmpty { inv.setKey(epoch, key) }
         if (meta["ended"] as? Bool) == true || over.contains(stream) { inv.ended = true }
@@ -276,13 +329,73 @@ final class LiveInvite: Identifiable, @unchecked Sendable {
         active = next
     }
 
-    /// The live this contact is running right now, if I'm invited.
+    /// The live this contact is running right now, if I'm invited or it is public.
     func liveFrom(_ identityPub: String) -> LiveInvite? {
-        active.values.filter { $0.from == identityPub && $0.fresh }.max { $0.started < $1.started }
+        active.values.filter { $0.from == identityPub && $0.contact && $0.fresh }.max { $0.started < $1.started }
     }
 
-    /// Lives I can watch now, newest first.
-    var current: [LiveInvite] { active.values.filter { $0.fresh }.sorted { $0.started > $1.started } }
+    /// My contacts' lives I can watch now (the banners): invited, or public. Newest first.
+    var current: [LiveInvite] { active.values.filter { $0.fresh && $0.contact }.sorted { $0.started > $1.started } }
+
+    /// Public lives anyone can watch now ("Live now"): contacts first, then the most watched.
+    var publicNow: [LiveInvite] {
+        active.values.filter { $0.isPublic && $0.fresh }.sorted { a, b in
+            if a.contact != b.contact { return a.contact }
+            if a.viewers != b.viewers { return a.viewers > b.viewers }
+            return a.started > b.started
+        }
+    }
+
+    /// Read the public lives on the relays (GET /lives: the nearest relay, the next if it fails).
+    /// Every card is checked (signed by its streamer) before it is shown.
+    func pollPublic() async {
+        guard !LiveMe.current.identityPub.isEmpty else { return }
+        var body: String?
+        for r in await Pieces.relays() {
+            body = await httpGet("\(r)/lives")
+            if body != nil { break }
+        }
+        guard let body, let cards = lvParse(body)?["lives"] as? [[String: Any]] else { return }
+        var next = active
+        for card in cards {
+            if let inv = considerCard(card, next) { next[inv.stream] = inv }
+        }
+        active = next
+    }
+
+    /// One card from /lives: the live it describes (new or updated), or nil.
+    private func considerCard(_ card: [String: Any], _ all: [String: LiveInvite]) -> LiveInvite? {
+        guard let cardStr = lvString(card), let c = lvParse(SealCore.liveCheckPublic(cardStr)),
+              (c["ok"] as? Bool) == true else { return nil }
+        let me = LiveMe.current
+        let from = c["from"] as? String ?? ""
+        let stream = c["stream"] as? String ?? ""
+        if from == me.identityPub || stream.isEmpty || over.contains(stream) { return nil } // mine, or one I saw end
+        let ts = (c["ts"] as? NSNumber)?.int64Value ?? 0
+        if abs(Int64(Date().timeIntervalSince1970) - ts) > 90 { return nil } // a stale card
+        let meta = lvParse(c["meta"] as? String ?? "") ?? [:]
+        let friend = me.friends.first { $0.identityPub == from }
+        let known = all[stream]
+        if let known, known.from != from { return nil }
+        let given = (meta["name"] as? String ?? "").trimmingCharacters(in: .whitespaces)
+        let inv = known ?? LiveInvite(
+            stream: stream, from: from,
+            // a stranger names themselves: the screens say they are not a contact
+            fromName: friend?.name ?? (given.isEmpty ? "Someone" : String(given.prefix(32))),
+            fromDevicePub: c["device"] as? String ?? "",
+            title: String((meta["title"] as? String ?? "").prefix(60)),
+            started: (meta["started"] as? NSNumber)?.int64Value ?? ts,
+            isPublic: true, contact: friend != nil
+        )
+        if let key = c["key"] as? String, !key.isEmpty { inv.setKey((c["epoch"] as? NSNumber)?.intValue ?? 0, key) }
+        inv.viewers = (meta["watching"] as? NSNumber)?.intValue ?? -1
+        inv.cardAt = Date()
+        if (c["ended"] as? Bool) == true { inv.ended = true }
+        if known == nil && !inv.ended {
+            print("Live: public live from \(inv.fromName)\(friend == nil ? " (not a contact)" : ""): stream \(stream.prefix(12))")
+        }
+        return inv
+    }
 
     /// Read my mailbox now (a new key may be on its way after someone was removed).
     func refresh() async {
@@ -315,6 +428,7 @@ struct LiveSummary {
 final class LiveSession: ObservableObject, @unchecked Sendable {
     let stream: String
     let title: String
+    let mode: LiveMode
     let watchId: String
     private let token: String
     private let startedAt = Date()
@@ -334,6 +448,10 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
     private var removedSet = Set<String>()
     private var notesSeen = Set<String>()
     private var chatIds = Set<String>()
+    /// Everyone who watched at some point: in a contacts or public live, the end summary goes to them.
+    private var everWatched = Set<String>()
+    private var cardsPosted = 0
+    private let cardDone = DispatchSemaphore(value: 0)
     private var running = true
     private var queue: [Data] = []
     private let queueSignal = DispatchSemaphore(value: 0)
@@ -348,13 +466,14 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
 
     private(set) lazy var encoder = LiveEncoder { [weak self] seg in self?.enqueue(seg) }
 
-    init?(audience: [LiveFriend], title: String) {
+    init?(audience: [LiveFriend], title: String, mode: LiveMode = .pick) {
         guard let s = lvParse(SealCore.liveNew()),
               let stream = s["stream"] as? String, !stream.isEmpty,
               let token = s["token"] as? String, let key = s["key"] as? String else { return nil }
         self.stream = stream
         self.token = token
         self.title = title
+        self.mode = mode
         self.watchId = liveIds(stream, 0).watch
         self.audience = audience
         self.audienceNow = audience
@@ -365,8 +484,8 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
 
     private func meta(ended: Bool = false, extra: [String: Any] = [:]) -> String {
         var m: [String: Any] = [
-            "title": title, "name": LiveMe.current.name, "started": Int64(startedAt.timeIntervalSince1970),
-            "seg_ms": LIVE_SEG_MS, "part": LIVE_PART_SEGMENTS,
+            "title": title, "name": String(LiveMe.current.name.prefix(48)), "started": Int64(startedAt.timeIntervalSince1970),
+            "seg_ms": LIVE_SEG_MS, "part": LIVE_PART_SEGMENTS, "mode": mode.rawValue,
         ]
         if ended { m["ended"] = true }
         for (k, v) in extra { m[k] = v }
@@ -418,7 +537,60 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
         let first = lock.withLock { keys[0] ?? "" }
         let m = meta()
         Thread { [self] in notify(squad, 0, first, m) }.start()
-        print("Live: live \(stream.prefix(12)) started for \(squad.map(\.name).joined(separator: ", "))")
+        if mode == .publicLive {
+            let t = Thread { [self] in postCards() }
+            t.name = "live-card"
+            t.start()
+        }
+        let who = squad.map(\.name).joined(separator: ", ")
+        print("Live: live \(stream.prefix(12)) (\(mode.rawValue)) started for \(mode == .publicLive ? "anyone on Denvion, invites to " : "")\(who)")
+    }
+
+    /// A public live: its signed card on every relay, repeated (with the viewer count) until the end.
+    private func postCards() {
+        defer { cardDone.signal() }
+        while lock.withLock({ running }) {
+            postCard(ended: false)
+            let until = Date().addingTimeInterval(CARD_EVERY_S)
+            while lock.withLock({ running }) && Date() < until { Thread.sleep(forTimeInterval: 0.25) }
+        }
+    }
+
+    private func postCard(ended: Bool) {
+        let count = DispatchQueue.main.sync { watching.count }
+        let me = LiveMe.current
+        let key = ended ? "" : lock.withLock { keys[0] ?? "" }
+        guard let made = lvParse(SealCore.livePublicCard(me.identitySeed, stream, me.devicePub, 0, key, ended,
+                                                         meta(ended: ended, extra: ["watching": count]))) else { return }
+        guard (made["ok"] as? Bool) == true, let card = made["card"], let body = lvString(card) else {
+            print("Live: public card not made: \(made["reason"] as? String ?? "")")
+            return
+        }
+        let ok = relayURLs.filter { (200..<300).contains(postJSON("\($0)/lives", body)) }.count
+        let first = lock.withLock { () -> Bool in
+            cardsPosted += 1
+            return cardsPosted == 1
+        }
+        if first || ended || ok == 0 { print("Live: public card\(ended ? " (ended)" : "") on \(ok) of \(relayURLs.count) relays") }
+    }
+
+    /// Someone outside my contacts, in a public live: known by their key, named as they say. Main thread.
+    @MainActor private func stranger(_ from: String, _ name: String) -> LiveFriend? {
+        guard mode == .publicLive, !lock.withLock({ removedSet.contains(from) }) else { return nil }
+        let given = String(name.trimmingCharacters(in: .whitespaces).prefix(32))
+        if let known = audience.first(where: { $0.identityPub == from }) {
+            // Known so far as "Viewer ab12" (from a watching note): now they said who they are.
+            if !known.devicePub.isEmpty || given.isEmpty || known.name == given { return known }
+            let named = LiveFriend(name: given, identityPub: from, devicePub: "")
+            audience = audience.map { $0.identityPub == from ? named : $0 }
+            lock.withLock { audienceNow = audienceNow.map { $0.identityPub == from ? named : $0 } }
+            return named
+        }
+        guard audience.count < MAX_STRANGERS + LiveMe.current.friends.count else { return nil }
+        let f = LiveFriend(name: given.isEmpty ? "Viewer \(from.prefix(4))" : given, identityPub: from, devicePub: "")
+        audience.append(f)
+        lock.withLock { audienceNow.append(f) }
+        return f
     }
 
     private func enqueue(_ seg: Data) {
@@ -544,8 +716,9 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
             return
         }
         let from = o["from"] as? String ?? ""
-        guard let friend = audience.first(where: { $0.identityPub == from }),
-              !lock.withLock({ removedSet.contains(from) }) else {
+        let inSquad = audience.first(where: { $0.identityPub == from })
+        let found = mode == .publicLive ? (stranger(from, o["name"] as? String ?? "") ?? inSquad) : inSquad
+        guard let friend = found, !lock.withLock({ removedSet.contains(from) }) else {
             print("Live: message from someone not in the squad: dropped")
             return
         }
@@ -577,9 +750,11 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
     /// A "watching" note under this live's id (InboxSync, main thread).
     @MainActor func onWatchNote(_ seal: String, _ from: String) -> Bool {
         guard seal == watchId else { return false }
-        if lock.withLock({ removedSet.contains(from) }) || !audience.contains(where: { $0.identityPub == from }) { return true }
+        if lock.withLock({ removedSet.contains(from) }) { return true }
+        if !audience.contains(where: { $0.identityPub == from }) && stranger(from, "") == nil { return true }
         let isNew = watching[from] == nil
         watching[from] = Date()
+        lock.withLock { _ = everWatched.insert(from) }
         if isNew {
             print("Live: \(audience.first { $0.identityPub == from }?.name ?? "someone") is watching")
             encoder.requestKeyFrame() // their picture starts now, not at the next scheduled key frame
@@ -596,6 +771,17 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
         }
         audience.removeAll { $0.identityPub == f.identityPub }
         watching[f.identityPub] = nil
+        if mode == .publicLive {
+            // The key is on the public card: a new one would be there too. Block instead: their
+            // messages and "watching" notes are dropped, and a contact's app is told to stop.
+            if !f.devicePub.isEmpty {
+                let ep = lock.withLock { epoch }
+                let m = meta(ended: true, extra: ["removed": true])
+                Thread { [self] in notify([f], ep, "", m) }.start()
+            }
+            print("Live: blocked \(f.name) on this public live")
+            return
+        }
         Thread { [self] in
             guard let key = lvParse(SealCore.liveKey())?["key"] as? String else { return }
             let ep = lock.withLock { () -> Int in
@@ -619,7 +805,7 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
         lock.withLock { running = false }
         queueSignal.signal()
         _ = uploaderDone.wait(timeout: .now() + 4)
-        let s = lock.withLock { (n: n, prev: prev, ep: epoch, squad: audienceNow) }
+        let s = lock.withLock { (n: n, prev: prev, ep: epoch, squad: audienceNow.filter { !$0.devicePub.isEmpty }, watched: everWatched) }
         let parts = s.n == 0 ? 0 : Int((s.n - 1) / Int64(LIVE_PART_SEGMENTS)) + 1
         let seconds = Int64(Date().timeIntervalSince(startedAt))
         let lastPart = max(parts - 1, 0)
@@ -627,6 +813,12 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
             for r in relayURLs { postJSON("\(r)/pending/\(liveIds(stream, lastPart).part)", done) }
         }
         notify(s.squad, s.ep, "", meta(ended: true, extra: ["segments": s.n, "fingerprint": s.prev]))
+        if mode == .publicLive {
+            _ = cardDone.wait(timeout: .now() + 9) // its last card must not land after the end card
+            postCard(ended: true)
+        }
+        // The fingerprint message: to the squad I picked; for a contacts or public live, to the contacts who watched.
+        let summaryTo = mode == .pick ? s.squad : s.squad.filter { s.watched.contains($0.identityPub) }
         // Live means live: a minute later the pieces are deleted from the relays (viewers a few
         // seconds behind still get the end).
         if let cancel = lvString(["token": token, "cancel": true] as [String: Any]) {
@@ -639,7 +831,7 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
             }.start()
         }
         print("Live: live \(stream.prefix(12)) ended after \(seconds)s, \(s.n) segments, fingerprint \(s.prev.prefix(16))")
-        return LiveSummary(seconds: seconds, segments: s.n, fingerprint: s.prev, audience: s.squad)
+        return LiveSummary(seconds: seconds, segments: s.n, fingerprint: s.prev, audience: summaryTo)
     }
 }
 

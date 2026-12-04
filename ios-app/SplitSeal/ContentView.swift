@@ -927,11 +927,14 @@ struct ContentView: View {
     @ObservedObject private var liveHost = LiveHost.shared
     /// The live (mine or one I watch) fills the screen, or floats small over the app.
     @State private var liveFull = true
+    /// "Live now": every public live on right now, anyone's.
+    @State private var showLiveNow = false
 
     /// One live at a time on this phone: while I stream, Watch does nothing.
     private func startWatching(_ inv: LiveInvite) {
         guard liveHost.current == nil else { return }
         watchingLive = inv
+        showLiveNow = false
         liveFull = true
     }
 
@@ -1087,12 +1090,14 @@ struct ContentView: View {
         ZStack {
             Group {
                 if let setup = liveSetup {
-                    LiveSetupView(friends: LiveMe.current.friends, preselected: setup, onCancel: { liveSetup = nil }) { squad, title in
+                    LiveSetupView(friends: LiveMe.current.friends, preselected: setup, onCancel: { liveSetup = nil }) { squad, title, mode in
                         liveSetup = nil
                         watchingLive = nil
                         liveFull = true
-                        liveHost.current = LiveSession(audience: squad, title: title)
+                        liveHost.current = LiveSession(audience: squad, title: title, mode: mode)
                     }
+                } else if showLiveNow {
+                    LiveNowView(onWatch: { startWatching($0) }, onClose: { showLiveNow = false })
                 } else if let c = openChat {
                     ConversationView(
                         chat: c,
@@ -1128,7 +1133,8 @@ struct ContentView: View {
                     })
                 } else {
                     ChatListView(contacts: contacts, hidden: hidden, onOpen: { openChat = $0 }, onAdd: { showNew = true; scanned = nil }, onDelete: deleteChat, tab: tab, onTab: { tab = $0 },
-                                 onGoLive: { goLive([]) }, onWatchLive: { startWatching($0) })
+                                 onGoLive: { goLive([]) }, onWatchLive: { startWatching($0) },
+                                 onLiveNow: { showLiveNow = true })
                 }
             }
             .opacity(liveCovers ? 0 : 1)
@@ -1169,6 +1175,13 @@ struct ContentView: View {
         .onChange(of: contacts.map { $0.identityPub }) { syncLiveMe() }
         // run the always-on inbox poll whenever we're NOT inside a conversation
         .task(id: openChat == nil) { await globalPoll() }
+        // Public lives on the relays (anyone's): the "Live now" row and contacts' public lives.
+        .task {
+            while !Task.isCancelled {
+                await LiveInvites.shared.pollPublic()
+                try? await Task.sleep(nanoseconds: 6_000_000_000)
+            }
+        }
     }
 }
 
@@ -1202,6 +1215,7 @@ struct ChatListView: View {
     let onTab: (Int) -> Void
     var onGoLive: () -> Void = {}
     var onWatchLive: (LiveInvite) -> Void = { _ in }
+    var onLiveNow: () -> Void = {}
     @ObservedObject private var lives = LiveInvites.shared
     @State private var pendingDelete: Chat? = nil
     @State private var searching = false
@@ -1238,6 +1252,8 @@ struct ChatListView: View {
 
             // friends live right now, and you're invited
             ForEach(lives.current) { inv in LiveBanner(inv: inv) { onWatchLive(inv) } }
+            // public lives, anyone's: "Live now · 3"
+            if !lives.publicNow.isEmpty { LiveNowRow(count: lives.publicNow.count, onOpen: onLiveNow) }
 
             if searching {
                 HStack(spacing: 10) {

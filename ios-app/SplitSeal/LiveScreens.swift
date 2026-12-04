@@ -30,7 +30,7 @@ struct LiveBanner: View {
             LivePill("LIVE")
             VStack(alignment: .leading, spacing: 2) {
                 Text("\(inv.fromName) is live").font(.system(size: 15, weight: .semibold)).foregroundColor(.dvInk)
-                Text(inv.title.isEmpty ? "Only you and their squad can watch" : inv.title)
+                Text(inv.title.isEmpty ? (inv.isPublic ? "Public live: anyone can watch" : "Only you and their squad can watch") : inv.title)
                     .font(.system(size: 12)).foregroundColor(.dvSub).lineLimit(1)
             }
             Spacer(minLength: 8)
@@ -47,20 +47,76 @@ struct LiveBanner: View {
     }
 }
 
-/// Pick the squad and a title, then go live.
+/// One "who can watch" choice on the Go live screen.
+private struct LiveModeRow: View {
+    let title: String
+    let sub: String
+    let icon: String
+    let on: Bool
+    let onPick: () -> Void
+
+    init(_ title: String, _ sub: String, _ icon: String, _ on: Bool, onPick: @escaping () -> Void) {
+        self.title = title
+        self.sub = sub
+        self.icon = icon
+        self.on = on
+        self.onPick = onPick
+    }
+
+    var body: some View {
+        Button(action: onPick) {
+            HStack(spacing: 12) {
+                Image(systemName: icon).font(.system(size: 20)).foregroundColor(on ? .dvBlue : .dvSub).frame(width: 28)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.system(size: 16, weight: .semibold)).foregroundColor(.dvInk)
+                    Text(sub).font(.system(size: 12)).foregroundColor(.dvSub)
+                }
+                Spacer()
+                Image(systemName: on ? "checkmark.circle.fill" : "circle").font(.system(size: 22)).foregroundColor(on ? .dvBlue : .dvSub)
+            }
+            .padding(.horizontal, 14).padding(.vertical, 12)
+            .background(on ? Color(red: 0.918, green: 0.957, blue: 0.996) : Color(red: 0.965, green: 0.973, blue: 0.98))
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// A title, who can watch (anyone, all my contacts, or the friends I pick), then go live.
 struct LiveSetupView: View {
     let friends: [LiveFriend]
     let onCancel: () -> Void
-    let onStart: ([LiveFriend], String) -> Void
+    let onStart: ([LiveFriend], String, LiveMode) -> Void
     @State private var picked: Set<String>
     @State private var title = ""
+    /// Never public unless chosen: a live starts as friends you pick.
+    @State private var mode = LiveMode.pick
 
     init(friends: [LiveFriend], preselected: Set<String>, onCancel: @escaping () -> Void,
-         onStart: @escaping ([LiveFriend], String) -> Void) {
+         onStart: @escaping ([LiveFriend], String, LiveMode) -> Void) {
         self.friends = friends
         self.onCancel = onCancel
         self.onStart = onStart
         _picked = State(initialValue: preselected)
+    }
+
+    private var squad: [LiveFriend] { mode == .pick ? friends.filter { picked.contains($0.identityPub) } : friends }
+    private var ready: Bool { mode == .publicLive || !squad.isEmpty }
+    private var buttonText: String {
+        let n = squad.count
+        switch mode {
+        case .publicLive: return "Go live to anyone"
+        case .contacts: return n == 0 ? "No contacts yet" : "Go live to all \(n) contact\(n == 1 ? "" : "s")"
+        case .pick: return n == 0 ? "Pick at least one friend" : "Go live to \(n) friend\(n == 1 ? "" : "s")"
+        }
+    }
+    private var note: String {
+        switch mode {
+        case .publicLive:
+            return "Anyone can watch and chat, including people you don't know, and it isn't secret. It's still signed by you, and you can block people."
+        case .contacts: return "Only your contacts can watch. Encrypted end to end: our servers can't see it."
+        case .pick: return "Only the friends you pick can watch. Encrypted end to end: our servers can't see it."
+        }
     }
 
     var body: some View {
@@ -80,37 +136,45 @@ struct LiveSetupView: View {
                 .onChange(of: title) { _, v in if v.count > 60 { title = String(v.prefix(60)) } }
 
             Text("WHO CAN WATCH").font(.system(size: 12, weight: .semibold)).foregroundColor(.dvSub)
-                .padding(.horizontal, 20).padding(.top, 18).padding(.bottom, 6)
+                .padding(.horizontal, 20).padding(.top, 18).padding(.bottom, 8)
+            VStack(spacing: 8) {
+                LiveModeRow("Anyone on Denvion", "Listed under Live now for anyone with the app", "globe", mode == .publicLive) { mode = .publicLive }
+                LiveModeRow("All my contacts", "Every contact (\(friends.count)) can watch, nobody else", "person.2.fill", mode == .contacts) { mode = .contacts }
+                LiveModeRow("Choose who", "Only the friends you tick", "lock.fill", mode == .pick) { mode = .pick }
+            }
+            .padding(.horizontal, 20)
 
-            ScrollView {
-                LazyVStack(spacing: 0) {
-                    ForEach(friends, id: \.identityPub) { f in
-                        let on = picked.contains(f.identityPub)
-                        HStack(spacing: 12) {
-                            Avatar(f.name, 40)
-                            Text(f.name).font(.system(size: 16)).foregroundColor(.dvInk)
-                            Spacer()
-                            Image(systemName: on ? "checkmark.circle.fill" : "circle")
-                                .font(.system(size: 24)).foregroundColor(on ? .dvBlue : .dvSub)
+            if mode == .pick {
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(friends, id: \.identityPub) { f in
+                            let on = picked.contains(f.identityPub)
+                            HStack(spacing: 12) {
+                                Avatar(f.name, 40)
+                                Text(f.name).font(.system(size: 16)).foregroundColor(.dvInk)
+                                Spacer()
+                                Image(systemName: on ? "checkmark.circle.fill" : "circle")
+                                    .font(.system(size: 24)).foregroundColor(on ? .dvBlue : .dvSub)
+                            }
+                            .padding(.horizontal, 20).padding(.vertical, 10)
+                            .contentShape(Rectangle())
+                            .onTapGesture { if on { picked.remove(f.identityPub) } else { picked.insert(f.identityPub) } }
                         }
-                        .padding(.horizontal, 20).padding(.vertical, 10)
-                        .contentShape(Rectangle())
-                        .onTapGesture { if on { picked.remove(f.identityPub) } else { picked.insert(f.identityPub) } }
                     }
                 }
+                .padding(.top, 6)
+            } else {
+                Spacer()
             }
 
             VStack(spacing: 12) {
                 HStack(alignment: .top, spacing: 6) {
-                    Image(systemName: "lock.fill").font(.system(size: 12)).foregroundColor(.dvSub)
-                    Text("Only the friends you pick can watch. Encrypted end to end: our servers can't see it.")
-                        .font(.system(size: 12)).foregroundColor(.dvSub)
+                    Image(systemName: mode == .publicLive ? "globe" : "lock.fill").font(.system(size: 12))
+                        .foregroundColor(mode == .publicLive ? liveRed : .dvSub)
+                    Text(note).font(.system(size: 12)).foregroundColor(mode == .publicLive ? liveRed : .dvSub)
                 }
-                let ready = !picked.isEmpty
-                Button(action: {
-                    onStart(friends.filter { picked.contains($0.identityPub) }, title.trimmingCharacters(in: .whitespaces))
-                }) {
-                    Text(ready ? "Go live to \(picked.count) friend\(picked.count == 1 ? "" : "s")" : "Pick at least one friend")
+                Button(action: { onStart(squad, title.trimmingCharacters(in: .whitespaces), mode) }) {
+                    Text(buttonText)
                         .font(.system(size: 16, weight: .semibold)).foregroundColor(.white)
                         .frame(maxWidth: .infinity).padding(.vertical, 14)
                         .background(ready ? liveRed : Color.dvSub).clipShape(Capsule())
@@ -120,6 +184,95 @@ struct LiveSetupView: View {
             .padding(20)
         }
         .background(Color.white)
+    }
+}
+
+/// "Live now": a row on the chat list while public lives are on.
+struct LiveNowRow: View {
+    let count: Int
+    let onOpen: () -> Void
+    var body: some View {
+        Button(action: onOpen) {
+            HStack(spacing: 8) {
+                Image(systemName: "globe").font(.system(size: 18)).foregroundColor(liveRed)
+                Text("Live now").font(.system(size: 15, weight: .semibold)).foregroundColor(.dvInk)
+                Text("· \(count) public live\(count == 1 ? "" : "s")").font(.system(size: 14)).foregroundColor(.dvSub)
+                Spacer()
+                Text("See all").font(.system(size: 14, weight: .semibold)).foregroundColor(.dvBlue)
+            }
+            .padding(.horizontal, 12).padding(.vertical, 10)
+            .background(Color(red: 0.965, green: 0.973, blue: 0.98))
+            .clipShape(RoundedRectangle(cornerRadius: 14))
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 12).padding(.vertical, 4)
+    }
+}
+
+/// Every public live on right now, anyone's: watch one.
+struct LiveNowView: View {
+    let onWatch: (LiveInvite) -> Void
+    let onClose: () -> Void
+    @ObservedObject private var lives = LiveInvites.shared
+
+    init(onWatch: @escaping (LiveInvite) -> Void, onClose: @escaping () -> Void) {
+        self.onWatch = onWatch
+        self.onClose = onClose
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                Button(action: onClose) { Image(systemName: "xmark").font(.system(size: 20, weight: .semibold)).foregroundColor(.dvInk) }
+                    .accessibilityLabel("Close")
+                Text("Live now").font(.system(size: 20, weight: .bold)).foregroundColor(.dvInk)
+                Spacer()
+            }
+            .padding(.horizontal, 16).padding(.vertical, 12)
+            Text("Public lives anyone on Denvion can watch. Lives only for friends never show here.")
+                .font(.system(size: 12)).foregroundColor(.dvSub).padding(.horizontal, 20).padding(.bottom, 6)
+            let list = lives.publicNow
+            if list.isEmpty {
+                Text("No public lives right now").font(.system(size: 15)).foregroundColor(.dvSub)
+                    .frame(maxWidth: .infinity).padding(.top, 60)
+            }
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(list) { inv in
+                        Button(action: { onWatch(inv) }) {
+                            HStack(spacing: 12) {
+                                Avatar(inv.fromName, 44)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(inv.fromName).font(.system(size: 16, weight: .semibold)).foregroundColor(.dvInk).lineLimit(1)
+                                    Text(subtitle(inv)).font(.system(size: 12)).foregroundColor(.dvSub).lineLimit(1)
+                                }
+                                Spacer()
+                                Text("Watch").font(.system(size: 14, weight: .semibold)).foregroundColor(.white)
+                                    .padding(.horizontal, 14).padding(.vertical, 6).background(liveRed).clipShape(Capsule())
+                            }
+                            .padding(.horizontal, 20).padding(.vertical, 10)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .background(Color.white)
+        .task {
+            while !Task.isCancelled {
+                await LiveInvites.shared.pollPublic()
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+            }
+        }
+    }
+
+    private func subtitle(_ inv: LiveInvite) -> String {
+        var parts: [String] = []
+        if !inv.title.isEmpty { parts.append(inv.title) }
+        if !inv.contact { parts.append("not in your contacts") }
+        if inv.viewers >= 0 { parts.append("\(inv.viewers) watching") }
+        return parts.isEmpty ? "Live" : parts.joined(separator: " · ")
     }
 }
 
@@ -356,17 +509,26 @@ struct LiveHostView: View {
             Button("Keep going", role: .cancel) {}
             Button("End live", role: .destructive) { end() }
         } message: {
-            Text("Your squad gets a message with its fingerprint, recorded on the WCAHT chain as proof.")
+            Text(session.mode == .pick ? "Your squad gets a message with its fingerprint, recorded on the WCAHT chain as proof."
+                : "Contacts who watched get a message with its fingerprint, recorded on the WCAHT chain as proof.")
         }
-        .alert("Remove \(removing?.name ?? "")?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } })) {
+        .alert("\(isPublic ? "Block" : "Remove") \(removing?.name ?? "")?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } })) {
             Button("Cancel", role: .cancel) { removing = nil }
-            Button("Remove", role: .destructive) {
+            Button(isPublic ? "Block" : "Remove", role: .destructive) {
                 if let f = removing { session.remove(f) }
                 removing = nil
             }
         } message: {
-            Text("They're locked out of this live right away: the key changes and their phone can't open anything after this.")
+            Text(isPublic ? "Their messages stop showing and they leave the list. This live is public, so it can't be locked against one person: end it if you need them gone."
+                : "They're locked out of this live right away: the key changes and their phone can't open anything after this.")
         }
+    }
+
+    private var isPublic: Bool { session.mode == .publicLive }
+
+    /// The squad I picked; for a contacts or public live, whoever is watching now.
+    private var chips: [LiveFriend] {
+        session.mode == .pick ? session.audience : session.audience.filter { session.watching[$0.identityPub] != nil }
     }
 
     private var controls: some View {
@@ -374,7 +536,7 @@ struct LiveHostView: View {
             // top: shrink, LIVE + time, viewers, end
             HStack(spacing: 8) {
                 Button(action: onMinimize) { liveRoundIcon("chevron.down") }.accessibilityLabel("Shrink")
-                LivePill(ending ? "ENDING" : "LIVE")
+                LivePill(ending ? "ENDING" : (isPublic ? "LIVE · PUBLIC" : "LIVE"))
                 Text(liveClock(elapsed)).font(.system(size: 14, weight: .semibold)).foregroundColor(.white)
                     .padding(.horizontal, 8).padding(.vertical, 3).background(liveScrim).clipShape(RoundedRectangle(cornerRadius: 6))
                 HStack(spacing: 4) {
@@ -406,7 +568,7 @@ struct LiveHostView: View {
             }
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    ForEach(session.audience, id: \.identityPub) { f in
+                    ForEach(chips, id: \.identityPub) { f in
                         Button(action: { removing = f }) {
                             HStack(spacing: 6) {
                                 Circle().fill(session.watching[f.identityPub] != nil ? liveGreen : Color.dvSub).frame(width: 8, height: 8)
@@ -416,7 +578,7 @@ struct LiveHostView: View {
                             .padding(.leading, 10).padding(.trailing, 12).padding(.vertical, 6)
                             .background(liveScrim).clipShape(Capsule())
                         }
-                        .accessibilityLabel("Remove \(f.name)")
+                        .accessibilityLabel("\(isPublic ? "Block" : "Remove") \(f.name)")
                     }
                 }
                 .padding(.horizontal, 12)
@@ -552,7 +714,13 @@ struct LiveWatchView: View {
                 HStack(spacing: 8) {
                     Button(action: onMinimize) { liveRoundIcon("chevron.down") }.accessibilityLabel("Shrink")
                     LivePill(watch.state == .live || watch.state == .connecting ? "LIVE" : "ENDED")
-                    Text(inv.fromName).font(.system(size: 16, weight: .semibold)).foregroundColor(.white)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(inv.fromName).font(.system(size: 16, weight: .semibold)).foregroundColor(.white).lineLimit(1)
+                        if inv.isPublic {
+                            Text(inv.contact ? "Public live" : "Public live · not in your contacts")
+                                .font(.system(size: 11)).foregroundColor(.white.opacity(0.8)).lineLimit(1)
+                        }
+                    }
                     Spacer()
                     Button(action: close) { liveRoundIcon("xmark", 17) }.accessibilityLabel("Close")
                 }
