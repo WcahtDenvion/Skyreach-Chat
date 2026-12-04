@@ -115,25 +115,6 @@ func relLabel(_ target: Int64) -> String {
     return "\(s / 86400)d"
 }
 
-private let CHATS: [Chat] = [
-    Chat(name: "Maya", last: "See you tonight!", time: "9:41 AM", unread: 2),
-    Chat(name: "Ethan", last: "That works for me.", time: "9:32 AM"),
-    Chat(name: "Lena", last: "Thanks for the update.", time: "Yesterday", unread: 1),
-    Chat(name: "Weekend Plan", last: "You: Looking forward!", time: "Yesterday"),
-    Chat(name: "Noah", last: "Let's catch up soon.", time: "Tue"),
-    Chat(name: "Zoe", last: "Photo", time: "Mon", unread: 1),
-    Chat(name: "Daniel", last: "Sounds good.", time: "Mon"),
-]
-private func seedThread() -> [Msg] {
-    [
-        Msg(text: "Hey! How was your day?", incoming: true, time: "9:24 AM"),
-        Msg(text: "Pretty good! How about yours?", incoming: false, time: "9:25 AM"),
-        Msg(text: "Busy, but productive.", incoming: true, time: "9:26 AM"),
-        Msg(text: "Nice! Anything fun later?", incoming: false, time: "9:27 AM"),
-        Msg(text: "Maybe dinner. I'll let you know!", incoming: true, time: "9:28 AM"),
-    ]
-}
-
 // ─────────────────────── identity + contacts (persisted) ────────────────────
 struct Contact: Identifiable { let id = UUID(); let name: String; let address: String; let devicePub: String; let identityPub: String; let phone: String }
 
@@ -222,12 +203,6 @@ enum Store {
         if let out = try? JSONSerialization.data(withJSONObject: a), let s = String(data: out, encoding: .utf8) {
             d.set(s, forKey: "contacts")
         }
-    }
-
-    // Demo placeholder chats aren't real contacts — hide them by name.
-    static func hiddenChats() -> Set<String> { Set(d.stringArray(forKey: "hidden_chats") ?? []) }
-    static func hideChat(_ name: String) {
-        var s = hiddenChats(); s.insert(name); d.set(Array(s), forKey: "hidden_chats")
     }
 
     // received messages, persisted + deduped per mailbox tag (all my inbound share my tag).
@@ -1099,7 +1074,6 @@ func notifyMessage(_ title: String, _ body: String) {
 struct ContentView: View {
     @State private var identity: [String: Any] = loadOrCreateIdentity()
     @State private var contacts: [Contact] = loadContacts()
-    @State private var hidden: Set<String> = Store.hiddenChats()
     @State private var openChat: Chat? = nil
     @State private var tab = TAB_CHATS
     @State private var showNew = false
@@ -1179,16 +1153,13 @@ struct ContentView: View {
         return ((try? JSONSerialization.jsonObject(with: Data(j.utf8))) as? [String: Any])?["mailbox_tag"] as? String ?? ""
     }
 
-    /// Contacts tab (or a demo chat): the person and the conversation go.
+    /// Contacts tab: the person and the conversation go.
     private func deleteContact(_ c: Chat) {
         if c.isContact {
             Store.removeContact(identityPub: c.identityPub, name: c.name)
             Store.clearInbox(tag: myMailboxTag(), sender: c.identityPub)
             Store.clearThread(c.identityPub)
             contacts = loadContacts()
-        } else {
-            Store.hideChat(c.name)
-            hidden = Store.hiddenChats()
         }
         listTick += 1
     }
@@ -1514,7 +1485,6 @@ struct ContentView: View {
                     ChatListView(
                         chats: rows,
                         contacts: contacts,
-                        demo: CHATS.filter { !hidden.contains($0.name) },
                         tab: tab,
                         onTab: { tab = $0 },
                         onOpen: { openChat = $0 },
@@ -1609,7 +1579,6 @@ private enum ListFilter: String, CaseIterable {
 struct ChatListView: View {
     let chats: [Chat]
     let contacts: [Contact]
-    let demo: [Chat]
     let tab: Int
     let onTab: (Int) -> Void
     let onOpen: (Chat) -> Void
@@ -1644,10 +1613,10 @@ struct ChatListView: View {
         }
         let base: [Chat] = {
             if tab == TAB_CONTACTS { return contactRows }
-            if tab == TAB_CALLS { return contactRows + demo }
+            if tab == TAB_CALLS { return contactRows }
             switch filter {
-            case .all: return chats + demo
-            case .unread: return (chats + demo).filter { $0.unread > 0 }
+            case .all: return chats
+            case .unread: return chats.filter { $0.unread > 0 }
             case .favourites: return chats.filter { $0.fav }
             case .groups: return chats.filter { !$0.group.isEmpty }
             }
@@ -1752,7 +1721,7 @@ struct ChatListView: View {
                 // Scrolling the list means reading it: the keyboard goes.
                 .scrollDismissesKeyboard(.immediately)
             }
-            BottomBar(tab: tab, onTab: onTab, chatBadge: (chats + demo).reduce(0) { $0 + $1.unread })
+            BottomBar(tab: tab, onTab: onTab, chatBadge: chats.reduce(0) { $0 + $1.unread })
         }
         .background(Color.white)
         // Search belongs to the tab it was typed in, and a new tab starts without the keyboard.
@@ -2231,6 +2200,8 @@ struct ConversationView: View {
     @State private var revealAt: Int64 = 0
     @State private var destroyAt: Int64 = 0
     @State private var showTimer = false
+    /// The chat's folder: every photo, video and file in it (ChatFiles.swift).
+    @State private var showFiles = false
     @State private var pickedItem: PhotosPickerItem?
     @State private var mediaError: String?
     @State private var playing: URL?
@@ -2308,6 +2279,14 @@ struct ConversationView: View {
                 }
                 }
                 Spacer()
+                // The chat's folder: every photo, video and file in it (ChatFiles.swift)
+                if real {
+                    Button(action: { showFiles = true }) {
+                        Image(systemName: "folder.fill").font(.system(size: 19)).foregroundColor(.dvBlue)
+                    }
+                    .padding(.trailing, 4)
+                    .accessibilityLabel("Media and files")
+                }
                 Button(action: { fastMode.toggle() }) {
                     Image(systemName: fastMode ? "bolt.fill" : "lock.fill").font(.system(size: 19)).foregroundColor(.dvBlue)
                 }
@@ -2463,13 +2442,17 @@ struct ConversationView: View {
                     await poll()
                     try? await Task.sleep(nanoseconds: typingState.isHot(chat.identityPub) ? HOT_POLL_NANOS : CONVERSATION_POLL_NANOS)
                 }
-            } else if messages.isEmpty {
-                messages = seedThread()
             }
         }
         .sheet(isPresented: $showTimer) {
             TimedSealSheet(onPick: { r, d in revealAt = r; destroyAt = d; showTimer = false },
                            onCancel: { showTimer = false })
+        }
+        // The folder covers the chat; the chat (and its poll) stays alive underneath.
+        .fullScreenCover(isPresented: $showFiles) {
+            ChatFilesView(chatName: group?.name ?? chat.name,
+                          files: chatFiles(Store.thread(chat.identityPub), otherName: chat.name),
+                          onBack: { showFiles = false })
         }
     }
 

@@ -244,24 +244,6 @@ private fun isPermanentOpenFailure(reason: String): Boolean {
     return transient.none { it in r }
 }
 
-private val CHATS = listOf(
-    Chat("Maya", "See you tonight!", "9:41 AM", 2),
-    Chat("Ethan", "That works for me.", "9:32 AM"),
-    Chat("Lena", "Thanks for the update.", "Yesterday", 1),
-    Chat("Weekend Plan", "You: Looking forward!", "Yesterday"),
-    Chat("Noah", "Let's catch up soon.", "Tue"),
-    Chat("Zoe", "Photo", "Mon", 1),
-    Chat("Daniel", "Sounds good.", "Mon"),
-)
-
-private fun seedThread(): List<Msg> = listOf(
-    Msg(1, "Hey! How was your day?", true, "9:24 AM"),
-    Msg(2, "Pretty good! How about yours?", false, "9:25 AM", read = true),
-    Msg(3, "Busy, but productive.", true, "9:26 AM"),
-    Msg(4, "Nice! Anything fun later?", false, "9:27 AM", read = true),
-    Msg(5, "Maybe dinner. I'll let you know!", true, "9:28 AM"),
-)
-
 // ─────────────────────── identity + contacts (persisted) ────────────────────
 internal data class Contact(val name: String, val address: String, val devicePub: String, val identityPub: String, val phone: String)
 
@@ -329,15 +311,6 @@ private class Store(ctx: Context) {
             if (!match) out.put(o)
         }
         p.edit().putString("contacts", out.toString()).apply()
-    }
-
-    // Demo placeholder chats can't be "deleted" (they aren't real contacts) — hide them by name.
-    fun hiddenChats(): Set<String> = p.getString("hidden_chats", null)?.let {
-        val a = JSONArray(it); (0 until a.length()).map { i -> a.getString(i) }.toSet()
-    } ?: emptySet()
-    fun hideChat(name: String) {
-        val s = hiddenChats().toMutableSet(); s.add(name)
-        p.edit().putString("hidden_chats", JSONArray(s.toList()).toString()).apply()
     }
 
     // backend host (relay + gateways + directory)
@@ -1348,7 +1321,6 @@ private fun App(proto: String) {
     val store = remember { Store(ctx) }
     var identity by remember { mutableStateOf(loadOrCreateIdentity(store)) }
     var contacts by remember { mutableStateOf(loadContacts(store)) }
-    var hidden by remember { mutableStateOf(store.hiddenChats()) }
     val groupStore = remember { GroupStore(ctx) }
     /** Bumped whenever a message or a group changes, so the chat list reads the store again. */
     var listTick by remember { mutableStateOf(0) }
@@ -1586,16 +1558,13 @@ private fun App(proto: String) {
         )
     }
 
-    /** Contacts tab (or a demo chat): the person and the conversation go. */
+    /** Contacts tab: the person and the conversation go. */
     fun deleteContact(c: Chat) {
         if (c.isContact) {
             store.removeContact(c.identityPub, c.name)
             store.clearInboxFrom(myTag, c.identityPub)
             store.clearThread(c.identityPub)
             contacts = loadContacts(store)
-        } else {
-            store.hideChat(c.name)
-            hidden = store.hiddenChats()
         }
         listTick++
     }
@@ -1891,7 +1860,6 @@ private fun App(proto: String) {
                 else -> ChatListScreen(
                     chats = chatRows,
                     contacts = contacts,
-                    demo = CHATS.filter { it.name !in hidden },
                     tab = tab,
                     onTab = { tab = it },
                     onOpen = { openChat = it },
@@ -2511,8 +2479,6 @@ private fun ConversationScreen(
                         )
                     )
                 }
-            } else {
-                addAll(seedThread())
             }
         }
     }
@@ -2522,6 +2488,8 @@ private fun ConversationScreen(
     var revealAt by remember { mutableStateOf(0L) }
     var destroyAt by remember { mutableStateOf(0L) }
     var showTimer by remember { mutableStateOf(false) }
+    /** The chat's folder: every photo, video and file in it (ChatFiles.kt). */
+    var showFiles by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val polling = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
@@ -3377,6 +3345,10 @@ private fun ConversationScreen(
                 )
             }
             }
+            // The chat's folder: every photo, video and file in it (ChatFiles.kt)
+            if (real) IconButton(onClick = { showFiles = true }) {
+                Icon(Icons.Filled.Folder, "Media and files", tint = Blue, modifier = Modifier.size(22.dp))
+            }
             // subtle seal-mode toggle
             IconButton(onClick = { fastMode = !fastMode }) {
                 Icon(
@@ -3547,6 +3519,15 @@ private fun ConversationScreen(
         onDismiss = { showTimer = false },
         onPick = { r, d -> revealAt = r; destroyAt = d; showTimer = false },
     )
+
+    // The folder, drawn over the chat so the chat's poll keeps running underneath. Read again
+    // whenever a message comes or goes, so something arriving shows up in it too.
+    if (showFiles) {
+        val files = remember(messages.size) { chatFiles(store.thread(chat.identityPub), chat.name) }
+        ChatFilesScreen(group?.name ?: chat.name, files, onBack = { showFiles = false }) { f ->
+            openExternally(ctx, f.path, f.mime)
+        }
+    }
 }
 
 /** Photo/video picker. `PickVisualMedia` needs no storage permission. */

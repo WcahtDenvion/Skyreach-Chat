@@ -168,7 +168,6 @@ private enum class ListFilter(val label: String) { ALL("All"), UNREAD("Unread"),
 internal fun ChatListScreen(
     chats: List<Chat>,
     contacts: List<Contact>,
-    demo: List<Chat>,
     tab: Int,
     onTab: (Int) -> Unit,
     onOpen: (Chat) -> Unit,
@@ -212,10 +211,10 @@ internal fun ChatListScreen(
     }
     val base = when (tab) {
         TAB_CONTACTS -> contactRows
-        TAB_CALLS -> contactRows + demo
+        TAB_CALLS -> contactRows
         else -> when (filter) {
-            ListFilter.ALL -> chats + demo
-            ListFilter.UNREAD -> (chats + demo).filter { it.unread > 0 }
+            ListFilter.ALL -> chats
+            ListFilter.UNREAD -> chats.filter { it.unread > 0 }
             ListFilter.FAVOURITES -> chats.filter { it.fav }
             ListFilter.GROUPS -> chats.filter { it.group.isNotBlank() }
         }
@@ -334,7 +333,7 @@ internal fun ChatListScreen(
             }
         }
         Box(Modifier.align(Alignment.BottomCenter)) {
-            BottomBar(hazeState, tab, onTab, chatBadge = (chats + demo).sumOf { it.unread })
+            BottomBar(hazeState, tab, onTab, chatBadge = chats.sumOf { it.unread })
         }
     }
 
