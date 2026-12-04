@@ -655,10 +655,12 @@ internal fun LiveHostScreen(
     key(full) { BackHandler(enabled = full) { onMinimize() } }
 
     Box(Modifier.liveLayer(full)) {
-        // Something from the folder on show: it fills the screen, and I go small in the corner.
+        // Something from the folder on show: between the controls at the top (and "Viewers see
+        // this") and the chat at the bottom, never under them (a screenshot of a live, say, would
+        // mix its own buttons with mine); I go small in the corner.
         val pip = full && showing != null
         if (full) showing?.let { item ->
-            ShownContent(item.kind, item.name, item.size, item.local, 1f, false, Modifier.fillMaxSize())
+            ShownContent(item.kind, item.name, item.size, item.local, 1f, false, Modifier.fillMaxSize().padding(top = 136.dp, bottom = 132.dp))
         }
         // The picture: full screen, small in the corner, or the floating window. Always this same
         // view, so the camera never restarts when it changes size.
@@ -1021,10 +1023,11 @@ internal fun LiveWatchScreen(
         val ratio = size?.let { (w, h) -> if (w > 0 && h > 0) w.toFloat() / h else null }
         val miniW = 110.dp
         val miniH = miniW / (ratio ?: (9f / 16f))
-        // What the streamer is showing fills the screen, and their picture goes small in the corner.
+        // What the streamer is showing: between the name, signature and Save at the top and the
+        // chat at the bottom, never under them; their picture goes small in the corner.
         val pip = full && shown != null
         if (full) shown?.let { s ->
-            ShownContent(s.meta.kind, s.meta.name, s.meta.size, s.file, s.progress, s.failed, Modifier.fillMaxSize())
+            ShownContent(s.meta.kind, s.meta.name, s.meta.size, s.file, s.progress, s.failed, Modifier.fillMaxSize().padding(top = 144.dp, bottom = 92.dp))
         }
         // The picture: full screen, small in the corner, or the floating window. Always this same view (and player).
         Box(

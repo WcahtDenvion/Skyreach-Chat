@@ -529,9 +529,12 @@ struct LiveHostView: View {
         ZStack(alignment: .bottomTrailing) {
             if full { Color.black.ignoresSafeArea() }
 
-            // Something from the folder on show: it fills the screen, and I go small in the corner.
+            // Something from the folder on show: between the controls at the top (and "Viewers see
+            // this") and the chat at the bottom, never under them (a screenshot of a live, say, would
+            // mix its own buttons with mine); I go small in the corner.
             if full, let item = session.showing {
-                ShownContentView(kind: item.kind, name: item.name, size: item.size, file: item.local).ignoresSafeArea()
+                ShownContentView(kind: item.kind, name: item.name, size: item.size, file: item.local)
+                    .padding(.top, 100).padding(.bottom, 116)
             }
 
             // The camera picture: full screen, small in the corner, or the floating window. Always
@@ -916,10 +919,12 @@ struct LiveWatchView: View {
         ZStack(alignment: .bottomTrailing) {
             if full { Color.black.ignoresSafeArea() }
 
-            // What the streamer is showing fills the screen, and their picture goes small in the corner.
+            // What the streamer is showing: between the name, signature and Save at the top and the
+            // chat at the bottom, never under them; their picture goes small in the corner.
             if full, let s = watch.shown {
                 ShownContentView(kind: s.meta.kind, name: s.meta.name, size: s.meta.size, file: s.file,
-                                 progress: s.progress, failed: s.failed).ignoresSafeArea()
+                                 progress: s.progress, failed: s.failed)
+                    .padding(.top, 144).padding(.bottom, 84)
             }
 
             // The picture: full screen, small in the corner, or the floating window. Always this same view (and player).
