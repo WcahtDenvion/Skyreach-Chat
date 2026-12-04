@@ -1852,7 +1852,10 @@ private fun App(proto: String) {
                         openChat = Chat(c.name, "", "", devicePub = c.devicePub, identityPub = c.identityPub, isContact = true)
                     },
                 )
-                tab == TAB_SETTINGS -> ProfileScreen(
+                tab == TAB_SETTINGS -> {
+                // Back from Settings goes to Chats, as it does from Contacts and Calls.
+                BackHandler { tab = TAB_CHATS }
+                ProfileScreen(
                     identity, tab,
                     currentHost = Server.host,
                     onTab = { tab = it },
@@ -1877,6 +1880,7 @@ private fun App(proto: String) {
                         android.widget.Toast.makeText(ctx, "Server set to $h", android.widget.Toast.LENGTH_SHORT).show()
                     },
                 )
+                }
                 else -> ChatListScreen(
                     chats = chatRows,
                     contacts = contacts,

@@ -1698,7 +1698,8 @@ struct ChatListView: View {
                                             .background(on ? chipOn : Color.white)
                                             .clipShape(Capsule())
                                             .overlay(Capsule().strokeBorder(on ? chipOn : chipLine, lineWidth: 1))
-                                            .onTapGesture { filter = f }
+                                            // Tapping the chosen filter again goes back to All.
+                                            .onTapGesture { hideKeyboard(); filter = filter == f ? .all : f }
                                     }
                                 }
                                 .padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 6)
@@ -1710,7 +1711,7 @@ struct ChatListView: View {
                         ForEach(rows.indices, id: \.self) { i in
                             let c = rows[i]
                             ChatListRow(c).contentShape(Rectangle())
-                                .onTapGesture { onOpen(c) }
+                                .onTapGesture { hideKeyboard(); onOpen(c) }
                                 .contextMenu {
                                     if tab == TAB_CHATS && (c.isContact || !c.group.isEmpty) {
                                         Button(action: { onFavourite(c, !c.fav) }) {
@@ -1742,10 +1743,14 @@ struct ChatListView: View {
                         Color.clear.frame(height: 110)
                     }
                 }
+                // Scrolling the list means reading it: the keyboard goes.
+                .scrollDismissesKeyboard(.immediately)
             }
             BottomBar(tab: tab, onTab: onTab, chatBadge: (chats + demo).reduce(0) { $0 + $1.unread })
         }
         .background(Color.white)
+        // Search belongs to the tab it was typed in, and a new tab starts without the keyboard.
+        .onChange(of: tab) { _, _ in query = ""; hideKeyboard() }
         .alert(confirm.map { c in !c.group.isEmpty ? "Leave “\(c.name)”?" : (tab != TAB_CHATS && c.isContact ? "Delete contact" : "Delete chat") } ?? "",
                isPresented: Binding(get: { confirm != nil }, set: { if !$0 { confirm = nil } })) {
             Button(confirm.map { !$0.group.isEmpty } == true ? "Leave" : "Delete", role: .destructive) {

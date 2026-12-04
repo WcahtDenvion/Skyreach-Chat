@@ -11,10 +11,13 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -24,10 +27,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -102,7 +108,10 @@ internal fun SearchField(
     hint: String,
     modifier: Modifier = Modifier,
     bg: Color = FieldBg,
+    /** The box has the cursor (and so the keyboard) or not. */
+    onFocus: (Boolean) -> Unit = {},
 ) {
+    val focus = LocalFocusManager.current
     Row(
         modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(bg)
             .padding(horizontal = 14.dp, vertical = 11.dp),
@@ -118,7 +127,10 @@ internal fun SearchField(
                 singleLine = true,
                 textStyle = TextStyle(color = Ink, fontSize = 16.sp),
                 cursorBrush = Brush.verticalGradient(listOf(Blue, Blue)),
-                modifier = Modifier.fillMaxWidth(),
+                // The keyboard's own key (search, or the tick on a hardware keyboard's bar) puts it away.
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }, onDone = { focus.clearFocus() }),
+                modifier = Modifier.fillMaxWidth().onFocusChanged { onFocus(it.isFocused) },
             )
         }
         if (query.isNotEmpty()) {
@@ -177,6 +189,23 @@ internal fun ChatListScreen(
     var pressed by remember { mutableStateOf<Chat?>(null) }
     var confirm by remember { mutableStateOf<Chat?>(null) }
     val lives by LiveInvites.active.collectAsState()
+    val focus = LocalFocusManager.current
+    var searching by remember { mutableStateOf(false) }
+    val listState = rememberLazyListState()
+    // Search belongs to the tab it was typed in, and a new tab starts without the keyboard:
+    // left up, it (or a hardware keyboard's floating bar) sat over the list on every tab.
+    LaunchedEffect(tab) { query = ""; focus.clearFocus() }
+    // Scrolling the list means reading it: the keyboard goes.
+    LaunchedEffect(listState.isScrollInProgress) { if (listState.isScrollInProgress) focus.clearFocus() }
+    // The phone's back steps out one thing at a time, as other messengers do: the search,
+    // then a filter, then Contacts / Calls back to Chats. Only on Chats does it leave the app.
+    BackHandler(enabled = searching || query.isNotEmpty() || filter != ListFilter.ALL || tab != TAB_CHATS) {
+        when {
+            searching || query.isNotEmpty() -> { query = ""; focus.clearFocus() }
+            tab == TAB_CHATS && filter != ListFilter.ALL -> filter = ListFilter.ALL
+            else -> onTab(TAB_CHATS)
+        }
+    }
 
     val contactRows = contacts.sortedBy { it.name.lowercase() }.map {
         Chat(it.name, contactLine(it), "", devicePub = it.devicePub, identityPub = it.identityPub, isContact = true)
@@ -243,6 +272,7 @@ internal fun ChatListScreen(
             }
             LazyColumn(
                 Modifier.weight(1f),
+                state = listState,
                 // clear the floating bar so the last row stays tappable
                 contentPadding = PaddingValues(bottom = 110.dp),
             ) {
@@ -257,6 +287,7 @@ internal fun ChatListScreen(
                         query, { query = it },
                         if (tab == TAB_CHATS) "Search chats" else "Search name or number",
                         Modifier.padding(horizontal = 16.dp),
+                        onFocus = { searching = it },
                     )
                 }
                 if (tab == TAB_CHATS) item {
@@ -265,7 +296,11 @@ internal fun ChatListScreen(
                             .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 6.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        for (f in ListFilter.values()) ListChip(f.label, filter == f) { filter = f }
+                        // Tapping the chosen filter again goes back to All.
+                        for (f in ListFilter.values()) ListChip(f.label, filter == f) {
+                            focus.clearFocus()
+                            filter = if (filter == f) ListFilter.ALL else f
+                        }
                     }
                 }
                 // friends live right now, and you're invited; then public lives anyone can watch
@@ -276,7 +311,7 @@ internal fun ChatListScreen(
                     }
                 }
                 items(rows) { c ->
-                    ChatListRow(c, onClick = { onOpen(c) }, onLongClick = { pressed = c })
+                    ChatListRow(c, onClick = { focus.clearFocus(); onOpen(c) }, onLongClick = { focus.clearFocus(); pressed = c })
                 }
                 if (rows.isEmpty()) item {
                     EmptyList(

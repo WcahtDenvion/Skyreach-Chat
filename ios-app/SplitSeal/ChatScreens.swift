@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /*
  The "New chat" sheet and the group screens: picking members, naming the group, group info
@@ -7,6 +8,11 @@ import SwiftUI
 */
 
 let sheetBg = Color(hex: 0xF2F3F5)
+
+/// Put the keyboard away, wherever the cursor is.
+func hideKeyboard() {
+    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+}
 let fieldBg = Color(hex: 0xEFF1F4)
 let chipLine = Color(hex: 0xD5DAE0)
 let chipOn = Color(hex: 0xDCEEFD)
@@ -60,6 +66,7 @@ struct SearchField: View {
                 .font(.system(size: 17)).foregroundColor(.dvInk)
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
+                .submitLabel(.search) // its key puts the keyboard away
             if !query.isEmpty {
                 Button(action: { query = "" }) {
                     Image(systemName: "xmark.circle.fill").foregroundColor(.dvSub).font(.system(size: 16))
