@@ -470,7 +470,73 @@ pub(crate) fn live_check_comment_json(stream_hex: &str, comment_json: &str) -> S
     }
 }
 
+// ── public lives ("anyone on Denvion") ──────────────────────────────────────
+//
+// A public live is the same stream, but its key goes into a signed card on the relays' `/lives`
+// list (seal_core::public_live) instead of into invites, so anyone with the app can watch.
+// Segments and chat stay signed: nobody can fake what the streamer showed or said, or post a
+// card for someone else's live.
+
+/// My public live's card: `{ok, card}`. `key_hex` empty (and `ended`) for the last card.
+pub(crate) fn live_public_card_json(identity_seed_hex: &str, stream_hex: &str, device_pub_hex: &str, epoch: u32, key_hex: &str, ended: bool, meta: &str) -> String {
+    let (Some(stream), Some(device)) = (hex32(stream_hex), hex32(device_pub_hex)) else {
+        return bad("bad stream id or device pubkey");
+    };
+    let key = if ended { None } else {
+        let Some(k) = hex32(key_hex) else { return bad("bad key") };
+        Some(k)
+    };
+    if meta.len() > seal_core::public_live::MAX_META {
+        return bad("meta too big");
+    }
+    let me = sc::SignId::from_seed(&seed_from_hex(identity_seed_hex));
+    let card = seal_core::public_live::sign_card(&me, &stream, &device, epoch, key.as_ref(), ended, meta, now_unix());
+    json!({ "ok": true, "card": card }).to_string()
+}
+
+/// Check a card from `/lives`: `{ok, stream, from, device, epoch, key, ts, ended, meta}`.
+pub(crate) fn live_check_public_json(card_json: &str) -> String {
+    let Ok(v): Result<Value, _> = serde_json::from_str(card_json) else { return bad("bad card") };
+    match seal_core::public_live::check_card(&v) {
+        Ok(c) => json!({
+            "ok": true,
+            "stream": hex::encode(c.stream),
+            "from": hex::encode(c.from),
+            "device": hex::encode(c.device),
+            "epoch": c.epoch,
+            "key": c.key.map(hex::encode).unwrap_or_default(),
+            "ts": c.ts,
+            "ended": c.ended,
+            "meta": c.meta,
+        })
+        .to_string(),
+        Err(why) => bad(why),
+    }
+}
+
 // ── C ABI (iOS) ─────────────────────────────────────────────────────────────
+
+/// # Safety
+/// All pointer arguments must be null or valid NUL-terminated C strings.
+#[no_mangle]
+pub unsafe extern "C" fn ss_live_public_card(
+    identity_seed: *const c_char,
+    stream: *const c_char,
+    device_pub: *const c_char,
+    epoch: u32,
+    key: *const c_char,
+    ended: u32,
+    meta: *const c_char,
+) -> *mut c_char {
+    to_c(live_public_card_json(&cstr(identity_seed), &cstr(stream), &cstr(device_pub), epoch, &cstr(key), ended != 0, &cstr(meta)))
+}
+
+/// # Safety
+/// `card` must be null or a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn ss_live_check_public(card: *const c_char) -> *mut c_char {
+    to_c(live_check_public_json(&cstr(card)))
+}
 
 /// # Safety
 /// All pointer arguments must be null or valid NUL-terminated C strings.
@@ -721,6 +787,37 @@ pub extern "system" fn Java_com_denvion_splitseal_SealCore_nativeLiveCheckCommen
     ret(env, live_check_comment_json(&st, &cj))
 }
 
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_denvion_splitseal_SealCore_nativeLivePublicCard<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    identity_seed: JString<'local>,
+    stream: JString<'local>,
+    device_pub: JString<'local>,
+    epoch: jint,
+    key: JString<'local>,
+    ended: jint,
+    meta: JString<'local>,
+) -> jstring {
+    let is = jstr(&mut env, &identity_seed);
+    let st = jstr(&mut env, &stream);
+    let dp = jstr(&mut env, &device_pub);
+    let k = jstr(&mut env, &key);
+    let m = jstr(&mut env, &meta);
+    ret(env, live_public_card_json(&is, &st, &dp, epoch.max(0) as u32, &k, ended != 0, &m))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_denvion_splitseal_SealCore_nativeLiveCheckPublic<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    card: JString<'local>,
+) -> jstring {
+    let c = jstr(&mut env, &card);
+    ret(env, live_check_public_json(&c))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -742,6 +839,44 @@ mod tests {
         let d = std::env::temp_dir().join(format!("live-test-{}", hex::encode(&sc::random_32()[..6])));
         std::fs::create_dir_all(&d).unwrap();
         d.join(name).to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn a_stranger_watches_a_public_live_from_its_card() {
+        let (is, ip, _, dp) = person();
+        let s = j(&live_new_json());
+        let (stream, key) = (s["stream"].as_str().unwrap(), s["key"].as_str().unwrap());
+        let meta = r#"{"title":"open","mode":"public"}"#;
+        let made = j(&live_public_card_json(&is, stream, &dp, 0, key, false, meta));
+        assert_eq!(made["ok"], true, "{made}");
+        let card = made["card"].to_string();
+
+        // anyone: check the card, take the key, open a segment, read the chat
+        let c = j(&live_check_public_json(&card));
+        assert_eq!(c["ok"], true, "{c}");
+        assert_eq!((c["from"].as_str(), c["device"].as_str(), c["meta"].as_str()), (Some(ip.as_str()), Some(dp.as_str()), Some(meta)));
+        let plain = tmp("pp");
+        std::fs::write(&plain, b"public picture").unwrap();
+        let blob = tmp("pb");
+        assert_eq!(j(&live_seal_segment_json(&is, stream, 0, 0, "", key, &plain, &blob))["ok"], true);
+        let keys = json!({ "0": c["key"] }).to_string();
+        let out = tmp("po");
+        assert_eq!(j(&live_open_segment_json(stream, c["from"].as_str().unwrap(), &keys, &blob, &out))["ok"], true);
+        assert_eq!(std::fs::read(&out).unwrap(), b"public picture");
+
+        // a stranger's message reaches the streamer under the same key
+        let (viewer_is, viewer_ip, _, _) = person();
+        let said = j(&live_comment_json(&viewer_is, stream, 0, c["key"].as_str().unwrap(), "Sam", "hello"));
+        let opened = j(&live_open_comment_json(stream, &keys, &said["note"].to_string()));
+        assert_eq!((opened["ok"].as_bool(), opened["from"].as_str()), (Some(true), Some(viewer_ip.as_str())));
+
+        // the end card carries no key; a changed card fails
+        let end = j(&live_public_card_json(&is, stream, &dp, 0, "", true, meta));
+        let e = j(&live_check_public_json(&end["card"].to_string()));
+        assert_eq!((e["ended"].as_bool(), e["key"].as_str()), (Some(true), Some("")));
+        let mut bad = made["card"].clone();
+        bad["meta"] = json!("{}");
+        assert_eq!(j(&live_check_public_json(&bad.to_string()))["ok"], false);
     }
 
     #[test]

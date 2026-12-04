@@ -8,6 +8,7 @@ description = "DSCP-1 protocol core: canonical objects, client state machine, mo
 [dependencies]
 seal-crypto = { path = "../seal-crypto" }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1" # public live cards (public_live.rs)
 bincode = "1"
 anyhow = "1"
 bs58 = "0.5"

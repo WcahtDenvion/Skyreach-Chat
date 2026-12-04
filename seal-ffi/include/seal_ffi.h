@@ -170,6 +170,12 @@ char *ss_live_comment(const char *identity_seed, const char *stream, uint32_t ep
                       const char *key, const char *name, const char *text);
 char *ss_live_open_comment(const char *stream, const char *keys_json, const char *note_json);
 char *ss_live_check_comment(const char *stream, const char *comment_json);
+/* Public lives ("anyone on Denvion"): the live's key goes into a signed card on the relays'
+ * /lives list instead of into invites. ss_live_public_card -> {ok, card} (key "" and ended=1 for
+ * the last card); ss_live_check_public -> {ok, stream, from, device, epoch, key, ts, ended, meta}. */
+char *ss_live_public_card(const char *identity_seed, const char *stream, const char *device_pub,
+                          uint32_t epoch, const char *key, uint32_t ended, const char *meta);
+char *ss_live_check_public(const char *card);
 
 /* Free a string returned by any ss_* function. Safe on NULL. */
 void ss_free(char *ptr);

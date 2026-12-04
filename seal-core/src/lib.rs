@@ -16,6 +16,9 @@ use seal_crypto as sc;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
+/// Public lives: the signed card on the relays' `/lives` list.
+pub mod public_live;
+
 pub const CHAIN_ID: u64 = 7789;
 /// DSCP-2: adds FastSeal pre-confirmations alongside StrictSeal L1-finality vault mode.
 pub const PROTOCOL_VERSION: u16 = 2;

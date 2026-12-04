@@ -16,6 +16,8 @@
 //!   GET  /blob/<hash>                 the piece (fetched from a peer if not here yet)
 //!   POST /pending/<seal_id>           {token, add, done, cancel}: pieces of a send in progress
 //!   GET  /pending/<seal_id>           → {hashes, done, cancelled}: what the recipient prefetches
+//!   POST /lives                       a signed public-live card (seal_core::public_live), kept 40 s
+//!   GET  /lives                       → {lives: [cards]}: the public lives anyone can watch now
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write as _};
@@ -52,7 +54,27 @@ struct Relay {
     /// "Is typing" notes, mailbox tag -> (arrived, note). Memory only: never logged, never
     /// copied to peers (the sender posts to every relay), gone after [`TYPING_KEEP`].
     typing: Mutex<HashMap<String, Vec<(Instant, String)>>>,
+    /// Public lives ("anyone on Denvion"): stream hex -> its newest signed card. Memory only,
+    /// like typing notes: the streamer posts to every relay and repeats it every few seconds.
+    lives: Mutex<HashMap<String, LiveCard>>,
 }
+
+/// A public live's card, as this relay keeps it.
+struct LiveCard {
+    at: Instant,
+    from: [u8; 32],
+    ts: u64,
+    json: String,
+}
+
+/// A card not repeated for this long is gone (the streamer repeats it every 10 s; an ended card
+/// stays this long too, so viewers see it end).
+const LIVE_CARD_KEEP: Duration = Duration::from_secs(40);
+/// Cards kept in all, and how many one answer lists.
+const MAX_LIVE_CARDS: usize = 5_000;
+const MAX_LIVES_LISTED: usize = 300;
+/// A card's own time may differ from the relay's by this much (phones keep network time).
+const LIVE_CARD_SKEW_S: u64 = 120;
 
 /// How long a typing note is handed out. The sender repeats it every few seconds while typing.
 const TYPING_KEEP: Duration = Duration::from_secs(15);
@@ -154,6 +176,7 @@ pub fn serve_relay(addr: &str) -> Result<()> {
         replicate: Mutex::new(replicate_tx),
         pending: Mutex::new(HashMap::new()),
         typing: Mutex::new(HashMap::new()),
+        lives: Mutex::new(HashMap::new()),
     });
 
     // Copy new blobs to the peers, two at a time, off the request path.
@@ -428,6 +451,22 @@ fn handle_request(relay: &Relay, mut req: tiny_http::Request) {
                 None => (404, json_err("no such pending send")),
             }
         }
+        // Public lives: anyone may post a card, but only for a live they sign, and only the
+        // signer can replace or end it. The relay can watch these lives (the key is in the card):
+        // that is what "public" means.
+        (tiny_http::Method::Post, "/lives") => match read_json_body(&mut req) {
+            Err(e) => (400, json_err(&e)),
+            Ok(buf) if buf.len() > seal_core::public_live::MAX_CARD => (413, json_err("card too big")),
+            Ok(buf) => post_live_card(relay, &buf),
+        },
+        (tiny_http::Method::Get, "/lives") => {
+            let mut map = relay.lives.lock().unwrap_or_else(|p| p.into_inner());
+            map.retain(|_, c| c.at.elapsed() < LIVE_CARD_KEEP);
+            let mut cards: Vec<&LiveCard> = map.values().collect();
+            cards.sort_by(|a, b| b.ts.cmp(&a.ts));
+            let list = cards.iter().take(MAX_LIVES_LISTED).map(|c| c.json.as_str()).collect::<Vec<_>>().join(",");
+            (200, format!(r#"{{"lives":[{list}]}}"#))
+        }
         // live metrics for the status dashboard (this node's view).
         (tiny_http::Method::Get, "/stats") => {
             let now_min = (now_unix() / 60) * 60;
@@ -458,6 +497,34 @@ fn handle_request(relay: &Relay, mut req: tiny_http::Request) {
     let header = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
     let response = tiny_http::Response::from_string(body).with_status_code(code).with_header(header);
     let _ = req.respond(response);
+}
+
+/// Check and keep a public-live card. One live per person: a newer live replaces their older one.
+fn post_live_card(relay: &Relay, body: &str) -> (u16, String) {
+    let Ok(v) = serde_json::from_str::<Value>(body) else { return (400, json_err("not JSON")) };
+    let card = match seal_core::public_live::check_card(&v) {
+        Ok(c) => c,
+        Err(why) => return (400, json_err(why)),
+    };
+    if card.ts.abs_diff(now_unix().max(0) as u64) > LIVE_CARD_SKEW_S {
+        return (400, json_err("card time is off"));
+    }
+    let stream = hex::encode(card.stream);
+    let mut map = relay.lives.lock().unwrap_or_else(|p| p.into_inner());
+    map.retain(|_, c| c.at.elapsed() < LIVE_CARD_KEEP);
+    if let Some(old) = map.get(&stream) {
+        if old.from != card.from {
+            return (403, json_err("another person's live"));
+        }
+        if card.ts < old.ts {
+            return (409, json_err("older than the card here"));
+        }
+    } else if map.len() >= MAX_LIVE_CARDS {
+        return (503, json_err("busy"));
+    }
+    map.retain(|s, c| c.from != card.from || *s == stream || c.ts > card.ts);
+    map.insert(stream, LiveCard { at: Instant::now(), from: card.from, ts: card.ts, json: v.to_string() });
+    (200, r#"{"status":"ok"}"#.to_string())
 }
 
 fn is_hash_name(name: &str) -> bool {
@@ -760,5 +827,63 @@ impl DeliveryRelayClient {
             .send()?
             .error_for_status()?;
         Ok(resp.json()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use seal_core::public_live::sign_card;
+    use seal_crypto as sc;
+    use serde_json::Value;
+
+    fn post(http: &reqwest::blocking::Client, base: &str, card: &Value) -> u16 {
+        http.post(format!("{base}/lives")).body(card.to_string()).send().map(|r| r.status().as_u16()).unwrap_or(0)
+    }
+
+    fn listed(http: &reqwest::blocking::Client, base: &str) -> Vec<Value> {
+        let v: Value = http.get(format!("{base}/lives")).send().unwrap().json().unwrap();
+        v["lives"].as_array().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn public_lives_list_takes_only_signed_cards_from_their_owner() {
+        let dir = std::env::temp_dir().join(format!("relay-lives-{}", std::process::id()));
+        std::env::set_var("WCAHT_RELAY_DATA", dir.to_string_lossy().to_string());
+        let addr = "127.0.0.1:39771";
+        std::thread::spawn(move || super::serve_relay(addr));
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let base = format!("http://{addr}");
+        let http = reqwest::blocking::Client::new();
+        let now = seal_core::now_unix();
+
+        let me = sc::SignId::from_seed(&[1u8; 32]);
+        let other = sc::SignId::from_seed(&[2u8; 32]);
+        let (stream, device, key) = ([9u8; 32], [3u8; 32], [4u8; 32]);
+        let card = sign_card(&me, &stream, &device, 0, Some(&key), false, r#"{"title":"hi"}"#, now);
+        assert_eq!(post(&http, &base, &card), 200);
+        assert_eq!(listed(&http, &base).len(), 1);
+
+        // tampered, or someone else's card for my stream: refused
+        let mut bad = card.clone();
+        bad["meta"] = Value::String("{}".into());
+        assert_eq!(post(&http, &base, &bad), 400);
+        let theirs = sign_card(&other, &stream, &device, 0, None, true, "{}", now + 1);
+        assert_eq!(post(&http, &base, &theirs), 403);
+        // an old card (replayed) is refused
+        let stale = sign_card(&me, &[8u8; 32], &device, 0, Some(&key), false, "{}", now - 1000);
+        assert_eq!(post(&http, &base, &stale), 400);
+
+        // my newer live replaces my older one; the end card replaces the live one
+        let next = sign_card(&me, &[7u8; 32], &device, 0, Some(&key), false, "{}", now + 2);
+        assert_eq!(post(&http, &base, &next), 200);
+        let l = listed(&http, &base);
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0]["stream"], hex::encode([7u8; 32]));
+        let end = sign_card(&me, &[7u8; 32], &device, 0, None, true, "{}", now + 3);
+        assert_eq!(post(&http, &base, &end), 200);
+        assert_eq!(listed(&http, &base)[0]["ended"], true);
+        // ...and nobody can bring it back with an older card
+        assert_eq!(post(&http, &base, &next), 409);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
