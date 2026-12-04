@@ -518,6 +518,12 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
     /// Parts whose piece list is on every relay.
     private var made = Set<Int>()
     private var listWriters: [String: DispatchQueue] = [:]
+    /// Pieces waiting to go onto each relay's list, oldest first. Under `lock`.
+    private var listBacklog: [String: [(part: String, name: String)]] = [:]
+    /// Relays with an update already queued in their writer (at most one waits at a time). Under `lock`.
+    private var listDue = Set<String>()
+    /// Per relay: pieces listed, updates sent. Under `lock`.
+    private var listStats: [String: (pieces: Int, updates: Int)] = [:]
     private var relayCache: (list: [String], at: Date) = ([], .distantPast)
     private let dir: URL
 
@@ -672,6 +678,60 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
         }
     }
 
+    /// Put a stored piece on these relays' lists. Each relay has one writer, so its list grows in
+    /// order and a slow update never holds the next segment; the writer sends everything queued for
+    /// its relay in one update per part, so a far relay stays one round trip behind at most. One
+    /// update per segment could not keep up with RPC2 from Sydney (~0.58 s a request, two segments
+    /// a second): its list fell further behind for as long as the live ran. Same as Android.
+    private func addToLists(_ relays: [String], _ partId: String, _ name: String) {
+        for relay in relays {
+            lock.withLock { listBacklog[relay, default: []].append((part: partId, name: name)) }
+            scheduleListUpdate(relay)
+        }
+    }
+
+    private func scheduleListUpdate(_ relay: String) {
+        let first = lock.withLock { listDue.insert(relay).inserted }
+        guard first else { return } // the queued update will take this piece too
+        writer(relay).async { [self] in
+            lock.withLock { _ = listDue.remove(relay) } // pieces added from here on get an update of their own
+            sendListUpdate(relay)
+        }
+    }
+
+    /// On the relay's writer queue: everything queued, one request per part, in order.
+    private func sendListUpdate(_ relay: String) {
+        let batch = lock.withLock { () -> [(part: String, name: String)] in
+            let b = listBacklog[relay] ?? []
+            listBacklog[relay] = []
+            return b
+        }
+        var i = 0
+        while i < batch.count {
+            let start = i
+            let part = batch[i].part
+            var names: [String] = []
+            while i < batch.count && batch[i].part == part {
+                names.append(batch[i].name)
+                i += 1
+            }
+            guard let body = lvString(["token": token, "add": names] as [String: Any]) else { continue }
+            let code = postJSON("\(relay)/pending/\(part)", body)
+            if code == -1 || code >= 500 {
+                // Not taken: back to the front, in order; the next update tries them again.
+                let rest = Array(batch[start...])
+                lock.withLock { listBacklog[relay] = rest + (listBacklog[relay] ?? []) }
+                return
+            }
+            if (200..<300).contains(code) {
+                lock.withLock {
+                    let s = listStats[relay] ?? (pieces: 0, updates: 0)
+                    listStats[relay] = (pieces: s.pieces + names.count, updates: s.updates + 1)
+                }
+            }
+        }
+    }
+
     private func upload() {
         defer { uploaderDone.signal() }
         var slow = false
@@ -740,13 +800,8 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
             let took = Int(Date().timeIntervalSince(t0) * 1000)
             if took > LIVE_HEDGE_MS { print("Live: segment \(seg) stored on \(home) after \(took) ms") }
             setError(nil)
-            guard let add = lvString(["token": token, "add": [name]] as [String: Any]) else { continue }
-            // The home relay's list first (most viewers read there), the rest behind it. Each relay
-            // has one writer, so its list grows in order, and a slow list update waits in that
-            // writer instead of holding the next segment.
-            for relay in [home] + rs.filter({ $0 != home }) {
-                writer(relay).async { postJSON("\(relay)/pending/\(partId)", add) }
-            }
+            // The home relay's list first (most viewers read there), the rest behind it.
+            addToLists([home] + rs.filter({ $0 != home }), partId, name)
             if cur.n % 20 == 0 {
                 print("Live: segment \(cur.n) (\(bytes.count / 1000) KB, epoch \(cur.ep)) out in \(Int(Date().timeIntervalSince(t0) * 1000)) ms")
             }
@@ -869,13 +924,19 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
         lock.withLock { running = false }
         queueSignal.signal()
         _ = uploaderDone.wait(timeout: .now() + 4)
-        // The last pieces' list updates go out before "done", so no viewer stops reading short.
+        // The last pieces' list updates go out before "done", so no viewer stops reading short
+        // (one more update per relay, for pieces a failed update put back).
+        for relay in lock.withLock({ Array(listWriters.keys) }) { scheduleListUpdate(relay) }
         let drained = DispatchGroup()
         for q in lock.withLock({ Array(listWriters.values) }) {
             drained.enter()
             q.async { drained.leave() }
         }
         _ = drained.wait(timeout: .now() + 4)
+        for (relay, s) in lock.withLock({ listStats }) {
+            let left = lock.withLock { listBacklog[relay]?.count ?? 0 }
+            print("Live: list on \(relay): \(s.pieces) pieces in \(s.updates) updates, \(left) left")
+        }
         let s = lock.withLock { (n: n, prev: prev, ep: epoch, squad: audienceNow.filter { !$0.devicePub.isEmpty }, watched: everWatched) }
         let parts = s.n == 0 ? 0 : Int((s.n - 1) / Int64(LIVE_PART_SEGMENTS)) + 1
         let seconds = Int64(Date().timeIntervalSince(startedAt))

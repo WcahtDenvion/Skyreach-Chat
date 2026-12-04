@@ -355,6 +355,12 @@ internal class LiveSession(ctx: Context, audience: List<LiveFriend>, val title: 
     private var partReady = -1
     /** One thread per relay, so each relay's piece list grows strictly in order. */
     private val listWriters = ConcurrentHashMap<String, java.util.concurrent.ExecutorService>()
+    /** Pieces waiting to go onto each relay's list: (part id, piece name), oldest first. */
+    private val listBacklog = ConcurrentHashMap<String, LinkedBlockingDeque<Pair<String, String>>>()
+    /** Per relay: an update is already queued in its writer (at most one waits at a time). */
+    private val listDue = ConcurrentHashMap<String, AtomicBoolean>()
+    /** Per relay: pieces listed, updates sent. Touched only by that relay's writer thread. */
+    private val listStats = ConcurrentHashMap<String, IntArray>()
     /** Segment uploads: a stuck one keeps its thread until it times out while the next relay takes over. */
     private val putPool = Executors.newCachedThreadPool()
 
@@ -395,6 +401,50 @@ internal class LiveSession(ctx: Context, audience: List<LiveFriend>, val title: 
     private val uploader = Thread({ upload() }, "live-up")
     /** Parts whose piece list is on every relay. */
     private val made: MutableSet<Int> = ConcurrentHashMap.newKeySet()
+
+    /**
+     * Put a stored piece on these relays' lists. Each relay has one writer, so its list grows in
+     * order and a slow update never holds the next segment; the writer sends everything queued for
+     * its relay in one update per part, so a far relay stays one round trip behind at most. One
+     * update per segment could not keep up with RPC2 from Sydney (~0.58 s a request, two segments
+     * a second): its list fell further behind for as long as the live ran.
+     */
+    private fun addToLists(relays: List<String>, partId: String, name: String) {
+        for (relay in relays) {
+            listBacklog.getOrPut(relay) { LinkedBlockingDeque() }.add(partId to name)
+            scheduleListUpdate(relay)
+        }
+    }
+
+    private fun scheduleListUpdate(relay: String) {
+        val due = listDue.getOrPut(relay) { AtomicBoolean(false) }
+        if (!due.compareAndSet(false, true)) return // the queued update will take this piece too
+        listWriters.getOrPut(relay) { Executors.newSingleThreadExecutor() }.execute {
+            due.set(false) // pieces added from here on get an update of their own
+            sendListUpdate(relay)
+        }
+    }
+
+    /** On the relay's writer thread: everything queued, one request per part, in order. */
+    private fun sendListUpdate(relay: String) {
+        val queued = listBacklog[relay] ?: return
+        val batch = ArrayList<Pair<String, String>>()
+        queued.drainTo(batch)
+        var i = 0
+        while (i < batch.size) {
+            val start = i
+            val part = batch[i].first
+            val names = JSONArray()
+            while (i < batch.size && batch[i].first == part) names.put(batch[i++].second)
+            val code = httpPost("$relay/pending/$part", JSONObject().put("token", token).put("add", names).toString())
+            if (code == -1 || code >= 500) {
+                // Not taken: back to the front, in order; the next update tries them again.
+                for (p in batch.subList(start, batch.size).asReversed()) queued.addFirst(p)
+                return
+            }
+            if (code in 200..299) listStats.getOrPut(relay) { IntArray(2) }.let { it[0] += names.length(); it[1]++ }
+        }
+    }
 
     private fun makeList(part: Int) {
         if (part in made) return
@@ -520,13 +570,8 @@ internal class LiveSession(ctx: Context, audience: List<LiveFriend>, val title: 
                     continue
                 }
                 error.value = null
-                val add = JSONObject().put("token", token).put("add", JSONArray().put(name)).toString()
-                // The home relay's list first (most viewers read there), the rest behind it. Each
-                // relay has one writer, so its list grows in order, and a slow list update waits
-                // in that writer instead of holding the next segment.
-                for (relay in listOf(home) + relays.filter { it != home }) {
-                    listWriters.getOrPut(relay) { Executors.newSingleThreadExecutor() }.execute { httpPost("$relay/pending/$partId", add) }
-                }
+                // The home relay's list first (most viewers read there), the rest behind it.
+                addToLists(listOf(home) + relays.filter { it != home }, partId, name)
                 if (n % 20 == 0L) Log.i(TAG, "segment $n (${bytes.size / 1000} KB, epoch $ep) out in ${SystemClock.elapsedRealtime() - t0} ms")
                 prev = name
                 n++
@@ -634,10 +679,13 @@ internal class LiveSession(ctx: Context, audience: List<LiveFriend>, val title: 
         encoder.stop()
         running.set(false)
         runCatching { uploader.join(4000) }
-        // The last pieces' list updates go out before "done", so no viewer stops reading short.
+        // The last pieces' list updates go out before "done", so no viewer stops reading short
+        // (one more update per relay, for pieces a failed update put back).
+        for (relay in listWriters.keys) scheduleListUpdate(relay)
         listWriters.values.forEach { it.shutdown() }
         listWriters.values.forEach { runCatching { it.awaitTermination(4, TimeUnit.SECONDS) } }
         putPool.shutdown()
+        for ((relay, s) in listStats) Log.i(TAG, "list on $relay: ${s[0]} pieces in ${s[1]} updates, ${listBacklog[relay]?.size ?: 0} left")
         val parts = if (n == 0L) 0 else ((n - 1) / LIVE_PART_SEGMENTS).toInt() + 1
         val seconds = (System.currentTimeMillis() - startedAt) / 1000
         val lastPart = (parts - 1).coerceAtLeast(0)
