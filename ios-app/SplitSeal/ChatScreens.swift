@@ -1,0 +1,537 @@
+import SwiftUI
+
+/*
+ The "New chat" sheet and the group screens: picking members, naming the group, group info
+ (mirrors Android ChatScreens.kt). The chat list itself is in ContentView.swift, next to the
+ bottom bar it shares with Settings. Groups themselves: Groups.swift.
+*/
+
+let sheetBg = Color(hex: 0xF2F3F5)
+let fieldBg = Color(hex: 0xEFF1F4)
+let chipLine = Color(hex: 0xD5DAE0)
+let chipOn = Color(hex: 0xDCEEFD)
+let dangerRed = Color(hex: 0xE0403A)
+
+/// "9:41 AM" today, "Yesterday", "Mon" within the week, then "4/12/26". `ts` in seconds.
+func chatTime(_ ts: Double) -> String {
+    guard ts > 0 else { return "" }
+    let date = Date(timeIntervalSince1970: ts)
+    let cal = Calendar.current
+    let today = cal.startOfDay(for: Date())
+    let f = DateFormatter()
+    f.locale = Locale(identifier: "en_US")
+    if date >= today {
+        f.dateFormat = "h:mm a"
+    } else if date >= today.addingTimeInterval(-86_400) {
+        return "Yesterday"
+    } else if date >= today.addingTimeInterval(-6 * 86_400) {
+        f.dateFormat = "EEE"
+    } else {
+        f.dateFormat = "d/M/yy"
+    }
+    return f.string(from: date)
+}
+
+/// What a contact row says under the name.
+func contactLine(_ c: Contact) -> String {
+    if !c.phone.isEmpty { return c.phone }
+    if !c.address.isEmpty { return String(c.address.prefix(14)) + "…" }
+    return "Denvion"
+}
+
+struct GroupAvatar: View {
+    let name: String
+    let size: CGFloat
+    init(_ name: String, _ size: CGFloat) { self.name = name; self.size = size }
+    var body: some View {
+        Circle().fill(avatarColor(name).opacity(0.16)).frame(width: size, height: size)
+            .overlay(Image(systemName: "person.3.fill").font(.system(size: size * 0.32)).foregroundColor(avatarColor(name)))
+    }
+}
+
+struct SearchField: View {
+    @Binding var query: String
+    let hint: String
+    var bg: Color = fieldBg
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "magnifyingglass").foregroundColor(.dvSub).font(.system(size: 17))
+            TextField(hint, text: $query)
+                .font(.system(size: 17)).foregroundColor(.dvInk)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+            if !query.isEmpty {
+                Button(action: { query = "" }) {
+                    Image(systemName: "xmark.circle.fill").foregroundColor(.dvSub).font(.system(size: 16))
+                }
+            }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 11)
+        .background(bg).clipShape(Capsule())
+    }
+}
+
+private struct SectionLabel: View {
+    let text: String
+    init(_ text: String) { self.text = text }
+    var body: some View {
+        Text(text).font(.system(size: 15, weight: .semibold)).foregroundColor(.dvSub)
+            .padding(.leading, 32).padding(.top, 22).padding(.bottom, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct CardDivider: View {
+    var leading: CGFloat = 64
+    var body: some View {
+        Rectangle().fill(Color.dvHair).frame(height: 1).padding(.leading, leading)
+    }
+}
+
+private struct ActionRow: View {
+    let icon: String
+    let label: String
+    var tint: Color = .dvBlue
+    let onTap: () -> Void
+    var body: some View {
+        Button(action: onTap) {
+            HStack(spacing: 18) {
+                Image(systemName: icon).font(.system(size: 20)).foregroundColor(tint).frame(width: 30)
+                Text(label).font(.system(size: 17)).foregroundColor(tint == dangerRed ? dangerRed : .dvInk)
+                Spacer()
+            }
+            .padding(.horizontal, 18).padding(.vertical, 14)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct PersonRow: View {
+    let name: String
+    var sub: String = ""
+    var badge: String? = nil
+    var ticked: Bool? = nil
+    var body: some View {
+        HStack(spacing: 14) {
+            Avatar(name, 46)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name).font(.system(size: 17)).foregroundColor(.dvInk).lineLimit(1)
+                if !sub.isEmpty { Text(sub).font(.system(size: 13)).foregroundColor(.dvSub).lineLimit(1) }
+            }
+            Spacer()
+            if let badge {
+                Text(badge).font(.system(size: 12, weight: .semibold)).foregroundColor(.dvBlue)
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .background(chipOn).clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+            if let ticked {
+                ZStack {
+                    Circle().strokeBorder(ticked ? Color.dvBlue : chipLine, lineWidth: 2)
+                        .background(Circle().fill(ticked ? Color.dvBlue : Color.clear))
+                    if ticked { Image(systemName: "checkmark").font(.system(size: 13, weight: .bold)).foregroundColor(.white) }
+                }
+                .frame(width: 26, height: 26)
+            }
+        }
+        .padding(.horizontal, 16).padding(.vertical, 10)
+        .contentShape(Rectangle())
+    }
+}
+
+private extension View {
+    func card() -> some View {
+        self.background(Color.white).clipShape(RoundedRectangle(cornerRadius: 18)).padding(.horizontal, 16)
+    }
+}
+
+private struct LetterGroup: Identifiable {
+    let id: String
+    let people: [Contact]
+}
+
+// ─────────────────────────────── New chat ───────────────────────────────────
+
+/// "+" on the chat list: start a group, add a contact, or open a chat with someone saved.
+struct NewChatView: View {
+    let contacts: [Contact]
+    let onClose: () -> Void
+    let onNewGroup: () -> Void
+    let onNewContact: () -> Void
+    let onScan: () -> Void
+    let onOpen: (Contact) -> Void
+    @State private var query = ""
+
+    init(contacts: [Contact], onClose: @escaping () -> Void, onNewGroup: @escaping () -> Void,
+         onNewContact: @escaping () -> Void, onScan: @escaping () -> Void, onOpen: @escaping (Contact) -> Void) {
+        self.contacts = contacts; self.onClose = onClose; self.onNewGroup = onNewGroup
+        self.onNewContact = onNewContact; self.onScan = onScan; self.onOpen = onOpen
+    }
+
+    private func letters(_ q: String) -> [LetterGroup] {
+        var seen = Set<String>()
+        let shown = contacts
+            .filter { q.isEmpty || $0.name.localizedCaseInsensitiveContains(q) || $0.phone.contains(q) }
+            .filter { seen.insert($0.identityPub.isEmpty ? $0.name : $0.identityPub).inserted }
+            .sorted { $0.name.lowercased() < $1.name.lowercased() }
+        var order: [String] = []
+        var by: [String: [Contact]] = [:]
+        for c in shown {
+            let first = c.name.trimmingCharacters(in: .whitespaces).first
+            let key = first.map { $0.isLetter ? String($0).uppercased() : "#" } ?? "#"
+            if by[key] == nil { order.append(key) }
+            by[key, default: []].append(c)
+        }
+        let sorted = order.filter { $0 != "#" } + order.filter { $0 == "#" }
+        return sorted.map { LetterGroup(id: $0, people: by[$0] ?? []) }
+    }
+
+    var body: some View {
+        let q = query.trimmingCharacters(in: .whitespaces)
+        let groups = letters(q)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                ZStack {
+                    Text("New chat").font(.system(size: 18, weight: .semibold)).foregroundColor(.dvInk)
+                    HStack {
+                        Spacer()
+                        Button(action: onClose) {
+                            Image(systemName: "xmark").font(.system(size: 17, weight: .semibold)).foregroundColor(.dvInk)
+                                .frame(width: 42, height: 42).background(Color.white).clipShape(Circle())
+                        }
+                        .accessibilityLabel("Close")
+                    }
+                }
+                .padding(.horizontal, 16).padding(.vertical, 10)
+                SearchField(query: $query, hint: "Name or number", bg: .white).padding(.horizontal, 16)
+                if q.isEmpty {
+                    VStack(spacing: 0) {
+                        ActionRow(icon: "person.2.badge.plus", label: "New group", onTap: onNewGroup)
+                        CardDivider()
+                        ActionRow(icon: "person.badge.plus", label: "New contact", onTap: onNewContact)
+                        CardDivider()
+                        ActionRow(icon: "qrcode.viewfinder", label: "Scan a contact code", onTap: onScan)
+                    }
+                    .card()
+                    .padding(.top, 16)
+                }
+                SectionLabel("Contacts on Denvion")
+                if groups.isEmpty {
+                    Text(q.isEmpty ? "No contacts yet. Add someone with New contact." : "No contact matches “\(q)”.")
+                        .font(.system(size: 15)).foregroundColor(.dvSub).padding(.horizontal, 32)
+                }
+                ForEach(groups) { g in
+                    Text(g.id).font(.system(size: 13, weight: .semibold)).foregroundColor(.dvSub)
+                        .padding(.leading, 32).padding(.top, 10).padding(.bottom, 6)
+                    VStack(spacing: 0) {
+                        ForEach(g.people.indices, id: \.self) { i in
+                            let c = g.people[i]
+                            PersonRow(name: c.name, sub: contactLine(c)).onTapGesture { onOpen(c) }
+                            if i < g.people.count - 1 { CardDivider(leading: 76) }
+                        }
+                    }
+                    .card()
+                }
+            }
+            .padding(.bottom, 40)
+        }
+        .background(sheetBg.ignoresSafeArea())
+    }
+}
+
+// ─────────────────────────────── groups ─────────────────────────────────────
+
+/// Pick people for a group: `exclude` are already in it, `max` is how many more fit. `done` names
+/// the button ("Next" for a new group, "Add" for an existing one).
+struct PickMembersView: View {
+    let title: String
+    let contacts: [Contact]
+    let exclude: Set<String>
+    let max: Int
+    let done: String
+    let onBack: () -> Void
+    let onDone: ([Contact]) -> Void
+    @State private var query = ""
+    @State private var picked: [Contact] = []
+    @State private var full = false
+
+    init(title: String, contacts: [Contact], exclude: Set<String>, max: Int, done: String,
+         onBack: @escaping () -> Void, onDone: @escaping ([Contact]) -> Void) {
+        self.title = title; self.contacts = contacts; self.exclude = exclude; self.max = max
+        self.done = done; self.onBack = onBack; self.onDone = onDone
+    }
+
+    /// Only people with keys can be in a group: every message is sealed to each one's device.
+    private var eligible: [Contact] {
+        var seen = Set<String>()
+        return contacts
+            .filter { !$0.devicePub.isEmpty && !$0.identityPub.isEmpty && !exclude.contains($0.identityPub) }
+            .filter { seen.insert($0.identityPub).inserted }
+            .sorted { $0.name.lowercased() < $1.name.lowercased() }
+    }
+
+    private func isPicked(_ c: Contact) -> Bool { picked.contains { $0.identityPub == c.identityPub } }
+
+    var body: some View {
+        let q = query.trimmingCharacters(in: .whitespaces)
+        let all = eligible
+        let shown = all.filter { q.isEmpty || $0.name.localizedCaseInsensitiveContains(q) || $0.phone.contains(q) }
+        VStack(spacing: 0) {
+            HStack {
+                Button("Cancel", action: onBack).foregroundColor(.dvBlue)
+                Spacer()
+                VStack(spacing: 1) {
+                    Text(title).font(.system(size: 17, weight: .semibold)).foregroundColor(.dvInk).lineLimit(1)
+                    Text("\(picked.count) of \(max)").font(.system(size: 12)).foregroundColor(.dvSub)
+                }
+                Spacer()
+                Button(action: { onDone(picked) }) {
+                    Text(done).font(.system(size: 17, weight: .semibold))
+                        .foregroundColor(picked.isEmpty ? .dvSub : .dvBlue)
+                }
+                .disabled(picked.isEmpty)
+            }
+            .padding(.horizontal, 16).padding(.vertical, 10)
+            if !picked.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(picked) { c in
+                            VStack(spacing: 3) {
+                                Avatar(c.name, 50)
+                                    .overlay(alignment: .bottomTrailing) {
+                                        Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).foregroundColor(.white)
+                                            .frame(width: 20, height: 20).background(Color(hex: 0x9AA5B1)).clipShape(Circle())
+                                            .overlay(Circle().strokeBorder(Color.white, lineWidth: 2))
+                                    }
+                                Text(c.name.split(separator: " ").first.map(String.init) ?? c.name)
+                                    .font(.system(size: 12)).foregroundColor(.dvInk).lineLimit(1)
+                            }
+                            .frame(width: 64)
+                            .onTapGesture { picked.removeAll { $0.identityPub == c.identityPub } }
+                        }
+                    }
+                    .padding(.horizontal, 12).padding(.vertical, 6)
+                }
+            }
+            SearchField(query: $query, hint: "Search name or number").padding(.horizontal, 16).padding(.vertical, 6)
+            if all.isEmpty {
+                Text(exclude.count > 1 ? "Everyone in your contacts is already in this group."
+                     : "No contacts yet. People you add as contacts show here.")
+                    .font(.system(size: 15)).foregroundColor(.dvSub).multilineTextAlignment(.center).padding(32)
+            }
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(shown) { c in
+                        PersonRow(name: c.name, sub: contactLine(c), ticked: isPicked(c))
+                            .onTapGesture {
+                                if isPicked(c) {
+                                    picked.removeAll { $0.identityPub == c.identityPub }
+                                } else if picked.count >= max {
+                                    full = true
+                                } else {
+                                    picked.append(c)
+                                }
+                            }
+                    }
+                }
+            }
+        }
+        .background(Color.white.ignoresSafeArea())
+        .alert("A group holds up to \(GROUP_MAX_MEMBERS) people", isPresented: $full) {
+            Button("OK", role: .cancel) {}
+        }
+    }
+}
+
+/// Second step of a new group: its name.
+struct NameGroupView: View {
+    let myName: String
+    let members: [Contact]
+    let onBack: () -> Void
+    let onCreate: (String) -> Void
+    @State private var name = ""
+    @FocusState private var focused: Bool
+
+    init(myName: String, members: [Contact], onBack: @escaping () -> Void, onCreate: @escaping (String) -> Void) {
+        self.myName = myName; self.members = members; self.onBack = onBack; self.onCreate = onCreate
+    }
+
+    var body: some View {
+        let ok = !name.trimmingCharacters(in: .whitespaces).isEmpty
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack {
+                    Button("Back", action: onBack).foregroundColor(.dvBlue)
+                    Spacer()
+                    Text("New group").font(.system(size: 17, weight: .semibold)).foregroundColor(.dvInk)
+                    Spacer()
+                    Button(action: { onCreate(name.trimmingCharacters(in: .whitespaces)) }) {
+                        Text("Create").font(.system(size: 17, weight: .semibold)).foregroundColor(ok ? .dvBlue : .dvSub)
+                    }
+                    .disabled(!ok)
+                }
+                .padding(.horizontal, 16).padding(.vertical, 10)
+                HStack(spacing: 14) {
+                    GroupAvatar(name.isEmpty ? "Group" : name, 60)
+                    TextField("Group name", text: $name)
+                        .font(.system(size: 18)).foregroundColor(.dvInk)
+                        .focused($focused)
+                        .onChange(of: name) { _, v in if v.count > 60 { name = String(v.prefix(60)) } }
+                }
+                .padding(16)
+                .card()
+                .padding(.top, 8)
+                SectionLabel("MEMBERS: \(members.count + 1)")
+                VStack(spacing: 0) {
+                    PersonRow(name: myName.isEmpty ? "You" : myName, sub: "You")
+                    ForEach(members) { c in
+                        CardDivider(leading: 76)
+                        PersonRow(name: c.name, sub: contactLine(c))
+                    }
+                }
+                .card()
+                Text("Each message is sealed separately for every member, so only their phones can open it.")
+                    .font(.system(size: 13)).foregroundColor(.dvSub)
+                    .padding(.horizontal, 32).padding(.vertical, 14)
+            }
+            .padding(.bottom, 40)
+        }
+        .background(sheetBg.ignoresSafeArea())
+        .onAppear { focused = true }
+    }
+}
+
+/// Tap a group chat's name: its members, and (for the admin) adding, removing and renaming.
+struct GroupInfoView: View {
+    let group: ChatGroup
+    let me: String
+    let nameOf: (GroupMember) -> String
+    let onBack: () -> Void
+    let onAddMembers: () -> Void
+    let onRemove: (GroupMember) -> Void
+    let onRename: (String) -> Void
+    let onLeave: () -> Void
+    let onDelete: () -> Void
+    let onGoLive: () -> Void
+    @State private var renaming = false
+    @State private var newName = ""
+    @State private var removing: GroupMember? = nil
+    @State private var leaving = false
+
+    init(group: ChatGroup, me: String, nameOf: @escaping (GroupMember) -> String, onBack: @escaping () -> Void,
+         onAddMembers: @escaping () -> Void, onRemove: @escaping (GroupMember) -> Void,
+         onRename: @escaping (String) -> Void, onLeave: @escaping () -> Void, onDelete: @escaping () -> Void,
+         onGoLive: @escaping () -> Void) {
+        self.group = group; self.me = me; self.nameOf = nameOf; self.onBack = onBack
+        self.onAddMembers = onAddMembers; self.onRemove = onRemove; self.onRename = onRename
+        self.onLeave = onLeave; self.onDelete = onDelete; self.onGoLive = onGoLive
+    }
+
+    private var admin: Bool { group.admin == me && !group.gone }
+
+    private func infoButton(_ icon: String, _ label: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                Image(systemName: icon).font(.system(size: 20)).foregroundColor(.dvBlue)
+                Text(label).font(.system(size: 13)).foregroundColor(.dvInk)
+            }
+            .frame(width: 96).padding(.vertical, 12)
+            .background(Color.white).clipShape(RoundedRectangle(cornerRadius: 16))
+        }
+        .buttonStyle(.plain)
+    }
+
+    var body: some View {
+        let ordered = group.members.sorted { a, b in
+            let ka = (a.identityPub != me ? 1 : 0, a.identityPub != group.admin ? 1 : 0, nameOf(a).lowercased())
+            let kb = (b.identityPub != me ? 1 : 0, b.identityPub != group.admin ? 1 : 0, nameOf(b).lowercased())
+            return ka < kb
+        }
+        ScrollView {
+            VStack(spacing: 0) {
+                HStack(spacing: 6) {
+                    Button(action: onBack) {
+                        Image(systemName: "chevron.left").font(.system(size: 20, weight: .semibold)).foregroundColor(.dvBlue)
+                    }
+                    Text("Group info").font(.system(size: 17, weight: .semibold)).foregroundColor(.dvInk)
+                    Spacer()
+                }
+                .padding(.horizontal, 14).padding(.vertical, 10)
+                GroupAvatar(group.name, 100).padding(.top, 6)
+                HStack(spacing: 8) {
+                    Text(group.name).font(.system(size: 24, weight: .bold)).foregroundColor(.dvInk)
+                        .multilineTextAlignment(.center).lineLimit(2)
+                    if admin {
+                        Button(action: { newName = group.name; renaming = true }) {
+                            Image(systemName: "pencil").font(.system(size: 18, weight: .semibold)).foregroundColor(.dvBlue)
+                        }
+                        .accessibilityLabel("Rename")
+                    }
+                }
+                .padding(.horizontal, 24).padding(.top, 12)
+                Text(group.gone ? "You're no longer in this group" : "Group · \(group.members.count) members")
+                    .font(.system(size: 15)).foregroundColor(.dvSub).padding(.top, 4)
+                if !group.gone {
+                    HStack(spacing: 10) {
+                        infoButton("video.fill", "Go live", onGoLive)
+                        if admin { infoButton("person.badge.plus", "Add", onAddMembers) }
+                    }
+                    .padding(.vertical, 12)
+                }
+                SectionLabel("\(group.members.count) MEMBERS")
+                VStack(spacing: 0) {
+                    if admin && group.members.count < GROUP_MAX_MEMBERS {
+                        ActionRow(icon: "person.badge.plus", label: "Add members", onTap: onAddMembers)
+                        CardDivider()
+                    }
+                    ForEach(ordered.indices, id: \.self) { i in
+                        let m = ordered[i]
+                        let mine = m.identityPub == me
+                        PersonRow(name: mine ? "You" : nameOf(m), badge: m.identityPub == group.admin ? "Admin" : nil)
+                            .onTapGesture { if admin && !mine { removing = m } }
+                        if i < ordered.count - 1 { CardDivider(leading: 76) }
+                    }
+                }
+                .card()
+                VStack(spacing: 0) {
+                    if group.gone {
+                        ActionRow(icon: "trash", label: "Delete group", tint: dangerRed, onTap: onDelete)
+                    } else {
+                        ActionRow(icon: "rectangle.portrait.and.arrow.right", label: "Leave group", tint: dangerRed) { leaving = true }
+                    }
+                }
+                .card()
+                .padding(.top, 20)
+                Text("Messages here are sealed separately for each member, so only their phones can open them." +
+                     (admin ? " Tap someone to remove them." : ""))
+                    .font(.system(size: 13)).foregroundColor(.dvSub)
+                    .padding(.horizontal, 32).padding(.vertical, 14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.bottom, 40)
+        }
+        .background(sheetBg.ignoresSafeArea())
+        .alert("Group name", isPresented: $renaming) {
+            TextField("Group name", text: $newName)
+            Button("Save") {
+                let n = newName.trimmingCharacters(in: .whitespaces)
+                if !n.isEmpty && n != group.name { onRename(String(n.prefix(60))) }
+            }
+            Button("Cancel", role: .cancel) {}
+        }
+        .alert(removing.map { "Remove \(nameOf($0))?" } ?? "",
+               isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } })) {
+            Button("Remove", role: .destructive) { if let m = removing { onRemove(m) }; removing = nil }
+            Button("Cancel", role: .cancel) { removing = nil }
+        } message: {
+            Text("They stop getting this group's messages.")
+        }
+        .alert("Leave “\(group.name)”?", isPresented: $leaving) {
+            Button("Leave", role: .destructive) { onLeave() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("You'll stop getting its messages." +
+                 (group.admin == me && group.members.count > 1 ? " Someone else in it becomes the admin." : ""))
+        }
+    }
+}

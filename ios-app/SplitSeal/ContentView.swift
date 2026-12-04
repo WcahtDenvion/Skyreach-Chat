@@ -38,7 +38,7 @@ let TAB_SETTINGS = 3
 
 private let avatarColors: [Color] =
     [0x5B8DEF, 0xEF6F6C, 0x3FBF8F, 0xF0A84A, 0x9B7EDE, 0x48B0C7, 0xE07AAE].map { Color(hex: $0) }
-private func avatarColor(_ name: String) -> Color {
+func avatarColor(_ name: String) -> Color {
     let h = name.unicodeScalars.reduce(0) { $0 + Int($1.value) }
     return avatarColors[h % avatarColors.count]
 }
@@ -50,7 +50,15 @@ private func nowTime() -> String {
 }
 
 // ─────────────────────────────── models ─────────────────────────────────────
-struct Chat: Identifiable { let id = UUID(); let name: String; let last: String; let time: String; var unread: Int = 0; var devicePub: String = ""; var identityPub: String = ""; var isContact: Bool = false }
+struct Chat: Identifiable {
+    let id = UUID(); let name: String; let last: String; let time: String; var unread: Int = 0
+    var devicePub: String = ""; var identityPub: String = ""; var isContact: Bool = false
+    /// A group chat's id (Groups.swift); then identityPub is the transcript key "g:<id>".
+    var group: String = ""
+    /// When the last message was (unix seconds), for the order of the list (0 = never).
+    var ts: Double = 0
+    var fav: Bool = false
+}
 enum Kind { case text, image, voice }
 enum MsgState {
     case plain, sealing, opened
@@ -77,6 +85,10 @@ struct Msg: Identifiable {
     /// gradient halo. Not persisted: a timelock opens once, and reopening the chat later should
     /// show an ordinary photo, not a fresh celebration.
     var justRevealed: Bool = false
+    /// Who sent it, in a group chat (shown above the text); "" in a 1:1 chat.
+    var from: String = ""
+    /// A line about the group itself ("Maya added Tef"), shown as a small centred note.
+    var sys: Bool = false
 }
 
 /// Give up opening a seal after this many *permanent* failures (see `openFailures`).
@@ -256,17 +268,71 @@ enum Store {
         _ peer: String, _ id: String, _ text: String, _ incoming: Bool,
         media: String = "", // local path to the DECRYPTED file (this device only)
         mime: String = "",
-        destroyAt: Int64 = 0 // persisted so a self-destruct still fires after an app restart
+        destroyAt: Int64 = 0, // persisted so a self-destruct still fires after an app restart
+        // In a group chat: who sent it (identity pub) and the name to show above it.
+        from: String = "",
+        fromName: String = "",
+        // A line about the group itself rather than a message.
+        sys: Bool = false
     ) -> Bool {
         guard !peer.isEmpty else { return false }
         var a = thread(peer)
         if a.contains(where: { ($0["id"] as? String) == id }) { return false }
-        a.append(["id": id, "text": text, "incoming": incoming, "ts": Date().timeIntervalSince1970,
-                  "media": media, "mime": mime, "destroy_at": destroyAt])
+        // "seen" is MY reading of an incoming message (the chat list's unread count).
+        var o: [String: Any] = ["id": id, "text": text, "incoming": incoming, "ts": Date().timeIntervalSince1970,
+                                "media": media, "mime": mime, "destroy_at": destroyAt, "seen": !incoming]
+        if !from.isEmpty { o["from"] = from; o["from_name"] = fromName }
+        if sys { o["sys"] = true }
+        a.append(o)
+        saveThread(peer, a)
+        return true
+    }
+    private static func saveThread(_ peer: String, _ a: [[String: Any]]) {
         if let out = try? JSONSerialization.data(withJSONObject: a), let s = String(data: out, encoding: .utf8) {
             d.set(s, forKey: "thread_\(peer)")
         }
-        return true
+    }
+
+    /// The newest entry of a conversation and how many incoming ones I haven't seen.
+    static func threadSummary(_ peer: String) -> (last: [String: Any]?, unread: Int) {
+        let a = thread(peer)
+        guard let last = a.last else { return (nil, 0) }
+        // Messages from before unread counts existed count as seen, or every old chat would light
+        // up the first time this version opens.
+        let since = unreadSince()
+        let unread = a.filter { o in
+            (o["incoming"] as? Bool) == true && (o["seen"] as? Bool) == false && (o["sys"] as? Bool) != true &&
+                ((o["ts"] as? NSNumber)?.doubleValue ?? 0) >= since
+        }.count
+        return (last, unread)
+    }
+
+    /// I opened the chat: everything in it is seen.
+    static func markThreadSeen(_ peer: String) {
+        guard !peer.isEmpty else { return }
+        var a = thread(peer)
+        var changed = false
+        for i in a.indices where (a[i]["incoming"] as? Bool) == true && (a[i]["seen"] as? Bool) == false {
+            a[i]["seen"] = true
+            changed = true
+        }
+        if changed { saveThread(peer, a) }
+    }
+
+    static func unreadSince() -> Double {
+        let t = d.double(forKey: "unread_since")
+        if t > 0 { return t }
+        let now = Date().timeIntervalSince1970
+        d.set(now, forKey: "unread_since")
+        return now
+    }
+
+    /// Chats starred as favourites (transcript keys).
+    static func favourites() -> Set<String> { Set(d.stringArray(forKey: "favourites") ?? []) }
+    static func setFavourite(_ key: String, _ on: Bool) {
+        var s = favourites()
+        if on { s.insert(key) } else { s.remove(key) }
+        d.set(Array(s), forKey: "favourites")
     }
     static func clearThread(_ peer: String) { if !peer.isEmpty { d.removeObject(forKey: "thread_\(peer)") } }
 
@@ -308,6 +374,88 @@ func loadContacts() -> [Contact] {
                 devicePub: $0["device_pub"] as? String ?? "", identityPub: $0["identity_pub"] as? String ?? "",
                 phone: $0["phone"] as? String ?? "")
     }
+}
+
+/// Where an opened message belongs (see `routeIncoming`).
+struct Routed {
+    /// Transcript key: the sender's identity pub, or "g:<id>" for a group.
+    let key: String
+    /// What to show: a group message without its envelope, a group change as a sentence.
+    let text: String
+    var from: String = ""
+    var fromName: String = ""
+    var sys: Bool = false
+    var group: ChatGroup? = nil
+}
+
+/// The name I know someone by: my contact name, else `fallback`.
+func knownName(_ identityPub: String, _ fallback: String) -> String {
+    let n = Store.contacts().first { ($0["identity_pub"] as? String) == identityPub }?["name"] as? String ?? ""
+    return n.isEmpty ? fallback : n
+}
+
+/// The name in a seal's sender card ("" if none).
+func cardName(_ bundle: [String: Any]?) -> String {
+    guard let code = bundle?["sender_card"] as? String, !code.isEmpty,
+          let pj = (try? JSONSerialization.jsonObject(with: Data(SealCore.parseCard(code).utf8))) as? [String: Any],
+          (pj["ok"] as? Bool) == true else { return "" }
+    return pj["name"] as? String ?? ""
+}
+
+/// Route an opened message. A 1:1 message stays with its sender. A group message (Groups.swift)
+/// brings the group up to date and goes to the group's transcript. nil = a group message this
+/// phone must drop (not from a member).
+func routeIncoming(me: String, sender: String, cardName: String, text: String) -> Routed? {
+    guard let env = GroupEnvelope.parse(text) else { return Routed(key: sender, text: text) }
+    let fallback = env.group.member(sender)?.name ?? (cardName.isEmpty ? "Someone" : cardName)
+    let name = knownName(sender, fallback)
+    guard let up = applyGroupEnvelope(env, sender: sender, senderName: name, me: me) else {
+        print("Groups: dropped a message for group \(env.group.id.prefix(8)) from \(sender.prefix(12))")
+        return nil
+    }
+    return Routed(key: up.group.key, text: up.line, from: sender, fromName: name, sys: up.system, group: up.group)
+}
+
+/// The line under a chat's name: its newest message.
+func previewOf(_ o: [String: Any], group: Bool) -> String {
+    let text = o["text"] as? String ?? ""
+    if (o["sys"] as? Bool) == true { return text }
+    let mime = o["mime"] as? String ?? ""
+    let media = o["media"] as? String ?? ""
+    var body: String
+    if mime.isEmpty && media.isEmpty { body = text }
+    else if mime.hasPrefix("video") { body = "🎥 " + (text.isEmpty ? "Video" : text) }
+    else { body = "📷 " + (text.isEmpty ? "Photo" : text) }
+    body = body.components(separatedBy: "\n").first ?? body
+    if (o["incoming"] as? Bool) != true { return "You: " + body }
+    if group {
+        let who = o["from_name"] as? String ?? ""
+        return (who.isEmpty ? "Someone" : who) + ": " + body
+    }
+    return body
+}
+
+/// The Chats tab: every conversation that has messages, and every group, newest first.
+func buildChatRows(_ contacts: [Contact], _ groups: [ChatGroup]) -> [Chat] {
+    let favs = Store.favourites()
+    var rows: [Chat] = []
+    var seen = Set<String>()
+    for c in contacts where !c.identityPub.isEmpty && seen.insert(c.identityPub).inserted {
+        let (last, unread) = Store.threadSummary(c.identityPub)
+        // Someone never talked to is under New chat and Contacts, not here.
+        guard let last else { continue }
+        let ts = (last["ts"] as? NSNumber)?.doubleValue ?? 0
+        rows.append(Chat(name: c.name, last: previewOf(last, group: false), time: chatTime(ts), unread: unread,
+                         devicePub: c.devicePub, identityPub: c.identityPub, isContact: true,
+                         ts: ts, fav: favs.contains(c.identityPub)))
+    }
+    for g in groups {
+        let (last, unread) = Store.threadSummary(g.key)
+        let ts = last.flatMap { ($0["ts"] as? NSNumber)?.doubleValue } ?? Double(g.version) / 1000
+        rows.append(Chat(name: g.name, last: last.map { previewOf($0, group: true) } ?? "", time: chatTime(ts),
+                         unread: unread, identityPub: g.key, group: g.id, ts: ts, fav: favs.contains(g.key)))
+    }
+    return rows.sorted { $0.ts > $1.ts }
 }
 
 func qrImage(_ text: String) -> Image? {
@@ -968,6 +1116,17 @@ struct ContentView: View {
     @State private var liveFull = true
     /// "Live now": every public live on right now, anyone's.
     @State private var showLiveNow = false
+    // ── Chats list + groups (ChatScreens.swift, Groups.swift) ──
+    /// Bumped whenever a message or a group changes, so the chat list reads the store again.
+    @State private var listTick = 0
+    @State private var showNewChat = false
+    /// Picking people: "new" for a new group, else the id of the group they join.
+    @State private var pickingFor: String? = nil
+    /// People picked for a new group, while it is being named.
+    @State private var naming: [Contact]? = nil
+    @State private var groupInfo: String? = nil
+
+    private var myIdentityPub: String { identity["identity_pub"] as? String ?? "" }
 
     /// One live at a time on this phone: while I stream, Watch does nothing.
     private func startWatching(_ inv: LiveInvite) {
@@ -1014,7 +1173,8 @@ struct ContentView: View {
         return ((try? JSONSerialization.jsonObject(with: Data(j.utf8))) as? [String: Any])?["mailbox_tag"] as? String ?? ""
     }
 
-    private func deleteChat(_ c: Chat) {
+    /// Contacts tab (or a demo chat): the person and the conversation go.
+    private func deleteContact(_ c: Chat) {
         if c.isContact {
             Store.removeContact(identityPub: c.identityPub, name: c.name)
             Store.clearInbox(tag: myMailboxTag(), sender: c.identityPub)
@@ -1024,6 +1184,102 @@ struct ContentView: View {
             Store.hideChat(c.name)
             hidden = Store.hiddenChats()
         }
+        listTick += 1
+    }
+
+    /// Chats tab: the conversation goes; the contact stays. A group is left first.
+    private func deleteChat(_ c: Chat) {
+        if !c.group.isEmpty {
+            if let g = GroupStore.get(c.group) { leaveGroup(g) }
+            GroupStore.remove(c.group)
+            Store.clearThread(c.identityPub)
+            Store.setFavourite(c.identityPub, false)
+        } else if c.isContact {
+            Store.clearInbox(tag: myMailboxTag(), sender: c.identityPub)
+            Store.clearThread(c.identityPub)
+        } else {
+            deleteContact(c)
+        }
+        listTick += 1
+    }
+
+    // ── Groups (Groups.swift) ──
+    /// The device key to seal to: my own saved contact's (checked from their card) if I have one.
+    private func groupKeyFor(_ m: GroupMember) -> String {
+        contacts.first { $0.identityPub == m.identityPub && !$0.devicePub.isEmpty }?.devicePub ?? m.devicePub
+    }
+    private func memberName(_ m: GroupMember) -> String { knownName(m.identityPub, m.name) }
+    private func groupNote(_ g: ChatGroup, _ line: String) {
+        Store.addThreadMsg(g.key, "sys-\(UUID().uuidString)", line, false, sys: true)
+    }
+    /// Tell everyone in `g` (and `extra`) about a change.
+    private func groupShout(_ g: ChatGroup, _ event: String, _ body: String, extra: [GroupMember] = []) {
+        let me = myIdentityPub
+        let seed = identity["identity_seed"] as? String ?? ""
+        let card = identity["card"] as? String ?? ""
+        let keys = Dictionary((groupRecipients(g, me) + extra).map { ($0.identityPub, groupKeyFor($0)) }, uniquingKeysWith: { a, _ in a })
+        Task {
+            _ = await groupSendText(g, me: me, seed: seed, card: card, event: event, body: body,
+                                    keyFor: { keys[$0.identityPub] ?? $0.devicePub }, extra: extra)
+        }
+    }
+    private func createGroup(_ name: String, _ picked: [Contact]) {
+        let me = GroupMember(name: (identity["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Me",
+                             identityPub: myIdentityPub, devicePub: identity["device_pub"] as? String ?? "")
+        var seen = Set<String>([myIdentityPub])
+        let others = picked.filter { seen.insert($0.identityPub).inserted }
+            .map { GroupMember(name: $0.name, identityPub: $0.identityPub, devicePub: $0.devicePub) }
+        let clean = cleanGroupText(name, 60)
+        let g = ChatGroup(id: newGroupId(), name: clean.isEmpty ? "Group" : clean, admin: myIdentityPub,
+                          version: nextGroupVersion(0), members: [me] + others)
+        GroupStore.save(g)
+        groupNote(g, "You created the group “\(g.name)”")
+        groupShout(g, "new", "")
+        listTick += 1
+        openChat = Chat(name: g.name, last: "", time: "", identityPub: g.key, group: g.id)
+    }
+    private func addMembers(_ g: ChatGroup, _ picked: [Contact]) {
+        var seen = Set(g.members.map { $0.identityPub })
+        let added = picked.filter { seen.insert($0.identityPub).inserted }
+            .map { GroupMember(name: $0.name, identityPub: $0.identityPub, devicePub: $0.devicePub) }
+        guard !added.isEmpty else { return }
+        var next = g
+        next.members = Array((g.members + added).prefix(GROUP_MAX_MEMBERS))
+        next.version = nextGroupVersion(g.version)
+        GroupStore.save(next)
+        let names = added.map { $0.name }.joined(separator: ", ")
+        groupNote(next, "You added \(names)")
+        groupShout(next, "upd", "added \(names)")
+        listTick += 1
+    }
+    private func removeMember(_ g: ChatGroup, _ m: GroupMember) {
+        var next = g
+        next.members = g.members.filter { $0.identityPub != m.identityPub }
+        next.version = nextGroupVersion(g.version)
+        GroupStore.save(next)
+        groupNote(next, "You removed \(memberName(m))")
+        // They get it too, so their phone knows they are out.
+        groupShout(next, "upd", "removed \(m.name)", extra: [m])
+        listTick += 1
+    }
+    private func renameGroup(_ g: ChatGroup, _ name: String) {
+        var next = g
+        let clean = cleanGroupText(name, 60)
+        next.name = clean.isEmpty ? g.name : clean
+        next.version = nextGroupVersion(g.version)
+        GroupStore.save(next)
+        groupNote(next, "You named the group “\(next.name)”")
+        groupShout(next, "upd", "named the group “\(next.name)”")
+        listTick += 1
+    }
+    private func leaveGroup(_ g: ChatGroup) {
+        guard !g.gone else { return }
+        groupShout(g, "left", "") // with the group as it was: everyone takes me out of their list
+        var next = withoutMember(g, myIdentityPub)
+        next.gone = true
+        GroupStore.save(next)
+        groupNote(g, "You left")
+        listTick += 1
     }
 
     private func saveContact(_ first: String, _ last: String, _ phone: String) {
@@ -1041,6 +1297,11 @@ struct ContentView: View {
         }
         // tell the other side they were added (they'll get a real inbound → chat + notification)
         if let dp = scanned?["device_pub"] as? String, !dp.isEmpty { sendHello(to: dp) }
+        // Straight into the chat with them.
+        if let dp = scanned?["device_pub"] as? String, !dp.isEmpty,
+           let idp = scanned?["identity_pub"] as? String, !idp.isEmpty {
+            openChat = Chat(name: name, last: "", time: "", devicePub: dp, identityPub: idp, isContact: true)
+        }
         showNew = false; scanned = nil
     }
 
@@ -1105,20 +1366,32 @@ struct ContentView: View {
                     let bmap = item["bundle"] as? [String: Any]
                     let sender = bmap?["sender_id_pub"] as? String ?? ""
                     var senderName = "New message"
+                    var senderCard: [String: Any]? = nil
                     if let cardCode = bmap?["sender_card"] as? String, !cardCode.isEmpty {
                         let parsed = SealCore.parseCard(cardCode)
                         if let pj = (try? JSONSerialization.jsonObject(with: Data(parsed.utf8))) as? [String: Any], (pj["ok"] as? Bool) == true {
                             if let n = pj["name"] as? String, !n.isEmpty { senderName = n }
-                            if Store.addContactFromCard(pj) { contacts = loadContacts() }
+                            senderCard = pj
                         }
                     }
-                    if Store.addInbox(tag, sealId, plain, sender) {
+                    // A group message goes to the group's transcript, without its envelope.
+                    guard let rt = routeIncoming(me: myIdentityPub, sender: sender, cardName: senderName, text: plain) else { continue }
+                    // Someone who messages me becomes a contact I can reply to; everyone in a
+                    // group I'm in does not.
+                    if rt.group == nil, let pj = senderCard, Store.addContactFromCard(pj) { contacts = loadContacts() }
+                    if Store.addInbox(tag, sealId, rt.text, rt.key) {
                         // Carry the destroy deadline, or a self-destructing text received while
                         // the chat is closed is persisted with destroyAt = 0 and never burns.
-                        Store.addThreadMsg(sender, sealId, plain, true,
-                                           destroyAt: (bmap?["destroy_at"] as? NSNumber)?.int64Value ?? 0)
-                        notifyMessage(senderName, plain)
+                        Store.addThreadMsg(rt.key, sealId, rt.text, true,
+                                           destroyAt: (bmap?["destroy_at"] as? NSNumber)?.int64Value ?? 0,
+                                           from: rt.from, fromName: rt.fromName, sys: rt.sys)
+                        if let g = rt.group {
+                            notifyMessage(g.name, rt.sys ? rt.text : "\(rt.fromName): \(rt.text)")
+                        } else {
+                            notifyMessage(senderName, rt.text)
+                        }
                     }
+                    listTick += 1
                 }
             }
             try? await Task.sleep(nanoseconds: CHAT_LIST_POLL_NANOS)
@@ -1139,6 +1412,43 @@ struct ContentView: View {
                     }
                 } else if showLiveNow {
                     LiveNowView(onWatch: { startWatching($0) }, onClose: { showLiveNow = false })
+                } else if let picked = naming {
+                    NameGroupView(myName: identity["name"] as? String ?? "", members: picked,
+                                  onBack: { naming = nil; pickingFor = "new" },
+                                  onCreate: { name in naming = nil; createGroup(name, picked) })
+                } else if let target = pickingFor {
+                    let g = target == "new" ? nil : GroupStore.get(target)
+                    PickMembersView(
+                        title: g.map { "Add to \($0.name)" } ?? "Add members",
+                        contacts: contacts,
+                        exclude: Set(g?.members.map { $0.identityPub } ?? [myIdentityPub]),
+                        max: GROUP_MAX_MEMBERS - (g?.members.count ?? 1),
+                        done: g == nil ? "Next" : "Add",
+                        onBack: { pickingFor = nil },
+                        onDone: { people in
+                            pickingFor = nil
+                            if let g { addMembers(g, people) } else { naming = people }
+                        }
+                    )
+                } else if let gid = groupInfo, let g = GroupStore.get(gid) {
+                    let _ = listTick // read again after a change
+                    GroupInfoView(
+                        group: g, me: myIdentityPub, nameOf: { memberName($0) },
+                        onBack: { groupInfo = nil },
+                        onAddMembers: { pickingFor = g.id },
+                        onRemove: { removeMember(g, $0) },
+                        onRename: { renameGroup(g, $0) },
+                        onLeave: { leaveGroup(g) },
+                        onDelete: {
+                            deleteChat(Chat(name: g.name, last: "", time: "", identityPub: g.key, group: g.id))
+                            groupInfo = nil
+                            openChat = nil
+                        },
+                        onGoLive: {
+                            groupInfo = nil
+                            goLive(Set(g.members.map { $0.identityPub }.filter { $0 != myIdentityPub }))
+                        }
+                    )
                 } else if let c = openChat {
                     ConversationView(
                         chat: c,
@@ -1147,9 +1457,16 @@ struct ContentView: View {
                         myIdentitySeed: identity["identity_seed"] as? String ?? "",
                         myCard: identity["card"] as? String ?? "",
                         onBack: { openChat = nil },
-                        onGoLive: { goLive([c.identityPub]) },
-                        onWatchLive: { startWatching($0) }
+                        onGoLive: {
+                            if c.group.isEmpty { goLive([c.identityPub]) }
+                            else { goLive(Set((GroupStore.get(c.group)?.members ?? []).map { $0.identityPub }.filter { $0 != myIdentityPub })) }
+                        },
+                        onWatchLive: { startWatching($0) },
+                        myIdentityPub: myIdentityPub,
+                        keyFor: { groupKeyFor($0) },
+                        onGroupInfo: { groupInfo = c.group }
                     )
+                    .id(c.identityPub)
                 } else if showNew {
                     NewContactView(
                         scanned: scanned,
@@ -1160,6 +1477,19 @@ struct ContentView: View {
                         },
                         onCancel: { showNew = false; scanned = nil },
                         onSave: saveContact
+                    )
+                } else if showNewChat {
+                    NewChatView(
+                        contacts: contacts,
+                        onClose: { showNewChat = false },
+                        onNewGroup: { showNewChat = false; pickingFor = "new" },
+                        onNewContact: { showNewChat = false; scanned = nil; showNew = true },
+                        onScan: { showNewChat = false; scanned = nil; showNew = true; showScanner = true },
+                        onOpen: { c in
+                            showNewChat = false
+                            openChat = Chat(name: c.name, last: "", time: "", devicePub: c.devicePub,
+                                            identityPub: c.identityPub, isContact: true)
+                        }
                     )
                 } else if tab == TAB_SETTINGS {
                     ProfileView(identity: identity, tab: tab, onTab: { tab = $0 }, onSaveName: { saveName($0) }, onPublish: { phone in
@@ -1173,9 +1503,25 @@ struct ContentView: View {
                         Task { _ = await directoryPublish(phone, card) }
                     })
                 } else {
-                    ChatListView(contacts: contacts, hidden: hidden, onOpen: { openChat = $0 }, onAdd: { showNew = true; scanned = nil }, onDelete: deleteChat, tab: tab, onTab: { tab = $0 },
-                                 onGoLive: { goLive([]) }, onWatchLive: { startWatching($0) },
-                                 onLiveNow: { showLiveNow = true })
+                    let _ = listTick // read again whenever a message or a group changes
+                    let rows = buildChatRows(contacts, GroupStore.all())
+                    ChatListView(
+                        chats: rows,
+                        contacts: contacts,
+                        demo: CHATS.filter { !hidden.contains($0.name) },
+                        tab: tab,
+                        onTab: { tab = $0 },
+                        onOpen: { openChat = $0 },
+                        onNewChat: { showNewChat = true },
+                        onNewGroup: { pickingFor = "new" },
+                        onDeleteChat: { deleteChat($0) },
+                        onDeleteContact: { deleteContact($0) },
+                        onFavourite: { c, on in Store.setFavourite(c.identityPub, on); listTick += 1 },
+                        onReadAll: { for r in rows { Store.markThreadSeen(r.identityPub) }; listTick += 1 },
+                        onGoLive: { goLive([]) },
+                        onWatchLive: { startWatching($0) },
+                        onLiveNow: { showLiveNow = true }
+                    )
                 }
             }
             .opacity(liveCovers ? 0 : 1)
@@ -1216,6 +1562,8 @@ struct ContentView: View {
         .onChange(of: contacts.map { $0.identityPub }) { syncLiveMe() }
         // run the always-on inbox poll whenever we're NOT inside a conversation
         .task(id: openChat == nil) { await globalPoll() }
+        // back from a chat: the list shows what changed in it
+        .onChange(of: openChat == nil) { _, closed in if closed { listTick += 1 } }
         // Public lives on the relays (anyone's): the "Live now" row and contacts' public lives.
         .task {
             while !Task.isCancelled {
@@ -1246,140 +1594,210 @@ func sendLiveSummary(_ identity: [String: Any], _ s: LiveSummary) async {
 }
 
 // ─────────────────────────────── chat list ──────────────────────────────────
+private enum ListFilter: String, CaseIterable {
+    case all = "All", unread = "Unread", favourites = "Favourites", groups = "Groups"
+}
+
+/// The home screen. Chats: every conversation and group, newest first, with filters along the
+/// top; the "+" opens New chat. Contacts and Calls list the people saved.
 struct ChatListView: View {
+    let chats: [Chat]
     let contacts: [Contact]
-    let hidden: Set<String>
-    let onOpen: (Chat) -> Void
-    let onAdd: () -> Void
-    let onDelete: (Chat) -> Void
+    let demo: [Chat]
     let tab: Int
     let onTab: (Int) -> Void
+    let onOpen: (Chat) -> Void
+    let onNewChat: () -> Void
+    let onNewGroup: () -> Void
+    let onDeleteChat: (Chat) -> Void
+    let onDeleteContact: (Chat) -> Void
+    let onFavourite: (Chat, Bool) -> Void
+    let onReadAll: () -> Void
     var onGoLive: () -> Void = {}
     var onWatchLive: (LiveInvite) -> Void = { _ in }
     var onLiveNow: () -> Void = {}
     @ObservedObject private var lives = LiveInvites.shared
-    @State private var pendingDelete: Chat? = nil
-    @State private var searching = false
+    @State private var filter = ListFilter.all
     @State private var query = ""
-    var body: some View {
-        let contactRows = contacts.map { c -> Chat in
-            let sub = !c.address.isEmpty ? String(c.address.prefix(14)) + "… · tap to seal"
-                : (!c.phone.isEmpty ? "+855 " + c.phone : "tap to seal")
-            return Chat(name: c.name, last: sub, time: "", devicePub: c.devicePub, identityPub: c.identityPub, isContact: true)
+    @State private var confirm: Chat? = nil
+
+    private func emptyTitle(_ q: String) -> String {
+        if !q.isEmpty { return "Nothing matches “\(q)”" }
+        if tab != TAB_CHATS { return "No contacts yet" }
+        switch filter {
+        case .unread: return "No unread chats"
+        case .favourites: return "No favourites yet"
+        case .groups: return "No groups yet"
+        case .all: return "No chats yet"
         }
-        // The Contacts tab lists only people you've actually saved; Chats/Calls also show the threads.
-        let all = tab == TAB_CONTACTS ? contactRows : contactRows + CHATS.filter { !hidden.contains($0.name) }
-        let rows = query.isEmpty ? all : all.filter { $0.name.localizedCaseInsensitiveContains(query) }
-        let title = tab == TAB_CONTACTS ? "Contacts" : (tab == TAB_CALLS ? "Calls" : "Denvion")
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Image(systemName: "shield.fill").foregroundColor(.white).font(.system(size: 20))
-                Text(title).font(.system(size: 21, weight: .bold)).foregroundColor(.white)
-                Spacer()
-                // Squad live: stream to the friends you pick (LiveScreens.swift)
-                Button(action: onGoLive) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "video.fill").font(.system(size: 14))
-                        Text("Go live").font(.system(size: 14, weight: .semibold))
-                    }
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 12).padding(.vertical, 6)
-                    .background(Color.white.opacity(0.2)).clipShape(Capsule())
-                }
+    }
+
+    var body: some View {
+        let contactRows = contacts.sorted { $0.name.lowercased() < $1.name.lowercased() }.map { c in
+            Chat(name: c.name, last: contactLine(c), time: "", devicePub: c.devicePub, identityPub: c.identityPub, isContact: true)
+        }
+        let base: [Chat] = {
+            if tab == TAB_CONTACTS { return contactRows }
+            if tab == TAB_CALLS { return contactRows + demo }
+            switch filter {
+            case .all: return chats + demo
+            case .unread: return (chats + demo).filter { $0.unread > 0 }
+            case .favourites: return chats.filter { $0.fav }
+            case .groups: return chats.filter { !$0.group.isEmpty }
             }
-            .padding(.horizontal, 16).padding(.vertical, 14)
-            .frame(maxWidth: .infinity)
-            .background(Color.dvBlue.ignoresSafeArea(edges: .top))
-
-            // friends live right now, and you're invited
-            ForEach(lives.current) { inv in LiveBanner(inv: inv) { onWatchLive(inv) } }
-            // public lives, anyone's: "Live now · 3"
-            if !lives.publicNow.isEmpty { LiveNowRow(count: lives.publicNow.count, onOpen: onLiveNow) }
-
-            if searching {
+        }()
+        let q = query.trimmingCharacters(in: .whitespaces)
+        let rows = q.isEmpty ? base : base.filter { $0.name.localizedCaseInsensitiveContains(q) || $0.last.localizedCaseInsensitiveContains(q) }
+        let title = tab == TAB_CONTACTS ? "Contacts" : (tab == TAB_CALLS ? "Calls" : "Chats")
+        ZStack(alignment: .bottom) {
+            VStack(spacing: 0) {
                 HStack(spacing: 10) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "magnifyingglass").foregroundColor(.dvSub).font(.system(size: 15))
-                        TextField("Search", text: $query)
-                            .font(.system(size: 15)).foregroundColor(.dvInk)
-                            .autocorrectionDisabled()
+                    Menu {
+                        Button(action: onNewGroup) { Label("New group", systemImage: "person.2.badge.plus") }
+                        Button(action: onReadAll) { Label("Read all", systemImage: "checkmark.circle") }
+                        Button(action: { onTab(TAB_SETTINGS) }) { Label("Settings", systemImage: "gearshape") }
+                    } label: {
+                        Image(systemName: "ellipsis").font(.system(size: 18, weight: .semibold)).foregroundColor(.dvInk)
+                            .frame(width: 44, height: 44).background(Color(hex: 0xF1F3F5)).clipShape(Circle())
                     }
-                    .padding(.horizontal, 14).padding(.vertical, 10)
-                    .background(Color.dvHair).clipShape(Capsule())
-                    Text("Cancel").font(.system(size: 15)).foregroundColor(.dvBlue)
-                        .onTapGesture { searching = false; query = "" }
-                }
-                .padding(.horizontal, 16).padding(.vertical, 10)
-            }
-
-            ZStack(alignment: .bottom) {
-                ZStack(alignment: .bottomTrailing) {
-                    ScrollView {
-                        LazyVStack(spacing: 0) {
-                            ForEach(rows.indices, id: \.self) { i in
-                                let c = rows[i]
-                                ChatRow(c).contentShape(Rectangle())
-                                    .onTapGesture { onOpen(c) }
-                                    .contextMenu {
-                                        Button(role: .destructive) { pendingDelete = c } label: { Label("Delete Chat", systemImage: "trash") }
-                                    }
-                                Rectangle().fill(Color.dvHair).frame(height: 1).padding(.leading, 84)
-                            }
-                            // clear the floating bar + its shadow so the last row stays tappable
-                            Color.clear.frame(height: 96)
+                    .accessibilityLabel("More")
+                    Spacer()
+                    // Squad live: stream to the friends you pick (LiveScreens.swift)
+                    Button(action: onGoLive) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "video.fill").font(.system(size: 15))
+                            Text("Go live").font(.system(size: 15, weight: .semibold))
                         }
+                        .foregroundColor(.dvInk)
+                        .padding(.horizontal, 14).frame(height: 44)
+                        .background(Color(hex: 0xF1F3F5)).clipShape(Capsule())
                     }
-                    Button(action: onAdd) {
-                        Image(systemName: "person.badge.plus").foregroundColor(.white).font(.system(size: 22))
-                            .frame(width: 56, height: 56).background(Color.dvBlue).clipShape(RoundedRectangle(cornerRadius: 16))
-                            .shadow(color: .dvBlue.opacity(0.4), radius: 6, y: 3)
-                    }.padding(.trailing, 20).padding(.bottom, 104)
+                    Button(action: onNewChat) {
+                        Image(systemName: "plus").font(.system(size: 22, weight: .semibold)).foregroundColor(.white)
+                            .frame(width: 44, height: 44).background(Color.dvBlue).clipShape(Circle())
+                    }
+                    .accessibilityLabel("New chat")
                 }
+                .padding(.horizontal, 16).padding(.top, 6).padding(.bottom, 4)
 
-                BottomBar(
-                    tab: tab, onTab: onTab,
-                    chatBadge: all.reduce(0) { $0 + $1.unread },
-                    onSearch: { searching.toggle(); if !searching { query = "" } }
-                )
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        Text(title).font(.system(size: 34, weight: .bold)).foregroundColor(.dvInk)
+                            .padding(.horizontal, 16).padding(.top, 4).padding(.bottom, 10)
+                        SearchField(query: $query, hint: tab == TAB_CHATS ? "Search chats" : "Search name or number")
+                            .padding(.horizontal, 16)
+                        if tab == TAB_CHATS {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach(ListFilter.allCases, id: \.self) { f in
+                                        let on = filter == f
+                                        Text(f.rawValue)
+                                            .font(.system(size: 15, weight: on ? .semibold : .medium))
+                                            .foregroundColor(on ? .dvBlue : Color(hex: 0x3B4650))
+                                            .padding(.horizontal, 16).padding(.vertical, 8)
+                                            .background(on ? chipOn : Color.white)
+                                            .clipShape(Capsule())
+                                            .overlay(Capsule().strokeBorder(on ? chipOn : chipLine, lineWidth: 1))
+                                            .onTapGesture { filter = f }
+                                    }
+                                }
+                                .padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 6)
+                            }
+                        }
+                        // friends live right now, and you're invited; then public lives anyone can watch
+                        ForEach(lives.current) { inv in LiveBanner(inv: inv) { onWatchLive(inv) } }
+                        if !lives.publicNow.isEmpty { LiveNowRow(count: lives.publicNow.count, onOpen: onLiveNow) }
+                        ForEach(rows.indices, id: \.self) { i in
+                            let c = rows[i]
+                            ChatListRow(c).contentShape(Rectangle())
+                                .onTapGesture { onOpen(c) }
+                                .contextMenu {
+                                    if tab == TAB_CHATS && (c.isContact || !c.group.isEmpty) {
+                                        Button(action: { onFavourite(c, !c.fav) }) {
+                                            Label(c.fav ? "Remove from favourites" : "Add to favourites", systemImage: c.fav ? "star.slash" : "star")
+                                        }
+                                    }
+                                    Button(role: .destructive) { confirm = c } label: {
+                                        Label(!c.group.isEmpty ? "Leave and delete group" : (tab != TAB_CHATS && c.isContact ? "Delete contact" : "Delete chat"),
+                                              systemImage: "trash")
+                                    }
+                                }
+                        }
+                        if rows.isEmpty {
+                            VStack(spacing: 8) {
+                                Image(systemName: "bubble.left").font(.system(size: 40)).foregroundColor(chipLine)
+                                Text(emptyTitle(q)).font(.system(size: 17, weight: .semibold)).foregroundColor(.dvInk)
+                                if q.isEmpty {
+                                    Text(filter == .favourites && tab == TAB_CHATS ? "Press and hold a chat to add it."
+                                         : "Tap + to message someone or start a group.")
+                                        .font(.system(size: 14)).foregroundColor(.dvSub).multilineTextAlignment(.center)
+                                }
+                                if tab == TAB_CHATS && filter == .groups && q.isEmpty {
+                                    Button("New group", action: onNewGroup).buttonStyle(.borderedProminent).tint(.dvBlue).padding(.top, 8)
+                                }
+                            }
+                            .frame(maxWidth: .infinity).padding(.horizontal, 40).padding(.vertical, 48)
+                        }
+                        // clear the floating bar so the last row stays tappable
+                        Color.clear.frame(height: 110)
+                    }
+                }
             }
+            BottomBar(tab: tab, onTab: onTab, chatBadge: (chats + demo).reduce(0) { $0 + $1.unread })
         }
         .background(Color.white)
-        .alert("Delete chat", isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } })) {
-            Button("Cancel", role: .cancel) { pendingDelete = nil }
-            Button("Delete", role: .destructive) { if let c = pendingDelete { onDelete(c) }; pendingDelete = nil }
+        .alert(confirm.map { c in !c.group.isEmpty ? "Leave “\(c.name)”?" : (tab != TAB_CHATS && c.isContact ? "Delete contact" : "Delete chat") } ?? "",
+               isPresented: Binding(get: { confirm != nil }, set: { if !$0 { confirm = nil } })) {
+            Button(confirm.map { !$0.group.isEmpty } == true ? "Leave" : "Delete", role: .destructive) {
+                if let c = confirm {
+                    if c.isContact && tab != TAB_CHATS { onDeleteContact(c) }
+                    else if c.isContact || !c.group.isEmpty { onDeleteChat(c) }
+                    else { onDeleteContact(c) }
+                }
+                confirm = nil
+            }
+            Button("Cancel", role: .cancel) { confirm = nil }
         } message: {
-            Text("Delete your conversation with \(pendingDelete?.name ?? "")? This removes it from this device.")
+            if let c = confirm {
+                Text(!c.group.isEmpty ? "You'll stop getting its messages, and the chat is removed from this phone."
+                     : (tab != TAB_CHATS && c.isContact ? "Delete \(c.name) from your contacts? Your chat with them is removed from this phone too."
+                        : "Delete your chat with \(c.name)? The messages are removed from this phone."))
+            }
         }
     }
 }
 
-private struct ChatRow: View {
+private struct ChatListRow: View {
     let c: Chat
     init(_ c: Chat) { self.c = c }
     var body: some View {
-        HStack(spacing: 14) {
-            Avatar(c.name, 52)
+        HStack(alignment: .top, spacing: 14) {
+            if c.group.isEmpty { Avatar(c.name, 56) } else { GroupAvatar(c.name, 56) }
             VStack(alignment: .leading, spacing: 3) {
-                Text(c.name).font(.system(size: 16, weight: .semibold)).foregroundColor(.dvInk)
-                Text(c.last).font(.system(size: 14)).foregroundColor(.dvSub).lineLimit(1)
-            }
-            Spacer(minLength: 10)
-            VStack(alignment: .trailing, spacing: 6) {
-                Text(c.time).font(.system(size: 12)).foregroundColor(c.unread > 0 ? .dvBlue : .dvSub)
-                if c.unread > 0 {
-                    Text("\(c.unread)").font(.system(size: 11, weight: .bold)).foregroundColor(.white)
-                        .frame(width: 20, height: 20).background(Color.dvBlue).clipShape(Circle())
-                } else {
-                    Color.clear.frame(width: 20, height: 20)
+                HStack(spacing: 4) {
+                    Text(c.name).font(.system(size: 17, weight: .semibold)).foregroundColor(.dvInk).lineLimit(1)
+                    if c.fav { Image(systemName: "star.fill").font(.system(size: 12)).foregroundColor(Color(hex: 0xF5B400)) }
+                    Spacer(minLength: 8)
+                    Text(c.time).font(.system(size: 13)).foregroundColor(c.unread > 0 ? .dvBlue : .dvSub)
                 }
+                HStack(alignment: .top, spacing: 8) {
+                    Text(c.last).font(.system(size: 15)).foregroundColor(.dvSub).lineLimit(2)
+                    Spacer(minLength: 0)
+                    if c.unread > 0 {
+                        Text("\(c.unread)").font(.system(size: 12, weight: .bold)).foregroundColor(.white)
+                            .padding(.horizontal, 6).frame(minWidth: 22, minHeight: 22)
+                            .background(Color.dvBlue).clipShape(Capsule())
+                    }
+                }
+                Rectangle().fill(Color.dvHair).frame(height: 1).padding(.top, 9)
             }
         }
-        .padding(.horizontal, 16).padding(.vertical, 12)
+        .padding(.horizontal, 16).padding(.top, 12)
     }
 }
 
-/// Floating bottom bar: a frosted-glass capsule holding the four tabs, plus a detached
-/// round search button. `.ultraThinMaterial` blurs whatever scrolls underneath. It overlays
+/// Floating bottom bar: a frosted-glass capsule holding the four tabs (search is at the top of
+/// the chat list). `.ultraThinMaterial` blurs whatever scrolls underneath. It overlays
 /// the content (the lists pad their bottom for it) instead of docking to the window edge.
 ///
 /// Shadows stay faint here on purpose: the surface is translucent, so a normal-strength
@@ -1389,7 +1807,6 @@ private struct BottomBar: View {
     let onTab: (Int) -> Void
     var chatBadge: Int = 0
     var settingsAlert: Bool = false
-    var onSearch: () -> Void = {}
     var body: some View {
         HStack(spacing: 10) {
             HStack(spacing: 0) {
@@ -1402,16 +1819,6 @@ private struct BottomBar: View {
             .background(.ultraThinMaterial, in: Capsule())
             .overlay(Capsule().strokeBorder(Color.dvBarEdge, lineWidth: 1))
             .shadow(color: .black.opacity(0.10), radius: 10, y: 4)
-
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 22, weight: .medium))
-                .foregroundColor(.dvInk)
-                .frame(width: 58, height: 58)
-                .background(.ultraThinMaterial, in: Circle())
-                .overlay(Circle().strokeBorder(Color.dvBarEdge, lineWidth: 1))
-                .shadow(color: .black.opacity(0.10), radius: 10, y: 4)
-                .contentShape(Circle())
-                .onTapGesture(perform: onSearch)
         }
         .padding(.horizontal, 12)
         .padding(.bottom, 6)
@@ -1790,7 +2197,14 @@ struct ConversationView: View {
     let onBack: () -> Void
     var onGoLive: () -> Void = {}
     var onWatchLive: (LiveInvite) -> Void = { _ in }
+    /// Groups (Groups.swift): who I am, the device key a member's copy is sealed to, and the
+    /// group info screen.
+    var myIdentityPub: String = ""
+    var keyFor: (GroupMember) -> String = { $0.devicePub }
+    var onGroupInfo: () -> Void = {}
     @ObservedObject private var lives = LiveInvites.shared
+    /// A group chat: `chat.identityPub` is its transcript key "g:<id>".
+    @State private var group: ChatGroup? = nil
     @State private var messages: [Msg] = []
     @State private var draft = ""
     @State private var fastMode = false
@@ -1834,8 +2248,9 @@ struct ConversationView: View {
     @State private var nowSecs: Int64 = Int64(Date().timeIntervalSince1970)
     private let tick = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
-    // A "real" conversation is linked to a contact's device key (vs. the demo threads).
-    private var real: Bool { !chat.devicePub.isEmpty }
+    private var isGroup: Bool { !chat.group.isEmpty }
+    // A "real" conversation is linked to a contact's device key or is a group (vs. the demo threads).
+    private var real: Bool { !chat.devicePub.isEmpty || isGroup }
     /// Is the other person typing to us? Drives the header line and the "…" bubble at the end of
     /// the chat. nowSecs ticks every second, so both also go away on their own.
     @MainActor private var peerTyping: Bool {
@@ -1848,6 +2263,21 @@ struct ConversationView: View {
         VStack(spacing: 0) {
             HStack(spacing: 6) {
                 Button(action: onBack) { Image(systemName: "chevron.left").font(.system(size: 20, weight: .semibold)).foregroundColor(.dvBlue) }
+                if isGroup {
+                    // A group: its name and who is in it; tap for group info.
+                    Button(action: onGroupInfo) {
+                        HStack(spacing: 8) {
+                            GroupAvatar(group?.name ?? chat.name, 40)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(group?.name ?? chat.name).font(.system(size: 16, weight: .semibold)).foregroundColor(.dvInk).lineLimit(1)
+                                Text(groupLine).font(.system(size: 12)).foregroundColor(.dvSub).lineLimit(1)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                } else {
                 Avatar(chat.name, 40)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(chat.name).font(.system(size: 16, weight: .semibold)).foregroundColor(.dvInk)
@@ -1860,6 +2290,7 @@ struct ConversationView: View {
                         Text("Online").font(.system(size: 12)).foregroundColor(.dvGreen)
                     }
                 }
+                }
                 Spacer()
                 Button(action: { fastMode.toggle() }) {
                     Image(systemName: fastMode ? "bolt.fill" : "lock.fill").font(.system(size: 19)).foregroundColor(.dvBlue)
@@ -1870,8 +2301,10 @@ struct ConversationView: View {
                         .padding(.leading, 4)
                         .accessibilityLabel("Go live")
                 }
-                Button(action: {}) { Image(systemName: "phone.fill").font(.system(size: 19)).foregroundColor(.dvBlue) }
-                    .padding(.leading, 4)
+                if !isGroup {
+                    Button(action: {}) { Image(systemName: "phone.fill").font(.system(size: 19)).foregroundColor(.dvBlue) }
+                        .padding(.leading, 4)
+                }
             }
             .padding(.horizontal, 12).padding(.vertical, 8)
             .frame(maxWidth: .infinity)
@@ -1885,6 +2318,10 @@ struct ConversationView: View {
                     LazyVStack(spacing: 0) {
                         DateChip("Today")
                         ForEach(messages) { m in
+                            if m.sys {
+                                // "Maya added Tef": a note about the group, not a message
+                                DateChip(m.text).id(m.id)
+                            } else {
                             Bubble(m, now: nowSecs) {
                                 // burn finished — drop it from the transcript for good
                                 messages.removeAll { $0.id == m.id }
@@ -1894,6 +2331,7 @@ struct ConversationView: View {
                                 }
                             }
                             .id(m.id)
+                            }
                         }
                         // their message is on its way: "…" until it lands (typingState.stop) or they stop
                         if peerTyping { TypingBubble().id("typing") }
@@ -1945,6 +2383,7 @@ struct ConversationView: View {
         }
         // Leaving the chat abandons whatever was staged but never sent.
         .onDisappear {
+            if real { Store.markThreadSeen(chat.identityPub) } // open = seen: the list's count clears
             presealTask?.cancel()
             preseal.reset()
             if let p = pendingPre { Task { await p.cancel() } }
@@ -1974,7 +2413,9 @@ struct ConversationView: View {
                     myTag = d["mailbox_tag"] as? String ?? ""
                 }
             }
+            if isGroup { group = GroupStore.get(chat.group) }
             if real {
+                Store.markThreadSeen(chat.identityPub)
                 if messages.isEmpty {
                     // seed `seen` with every opened-seal id so poll skips them...
                     for o in Store.inbox(myTag) { if let id = o["id"] as? String { seen.insert(id) } }
@@ -1986,7 +2427,10 @@ struct ConversationView: View {
                             incoming: (o["incoming"] as? Bool) ?? false, time: "",
                             kind: media.isEmpty ? .text : .image, state: .opened,
                             destroyAt: (o["destroy_at"] as? NSNumber)?.int64Value ?? 0,
-                            mediaPath: media, mediaMime: o["mime"] as? String ?? ""
+                            mediaPath: media, mediaMime: o["mime"] as? String ?? "",
+                            sealId: o["id"] as? String ?? "",
+                            from: o["from"] != nil ? ((o["from_name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Someone") : "",
+                            sys: (o["sys"] as? Bool) == true
                         ))
                     }
                 }
@@ -2079,7 +2523,7 @@ struct ConversationView: View {
                         onVideoStarted: { url in
                             if let old = recordingPre { Task { await old.cancel() } }
                             recordingPre = nil
-                            guard real else { return }
+                            guard real, !isGroup else { return } // a group's video goes to each member at Send
                             let pre = PreSend(peerDevicePub: chat.devicePub, myIdentitySeed: myIdentitySeed)
                             recordingPre = pre
                             pre.status.set("Sending ahead while you record…")
@@ -2199,7 +2643,13 @@ struct ConversationView: View {
                 if let got = await receiveMedia(myDeviceSeed, sealId, bundleStr, shares, 0) {
                     seen.insert(sealId)
                     typingState.stop(sender)
-                    let label = got.2.isEmpty ? (got.1.hasPrefix("video") ? "Video" : "Photo") : got.2
+                    // A group's photo carries the group in front of its caption (Groups.swift).
+                    guard let rt = routeIncoming(me: myIdentityPub, sender: sender,
+                                                 cardName: cardName(item["bundle"] as? [String: Any]), text: got.2) else {
+                        try? FileManager.default.removeItem(atPath: got.0)
+                        continue
+                    }
+                    let label = rt.text.isEmpty ? (got.1.hasPrefix("video") ? "Video" : "Photo") : rt.text
                     // carry the destroy deadline across: the recipient's copy must burn too,
                     // otherwise "self-destruct" only ever removed the sender's side.
                     let dz = ((item["bundle"] as? [String: Any])?["destroy_at"] as? NSNumber)?.int64Value ?? 0
@@ -2208,16 +2658,20 @@ struct ConversationView: View {
                     let cameOutOfLock = messages.contains { $0.lockedSealId == sealId }
                     messages.removeAll { $0.lockedSealId == sealId } // replace the locked placeholder
                     // persist once …
-                    if Store.addInbox(myTag, sealId, label, sender) {
-                        Store.addThreadMsg(sender, sealId, label, true, media: got.0, mime: got.1, destroyAt: dz)
+                    if Store.addInbox(myTag, sealId, label, rt.key) {
+                        Store.addThreadMsg(rt.key, sealId, label, true, media: got.0, mime: got.1, destroyAt: dz,
+                                           from: rt.from, fromName: rt.fromName)
                     }
                     // … and append independently of that dedup, or a photo the chat-list poll
                     // persisted first never shows up live.
-                    if sender == chat.identityPub, !messages.contains(where: { $0.sealId == sealId }) {
+                    if rt.key == chat.identityPub, !messages.contains(where: { $0.sealId == sealId }) {
+                        if let g = rt.group { group = g }
                         messages.append(Msg(text: label, incoming: true, time: nowTime(),
                                             kind: .image, state: .opened, destroyAt: dz,
                                             mediaPath: got.0, mediaMime: got.1, sealId: sealId,
-                                            justRevealed: cameOutOfLock))
+                                            justRevealed: cameOutOfLock,
+                                            from: rt.group != nil ? rt.fromName : ""))
+                        Store.markThreadSeen(chat.identityPub)
                     }
                 } else {
                     // Media that did not open. A timelocked item returned "locked" above and
@@ -2244,16 +2698,20 @@ struct ConversationView: View {
             // selectively stricter. Found and fixed on Android first — see SKYREACH_DOC §9b.
             let openStr = SealCore.openReceived(myDeviceSeed, bundleStr, shares)
             if let r = (try? JSONSerialization.jsonObject(with: Data(openStr.utf8))) as? [String: Any],
-               (r["ok"] as? Bool) == true, let plain = r["plaintext"] as? String {
+               (r["ok"] as? Bool) == true, let opened = r["plaintext"] as? String {
                 seen.insert(sealId)
                 typingState.stop(sender) // their message is here: no longer "typing…"
+                // A group message goes to the group's transcript, without its envelope.
+                guard let rt = routeIncoming(me: myIdentityPub, sender: sender,
+                                             cardName: cardName(item["bundle"] as? [String: Any]), text: opened) else { continue }
+                let plain = rt.text
                 // Carry the destroy deadline across, exactly as the media path above does.
                 // Without it the recipient's copy of a self-destructing TEXT lands with
                 // destroyAt = 0 and never burns — the countdown only ever ran on the sender.
                 let dz = ((item["bundle"] as? [String: Any])?["destroy_at"] as? NSNumber)?.int64Value ?? 0
                 // Persist once (addInbox is a one-shot dedup) …
-                if Store.addInbox(myTag, sealId, plain, sender) {
-                    Store.addThreadMsg(sender, sealId, plain, true, destroyAt: dz)
+                if Store.addInbox(myTag, sealId, plain, rt.key) {
+                    Store.addThreadMsg(rt.key, sealId, plain, true, destroyAt: dz, from: rt.from, fromName: rt.fromName, sys: rt.sys)
                 }
                 // … but decide the on-screen append SEPARATELY. The chat-list poll and this one
                 // both run, and if the list persists the message first it eats the dedup — so
@@ -2262,9 +2720,12 @@ struct ConversationView: View {
                 // a timelocked text put a sealed placeholder on screen — swap it for the real
                 // message now the window has opened, rather than leaving both.
                 messages.removeAll { $0.lockedSealId == sealId }
-                if sender == chat.identityPub, !messages.contains(where: { $0.sealId == sealId }) {
+                if rt.key == chat.identityPub, !messages.contains(where: { $0.sealId == sealId }) {
+                    if let g = rt.group { group = g }
                     messages.append(Msg(text: plain, incoming: true, time: nowTime(), state: .opened,
-                                        destroyAt: dz, sealId: sealId))
+                                        destroyAt: dz, sealId: sealId,
+                                        from: rt.group != nil && !rt.sys ? rt.fromName : "", sys: rt.sys))
+                    Store.markThreadSeen(chat.identityPub)
                 }
             } else if let r = (try? JSONSerialization.jsonObject(with: Data(openStr.utf8))) as? [String: Any],
                       (r["reason"] as? String) == "destroyed" {
@@ -2300,7 +2761,8 @@ struct ConversationView: View {
         if let old = pendingPre { Task { await old.cancel() } }
         pendingPre = nil
         pending = (url, mime)
-        guard real else { return }
+        // A group's item is sent to each member at Send (groupShip), not ahead.
+        guard real, !isGroup else { return }
         let pre = PreSend(peerDevicePub: chat.devicePub, myIdentitySeed: myIdentitySeed)
         pendingPre = pre
         let isVideo = mime.hasPrefix("video")
@@ -2328,7 +2790,8 @@ struct ConversationView: View {
     private func draftChanged(_ value: String) {
         presealTask?.cancel()
         let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard real, !text.isEmpty else { return }
+        // No typing notes or sealing ahead in a group: each member gets their own copy at Send.
+        guard real, !isGroup, !text.isEmpty else { return }
         let seed = myIdentitySeed, card = myCard, peer = chat.devicePub
         if Date().timeIntervalSince(typingNoteAt) > TYPING_NOTE_EVERY {
             typingNoteAt = Date()
@@ -2360,6 +2823,11 @@ struct ConversationView: View {
         }
         let isVideo = mime.hasPrefix("video")
         let label = caption.isEmpty ? (isVideo ? "Video" : "Photo") : caption
+        if isGroup {
+            if let s = staged { Task { await s.cancel() } }
+            groupShip(src, mime, caption, label: label, isVideo: isVideo)
+            return
+        }
         let fast = fastMode
         let rv = revealAt, dz = destroyAt
         messages.append(Msg(text: label, incoming: false, time: nowTime(), kind: .image,
@@ -2414,6 +2882,76 @@ struct ConversationView: View {
         }
     }
 
+    /// "You, Maya, Tef" under a group's name.
+    private var groupLine: String {
+        guard let g = group, !g.gone else { return group == nil ? "" : "You're no longer in this group" }
+        return (["You"] + g.members.filter { $0.identityPub != myIdentityPub }.map { knownName($0.identityPub, $0.name) })
+            .joined(separator: ", ")
+    }
+
+    /// A photo or video to everyone in the group. The first member's send is fed by the photo
+    /// resizer or the video shrinker; every other member's send then takes the finished file.
+    private func groupShip(_ src: URL, _ mime: String, _ caption: String, label: String, isVideo: Bool) {
+        guard let g = group, !g.gone else { mediaError = "You're no longer in this group"; return }
+        let to = groupRecipients(g, myIdentityPub)
+        guard let first = to.first else { mediaError = "No one else is in this group yet"; return }
+        let fast = fastMode
+        let rv = revealAt, dz = destroyAt
+        messages.append(Msg(text: label, incoming: false, time: nowTime(), kind: .image,
+                            state: .sealing, mode: fast ? "FAST" : "STRICT", revealAt: rv, destroyAt: dz))
+        let idx = messages.count - 1
+        revealAt = 0; destroyAt = 0
+        let seed = myIdentitySeed, card = myCard, me = myIdentityPub
+        let keys = Dictionary(to.map { ($0.identityPub, keyFor($0)) }, uniquingKeysWith: { a, _ in a })
+        let firstKey = keys[first.identityPub] ?? first.devicePub
+        Task {
+            var pre = PreSend(peerDevicePub: firstKey, myIdentitySeed: seed)
+            await pre.start()
+            if isVideo { VideoShrinker.feed(src, pre, original: false) } else { await feedPhoto(src, mime, pre, keepSource: true) }
+            var sent: (URL?, [String], String) = (nil, [], "")
+            for _ in 0..<2 {
+                let slot: Int64 = rv > 0 ? await finalizedSlot() : 0 // only needed for a reveal floor
+                sent = await groupSendMedia(g, me: me, seed: seed, card: card, first: first, primary: pre,
+                                            kind: isVideo ? "video" : "image", caption: caption,
+                                            makePreview: { buildPreview($0, isVideo: isVideo) },
+                                            fast: fast, revealAt: rv, destroyAt: dz, slot: slot,
+                                            keyFor: { keys[$0.identityPub] ?? $0.devicePub })
+                // Shrinking failed: send the untouched original instead (it is still on disk).
+                guard sent.0 == nil, isVideo, await pre.failure == "shrink", FileManager.default.fileExists(atPath: src.path) else { break }
+                pre = PreSend(peerDevicePub: firstKey, myIdentitySeed: seed)
+                await pre.start()
+                await VideoShrinker.sendAsIs(src, pre)
+            }
+            let why = await pre.failure
+            let (file, ids, m) = sent
+            // keep OUR readable copy so the sent bubble can open it
+            var mine = ""
+            if let file, let sid = ids.first {
+                let dest = mediaDir.appendingPathComponent("sent-\(sid).\(isVideo ? "mp4" : "jpg")")
+                try? FileManager.default.removeItem(at: dest)
+                if (try? FileManager.default.copyItem(at: file, to: dest)) != nil { mine = dest.path }
+            }
+            if let file, file != src { try? FileManager.default.removeItem(at: file) }
+            try? FileManager.default.removeItem(at: src)
+            await MainActor.run {
+                guard idx < messages.count else { return }
+                guard let sid = ids.first else {
+                    messages.remove(at: idx)
+                    mediaError = why == "too_big" ? "\(label) is over the 512 MB limit for one item"
+                        : "Couldn't send \(label) — check the server"
+                    return
+                }
+                messages[idx].state = .opened
+                messages[idx].sealedFor = ids.count == 1 ? "1 person" : "\(ids.count) people"
+                messages[idx].mediaPath = mine
+                messages[idx].mediaMime = m
+                messages[idx].sealId = sid
+                Store.addThreadMsg(chat.identityPub, sid, label, false, media: mine, mime: m, destroyAt: dz)
+                if ids.count < to.count { mediaError = "\(label) went to \(ids.count) of \(to.count) people" }
+            }
+        }
+    }
+
     /// Seal one `PreSend` (waiting for its file and its pieces), ship it, and keep our copy.
     private func shipStreamed(_ pre: PreSend, isVideo: Bool, caption: String, fast: Bool, rv: Int64, dz: Int64) async
         -> (path: String, sealId: String, mime: String)? {
@@ -2430,6 +2968,34 @@ struct ConversationView: View {
         return (kept ? mine.path : "", sid, m)
     }
 
+    /// One sealed copy of `text` for each member, each chain-anchored on its own.
+    private func sendToGroup(_ text: String) {
+        guard let g = group, !g.gone else { mediaError = "You're no longer in this group"; return }
+        let to = groupRecipients(g, myIdentityPub)
+        guard !to.isEmpty else { mediaError = "No one else is in this group yet"; return }
+        let fast = fastMode
+        let rv = revealAt, dz = destroyAt
+        messages.append(Msg(text: text, incoming: false, time: nowTime(), state: .sealing, mode: fast ? "FAST" : "STRICT", revealAt: rv, destroyAt: dz))
+        let idx = messages.count - 1
+        draft = ""; revealAt = 0; destroyAt = 0
+        let seed = myIdentitySeed, card = myCard, me = myIdentityPub
+        let keys = Dictionary(to.map { ($0.identityPub, keyFor($0)) }, uniquingKeysWith: { a, _ in a })
+        Task { @MainActor in
+            let slot: Int64 = rv > 0 ? await finalizedSlot() : 0 // only needed for a reveal floor
+            let ids = await groupSendText(g, me: me, seed: seed, card: card, event: "msg", body: text,
+                                          fast: fast, revealAt: rv, destroyAt: dz, slot: slot,
+                                          keyFor: { keys[$0.identityPub] ?? $0.devicePub })
+            if let sid = ids.first { Store.addThreadMsg(chat.identityPub, sid, text, false, destroyAt: dz) }
+            if messages.indices.contains(idx) {
+                messages[idx].state = ids.isEmpty ? .sealing : .opened
+                messages[idx].sealedFor = ids.count == 1 ? "1 person" : "\(ids.count) people"
+                messages[idx].sealId = ids.first ?? ""
+            }
+            if ids.isEmpty { mediaError = "Couldn't reach the server — message not sent" }
+            else if ids.count < to.count { mediaError = "Sent to \(ids.count) of \(to.count) people" }
+        }
+    }
+
     private func send() {
         // An attached photo/video takes the typed text as its (sealed) caption, so the two
         // travel as ONE item rather than a picture followed by a stray message.
@@ -2444,6 +3010,10 @@ struct ConversationView: View {
         }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
+        if isGroup {
+            sendToGroup(text)
+            return
+        }
         let fast = fastMode
         let rv = revealAt, dz = destroyAt // capture the one-shot timelock for THIS message
         // Sealed during a pause in typing? Then its chain record is already being made.
@@ -2757,7 +3327,13 @@ private struct Bubble: View {
     }
 
     private var bubbleBody: some View {
-        content
+        VStack(alignment: .leading, spacing: 3) {
+            // In a group: who sent it, in their own colour.
+            if m.incoming && !m.from.isEmpty {
+                Text(m.from).font(.system(size: 13, weight: .semibold)).foregroundColor(avatarColor(m.from)).lineLimit(1)
+            }
+            content
+        }
             .padding(10)
             .background(m.incoming ? Color.white : Color.dvOut)
             .clipShape(RoundedRectangle(cornerRadius: 18))

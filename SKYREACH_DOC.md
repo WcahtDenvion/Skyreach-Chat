@@ -421,6 +421,38 @@ Receiving is two steps, because the chunk list lives *inside* the encrypted mani
 Deployed to N5 + N6 + N7 on 2026-08-01. Verified live: a 184,808-byte photo round-tripped
 byte-identically, with the relay's stored copy at 7.997 bits/byte entropy and no image magic.
 
+### Group chats (2026-12-04; Android `Groups.kt`, iOS `Groups.swift`)
+
+There is no group server and nothing new on the relays, gateways or chain. A group is a member
+list kept on every member's phone. A message, photo, video or file to the group is sealed **once
+for each member**, exactly like a 1:1 message, so each copy is its own chain-anchored seal that
+only that member's device can open.
+
+Each copy's text (or a photo's sealed caption) starts with a small envelope:
+```text
+U+0002 {"g":<32 hex id>,"n":name,"a":admin identity pub,"v":version,"m":[[name,identity_pub,device_pub],...],"e":event} U+0003 body
+```
+Events: `msg` (body = the message), `new`, `upd` (body = what changed, e.g. "added Maya"),
+`left`. Because every copy carries the whole member list, whichever copy arrives first tells the
+phone everything, even if the "created the group" message is still on its way.
+
+- **Who may change a group:** only its admin (the creator). A change is a list with a newer
+  `version` from the admin; a list from anyone else never changes a list the phone already has
+  (it is taken only as the first word of a group the phone has not heard of). Anyone can leave;
+  when the admin leaves, the first member left becomes admin on every phone.
+- **Who is shown:** a copy from someone not in my list is dropped, unless it carries a newer list
+  from the same admin (someone just added whose copy beat the admin's). Once I left or was
+  removed, nothing more is shown until the admin adds me again. A deleted group keeps its id and
+  version, so old copies still on the relays cannot bring it back.
+- **Keys:** each member's copy is sealed to the device key in my own contacts when I have that
+  person saved (checked from their signed card); otherwise to the key in the admin's list.
+- **Not in groups yet:** read receipts, typing notes, sealing while typing, and sending a video
+  ahead before Send. Group members are not added to the contacts list.
+- **Cost:** N members = N seals and, for media, N uploads. Capped at 50 members
+  (`GROUP_MAX_MEMBERS`). A shared group key ("sender keys") would make big groups cheap.
+- An app without groups shows a group message as raw text: everyone in a group needs this
+  version.
+
 ### Configurable backend in the app
 Both apps default their server host to **N6** (`51.79.176.134`) — nothing to set up to use the
 live backend. To point elsewhere (e.g. `10.0.2.2` for services on the emulator's own machine,
