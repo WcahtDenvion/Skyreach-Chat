@@ -12,12 +12,16 @@ import VideoToolbox
 //
 //   "DLV1" | i64 wall_at_pts0_us | u16 width | u16 height | u16 sps_len | sps | u16 pps_len | pps
 //          | u32 audio_rate (0 = no audio) | u8 channels | u16 asc_len | asc
-//          | u32 frames | per frame: u8 track (1 video, 2 audio, 3 chat) | u8 flags (1 = key frame)
+//          | u32 frames | per frame: u8 track (1 video, 2 audio, 3 chat, 4 out) | u8 flags (1 = key frame)
 //                                    | i64 pts_us | u32 len | bytes
 //
 // A chat frame is one signed message (UTF-8 JSON, seal-ffi live.rs "comment") at the moment of
 // the stream it was said, so every viewer shows it with that picture, and the segment's
 // signature and chain cover it. Players that predate chat skip track 3.
+//
+// An "out" frame (track 4, UTF-8 JSON {"out": [identity prefix, …]}) lists who the streamer
+// kicked out or banned. It rides in every segment of a public live, signed like the rest, so a
+// removed viewer's app closes the live and turns them away if they come back. Older players skip it.
 //
 // Little-endian. Video is H.264 baseline in ANNEX-B form (start codes, as Android's encoder
 // writes it; sps/pps carry their start code too). VideoToolbox works in AVCC form (4-byte
@@ -242,6 +246,7 @@ final class LiveEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
     private var mutedFlag = false
     private var camerasFound = -1
     private var encLatencyUs: Int64 = 0
+    private var outFrame: Data?
 
     // video queue only
     private var compression: VTCompressionSession?
@@ -259,6 +264,11 @@ final class LiveEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
     private var videoInput: AVCaptureDeviceInput?
     private var front = true
 
+    /// The microphone, apart from the camera: iOS stops the camera when I leave the app, but with
+    /// the audio background mode the microphone (and so the live) carries on.
+    private let mic = AVAudioEngine()
+    private var micOn = false
+
     private var cutTimer: DispatchSourceTimer?
     private var cuts = 0
 
@@ -272,14 +282,23 @@ final class LiveEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
         set { lock.withLock { mutedFlag = newValue } }
     }
 
+    /// The signed "out" list (track 4) put into every segment; nil while nobody is out.
+    var outList: Data? {
+        get { lock.withLock { outFrame } }
+        set { lock.withLock { outFrame = newValue } }
+    }
+
     /// Cameras on this phone (-1 until the camera has started). With one, there is nothing to flip.
     var cameras: Int { lock.withLock { camerasFound } }
 
     private var isRunning: Bool { lock.withLock { running } }
 
     /// Start the camera (front first, or the only one there is) and, with `mic`, the microphone.
-    func start(mic: Bool) {
+    func start(mic useMic: Bool) {
+        if useMic, AVCaptureDevice.authorizationStatus(for: .audio) == .authorized { startMic() }
         sessionQueue.async { [self] in
+            // The microphone runs on its own (startMic): the capture session must not take over the app's audio.
+            session.automaticallyConfiguresApplicationAudioSession = false
             session.beginConfiguration()
             session.sessionPreset = .hd1280x720
             let frontCam = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
@@ -295,14 +314,6 @@ final class LiveEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
             vout.alwaysDiscardsLateVideoFrames = true
             vout.setSampleBufferDelegate(self, queue: videoQueue)
             if session.canAddOutput(vout) { session.addOutput(vout) }
-            if mic, AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
-               let m = AVCaptureDevice.default(for: .audio),
-               let input = try? AVCaptureDeviceInput(device: m), session.canAddInput(input) {
-                session.addInput(input)
-                let aout = AVCaptureAudioDataOutput()
-                aout.setSampleBufferDelegate(self, queue: audioQueue)
-                if session.canAddOutput(aout) { session.addOutput(aout) }
-            }
             session.commitConfiguration()
             upright()
             session.startRunning()
@@ -354,8 +365,50 @@ final class LiveEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
         }
     }
 
+    /// The microphone through AVAudioEngine: keeps recording in the background (UIBackgroundModes
+    /// audio), which keeps the app, and the live, running while I'm in another app.
+    private func startMic() {
+        do {
+            let audio = AVAudioSession.sharedInstance()
+            try audio.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth, .mixWithOthers])
+            try audio.setActive(true)
+            let input = mic.inputNode
+            let format = input.outputFormat(forBus: 0)
+            guard format.sampleRate > 0, format.channelCount > 0 else {
+                print("Live: audio off (no microphone input)")
+                return
+            }
+            input.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buf, when in
+                guard let self, let copy = AVAudioPCMBuffer(pcmFormat: buf.format, frameCapacity: buf.frameLength) else { return }
+                copy.frameLength = buf.frameLength
+                let src = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: buf.audioBufferList))
+                let dst = UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList)
+                for (s, d) in zip(src, dst) {
+                    if let sp = s.mData, let dp = d.mData { memcpy(dp, sp, Int(min(s.mDataByteSize, d.mDataByteSize))) }
+                }
+                let firstUs: Int64
+                if when.isHostTimeValid {
+                    firstUs = Int64(AVAudioTime.seconds(forHostTime: when.hostTime) * 1_000_000) - Int64(self.t0 / 1000)
+                } else {
+                    firstUs = self.nowUs()
+                }
+                self.audioQueue.async { self.encodePCM(copy, firstUs: firstUs) }
+            }
+            try mic.start()
+            micOn = true
+        } catch {
+            print("Live: audio off (\(error.localizedDescription))")
+        }
+    }
+
     func stop() {
         lock.withLock { running = false }
+        if micOn {
+            mic.inputNode.removeTap(onBus: 0)
+            mic.stop()
+            micOn = false
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
         cutTimer?.cancel()
         cutTimer = nil
         sessionQueue.async { [self] in session.stopRunning() }
@@ -393,7 +446,13 @@ final class LiveEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
             guard status == noErr, let sample, let self else { return }
             self.encoded(sample)
         }
-        if status == noErr { lastFrameUs = t }
+        if status == noErr {
+            lastFrameUs = t
+        } else if status == kVTInvalidSessionErr {
+            // iOS dropped the encoder while I was in another app: a new one with the next frame.
+            compression = nil
+            print("Live: video encoder reset after the background")
+        }
     }
 
     private func startVideo(_ w: Int, _ h: Int) {
@@ -485,6 +544,13 @@ final class LiveEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
         guard frames > 0, let pcm = AVAudioPCMBuffer(pcmFormat: inFormat, frameCapacity: frames) else { return }
         pcm.frameLength = frames
         guard CMSampleBufferCopyPCMDataIntoAudioBufferList(sb, at: 0, frameCount: Int32(frames), into: pcm.mutableAudioBufferList) == noErr else { return }
+        encodePCM(pcm, firstUs: hostUs(CMSampleBufferGetPresentationTimeStamp(sb), since: t0))
+    }
+
+    /// Microphone sound (any PCM format) to AAC packets on the live's clock. Audio queue only.
+    private func encodePCM(_ pcm: AVAudioPCMBuffer, firstUs: Int64) {
+        guard isRunning else { return }
+        let inFormat = pcm.format
         if muted {
             for buf in UnsafeMutableAudioBufferListPointer(pcm.mutableAudioBufferList) {
                 if let p = buf.mData { memset(p, 0, Int(buf.mDataByteSize)) }
@@ -506,7 +572,7 @@ final class LiveEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
             aacFormat = outFormat
             aacInput = inFormat
         }
-        if audioStartUs < 0 { audioStartUs = hostUs(CMSampleBufferGetPresentationTimeStamp(sb), since: t0) }
+        if audioStartUs < 0 { audioStartUs = firstUs }
         guard let conv = aac, let outFormat = aacFormat else { return }
         var given = false
         while true {
@@ -555,12 +621,12 @@ final class LiveEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
     }
 
     private func cut() {
-        let taken = lock.withLock { () -> (frames: [LiveFrame], sps: Data?, pps: Data?, w: Int, h: Int, audio: Bool, enc: Int64) in
+        let taken = lock.withLock { () -> (frames: [LiveFrame], sps: Data?, pps: Data?, w: Int, h: Int, audio: Bool, enc: Int64, out: Data?) in
             // no picture yet: keep what is waiting (a chat message, say) for the first segment
-            guard sps != nil, pps != nil else { return ([], nil, nil, 0, 0, false, 0) }
+            guard sps != nil, pps != nil else { return ([], nil, nil, 0, 0, false, 0, nil) }
             let f = pending.sorted { $0.ptsUs < $1.ptsUs }
             pending.removeAll()
-            return (f, sps, pps, vw, vh, audioOn, encLatencyUs)
+            return (f, sps, pps, vw, vh, audioOn, encLatencyUs, outFrame)
         }
         guard !taken.frames.isEmpty, let s = taken.sps, let p = taken.pps else { return }
         let cfg = LiveConfig(
@@ -569,7 +635,8 @@ final class LiveEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
             asc: taken.audio ? LIVE_AAC_ASC : Data(),
             wallAtPts0Us: Int64(Date().timeIntervalSince1970 * 1_000_000) - nowUs()
         )
-        let kept = taken.audio ? taken.frames : taken.frames.filter { $0.track != 2 }
+        var kept = taken.audio ? taken.frames : taken.frames.filter { $0.track != 2 }
+        if let out = taken.out, let last = kept.last { kept.append(LiveFrame(track: 4, key: false, ptsUs: last.ptsUs, data: out)) }
         if !kept.isEmpty { onSegment(LiveFormat.write(cfg, kept)) }
         if cuts % 20 == 0, let newest = taken.frames.last(where: { $0.track == 1 })?.ptsUs {
             print("Live: cut \(kept.count) frames, newest picture \((nowUs() - newest) / 1000) ms old, encoder \(taken.enc / 1000) ms")

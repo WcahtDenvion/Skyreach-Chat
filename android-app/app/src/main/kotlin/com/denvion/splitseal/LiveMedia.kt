@@ -10,6 +10,7 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaRecorder
+import android.media.projection.MediaProjection
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
@@ -25,12 +26,17 @@ import java.util.concurrent.atomic.AtomicBoolean
 //
 //   "DLV1" | i64 wall_at_pts0_us | u16 width | u16 height | u16 sps_len | sps | u16 pps_len | pps
 //          | u32 audio_rate (0 = no audio) | u8 channels | u16 asc_len | asc
-//          | u32 frames | per frame: u8 track (1 video, 2 audio, 3 chat) | u8 flags (1 = key frame)
+//          | u32 frames | per frame: u8 track (1 video, 2 audio, 3 chat, 4 out) | u8 flags (1 = key frame)
 //                                    | i64 pts_us | u32 len | bytes
 //
 // A chat frame is one signed message (UTF-8 JSON, seal-ffi live.rs "comment") at the moment of
 // the stream it was said, so every viewer shows it with that picture, and the segment's
 // signature and chain cover it. Players that predate chat skip track 3.
+//
+// An "out" frame (track 4, UTF-8 JSON {"out": [identity prefix, …]}) lists who the streamer
+// kicked out or banned. It rides in every segment, signed like the rest, so a viewer's app can't
+// be told it was removed by anyone but the streamer, and a removed viewer who comes back to a
+// public live (whose key anyone can read) is turned away again. Older players skip it.
 //
 // Little-endian. Every segment repeats the codec setup, so a viewer can start at any segment
 // holding a key frame. Video is H.264 (baseline, no B-frames), audio AAC-LC: both phones
@@ -47,6 +53,8 @@ internal const val LIVE_SEG_MS = 500L
 /** Segments per relay piece list (30 s). Small lists keep each viewer poll a few KB. */
 internal const val LIVE_PART_SEGMENTS = 60
 private const val FPS = 24
+/** Screen lives: games move fast, and a still screen costs nothing (the encoder repeats frames). */
+private const val SCREEN_FPS = 30
 private const val AUDIO_RATE = 44_100
 
 internal class LiveFrame(val track: Int, val key: Boolean, val ptsUs: Long, val data: ByteArray)
@@ -158,9 +166,22 @@ internal class LiveEncoder(private val onSegment: (ByteArray) -> Unit) {
     private var lastFrameUs = -1_000_000L
     private var bitrate = 0
 
+    /** Fed from a Surface (screen capture) instead of camera images: frame times come from the display clock. */
+    @Volatile private var fromSurface = false
+
     @Volatile private var asc: ByteArray? = null
     @Volatile private var audioOn = false
+    /** Mutes my microphone only: a screen live keeps the game's own sound. */
     @Volatile var muted = false
+    /** The signed "out" list (track 4) put into every segment; null while nobody is out. */
+    @Volatile var outList: ByteArray? = null
+    /** Whose playing sound to mix in (a screen live's projection); swapped when sharing starts again. */
+    @Volatile private var phoneSound: MediaProjection? = null
+
+    /** Mix in the phone's sound from this screen-sharing session (null: microphone only). */
+    fun usePhoneSound(projection: MediaProjection?) {
+        phoneSound = projection
+    }
 
     private var videoDrain: Thread? = null
     private var audioThread: Thread? = null
@@ -207,19 +228,46 @@ internal class LiveEncoder(private val onSegment: (ByteArray) -> Unit) {
     }
 
     private fun startVideo(w: Int, h: Int) {
+        openVideo(w, h, surface = false)
+    }
+
+    /**
+     * Screen lives: the encoder reads a Surface the screen is mirrored into (a VirtualDisplay).
+     * Called again with the new size when the phone turns (a game going landscape): viewers get a
+     * new picture size from the next key frame, as when the camera flips. Returns the new Surface.
+     */
+    fun startSurfaceVideo(w: Int, h: Int): Surface? = synchronized(lock) {
+        if (!running.get()) return null
+        openVideo(w, h, surface = true)
+    }
+
+    private fun openVideo(w: Int, h: Int, surface: Boolean): Surface? {
         stopVideo()
         vw = w
         vh = h
         sps = null
         pps = null
         needKey = true
-        bitrate = (w * h * 1.6).toInt().coerceIn(500_000, 2_500_000) // 720x1280 ≈ 1.5 Mbit/s
+        fromSurface = surface
+        val fps = if (surface) SCREEN_FPS else FPS
+        // 720x1280 camera ≈ 1.5 Mbit/s; a 576x1280 screen ≈ 1.8 (games are busier than faces)
+        bitrate = (w * h * (if (surface) 2.4 else 1.6)).toInt().coerceIn(500_000, 2_500_000)
         fun format(baseline: Boolean) = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+            setInteger(
+                MediaFormat.KEY_COLOR_FORMAT,
+                if (surface) MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+                else MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible,
+            )
             setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
-            setInteger(MediaFormat.KEY_FRAME_RATE, FPS)
+            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
             setInteger(MediaFormat.KEY_PRIORITY, 0) // real time
+            if (surface) {
+                // A still screen sends no frames: repeat the last one, so segments (and key
+                // frames for new viewers) keep coming.
+                setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 1_000_000L / fps * 3)
+                if (Build.VERSION.SDK_INT >= 29) setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
+            }
             if (baseline) {
                 setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
                 setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel31)
@@ -232,10 +280,23 @@ internal class LiveEncoder(private val onSegment: (ByteArray) -> Unit) {
             codec.reset() // some encoders refuse an explicit profile: let them pick
             codec.configure(format(false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         }
+        val input = if (surface) codec.createInputSurface() else null
         codec.start()
         video = codec
-        Log.i(TAG, "video encoder ${codec.name} ${w}x$h at ${bitrate / 1000} kbit/s")
+        Log.i(TAG, "video encoder ${codec.name} ${w}x$h${if (surface) " (screen)" else ""} at ${bitrate / 1000} kbit/s")
         videoDrain = Thread({ drainVideo(codec) }, "live-venc").apply { start() }
+        return input
+    }
+
+    /**
+     * A frame time from the encoder, on my clock. Camera frames carry the times I gave them; a
+     * Surface's frames carry the display's (System.nanoTime), so they are moved onto mine. If a
+     * phone's display clock is something else, the time it came out is close enough.
+     */
+    private fun framePts(raw: Long): Long {
+        if (!fromSurface) return raw
+        val mine = raw - t0 / 1000
+        return if (kotlin.math.abs(mine - nowUs()) < 5_000_000L) mine else nowUs()
     }
 
     private fun drainVideo(codec: MediaCodec) {
@@ -264,8 +325,9 @@ internal class LiveEncoder(private val onSegment: (ByteArray) -> Unit) {
                                 if (parts.size >= 2) { sps = parts[0]; pps = parts[1] }
                             }
                         } else {
-                            encLatencyUs = nowUs() - info.presentationTimeUs
-                            add(LiveFrame(1, info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0, info.presentationTimeUs, data))
+                            val pts = framePts(info.presentationTimeUs)
+                            encLatencyUs = nowUs() - pts
+                            add(LiveFrame(1, info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0, pts, data))
                         }
                     }
                     runCatching { codec.releaseOutputBuffer(i, false) }
@@ -329,11 +391,17 @@ internal class LiveEncoder(private val onSegment: (ByteArray) -> Unit) {
 
     // ── audio ──
 
+    /**
+     * The microphone, and with [projection] (a screen live, Android 10+) the sound the phone is
+     * playing too: the game, mixed under my voice. Apps that refuse to be recorded stay silent.
+     */
     @SuppressLint("MissingPermission") // the screen asks for RECORD_AUDIO before starting
-    fun startAudio() {
+    fun startAudio(projection: MediaProjection? = null) {
+        phoneSound = projection
         if (audioThread != null) return
         audioThread = Thread({
             var rec: AudioRecord? = null
+            var played: AudioRecord? = null
             var enc: MediaCodec? = null
             try {
                 val minBuf = AudioRecord.getMinBufferSize(AUDIO_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
@@ -342,6 +410,22 @@ internal class LiveEncoder(private val onSegment: (ByteArray) -> Unit) {
                     AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf, 8192) * 2,
                 )
                 if (rec.state != AudioRecord.STATE_INITIALIZED) error("microphone unavailable")
+                fun capture(from: MediaProjection?): AudioRecord? = if (from == null || Build.VERSION.SDK_INT < 29) null else runCatching {
+                    val cfg = android.media.AudioPlaybackCaptureConfiguration.Builder(from)
+                        .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                        .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                        .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                        .build()
+                    AudioRecord.Builder()
+                        .setAudioPlaybackCaptureConfig(cfg)
+                        .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(AUDIO_RATE).setChannelMask(AudioFormat.CHANNEL_IN_MONO).build())
+                        .setBufferSizeInBytes(maxOf(minBuf, 8192) * 2)
+                        .build()
+                        .takeIf { it.state == AudioRecord.STATE_INITIALIZED }
+                        ?.also { it.startRecording() }
+                }.onFailure { Log.w(TAG, "phone sound not captured: ${it.message}") }.getOrNull()
+                var playedFrom = phoneSound
+                played = capture(playedFrom)
                 val fmt = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, AUDIO_RATE, 1).apply {
                     setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
                     setInteger(MediaFormat.KEY_BIT_RATE, 64_000)
@@ -351,23 +435,36 @@ internal class LiveEncoder(private val onSegment: (ByteArray) -> Unit) {
                 enc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                 enc.start()
                 rec.startRecording()
+                if (played != null) Log.i(TAG, "phone sound mixed in with the microphone")
                 audioOn = true
                 val startUs = nowUs()
                 var samples = 0L
                 val info = MediaCodec.BufferInfo()
+                val mic = ShortArray(2048)
+                val game = ShortArray(2048)
                 while (running.get()) {
+                    val want = phoneSound
+                    if (want !== playedFrom) {
+                        // Screen sharing started again (a new projection): its sound replaces the old one's.
+                        runCatching { played?.stop() }
+                        runCatching { played?.release() }
+                        playedFrom = want
+                        played = capture(want)
+                        if (played != null) Log.i(TAG, "phone sound mixed in with the microphone")
+                    }
                     val ii = enc.dequeueInputBuffer(10_000)
                     if (ii >= 0) {
                         val buf = enc.getInputBuffer(ii)!!
                         buf.clear()
-                        val n = rec.read(buf, minOf(buf.capacity(), 4096))
+                        // The microphone sets the pace; the phone's sound is mixed in as it comes.
+                        val n = rec.read(mic, 0, minOf(buf.capacity() / 2, mic.size))
                         if (n > 0) {
-                            if (muted) {
-                                buf.clear()
-                                buf.put(ByteArray(n))
-                            }
-                            enc.queueInputBuffer(ii, 0, n, startUs + samples * 1_000_000L / AUDIO_RATE, 0)
-                            samples += n / 2
+                            if (muted) mic.fill(0, 0, n)
+                            val g = played?.read(game, 0, n, AudioRecord.READ_NON_BLOCKING) ?: 0
+                            for (k in 0 until g.coerceAtMost(n)) mic[k] = (mic[k] + game[k]).coerceIn(-32768, 32767).toShort()
+                            buf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().put(mic, 0, n)
+                            enc.queueInputBuffer(ii, 0, n * 2, startUs + samples * 1_000_000L / AUDIO_RATE, 0)
+                            samples += n
                         } else {
                             enc.queueInputBuffer(ii, 0, 0, nowUs(), 0)
                         }
@@ -399,6 +496,8 @@ internal class LiveEncoder(private val onSegment: (ByteArray) -> Unit) {
             } finally {
                 runCatching { rec?.stop() }
                 runCatching { rec?.release() }
+                runCatching { played?.stop() }
+                runCatching { played?.release() }
                 runCatching { enc?.stop() }
                 runCatching { enc?.release() }
             }
@@ -442,7 +541,8 @@ internal class LiveEncoder(private val onSegment: (ByteArray) -> Unit) {
             System.currentTimeMillis() * 1000L - nowUs(),
         )
         val kept = if (withAudio) frames else frames.filter { it.track != 2 }
-        if (kept.isNotEmpty()) onSegment(LiveFormat.write(cfg, kept))
+        val out = outList
+        if (kept.isNotEmpty()) onSegment(LiveFormat.write(cfg, if (out == null) kept else kept + LiveFrame(4, false, kept.last().ptsUs, out)))
         val newest = frames.lastOrNull { it.track == 1 }?.ptsUs
         if (cuts++ % 20 == 0 && newest != null) {
             Log.i(TAG, "cut: ${kept.size} frames, newest picture ${(nowUs() - newest) / 1000} ms old, encoder ${encLatencyUs / 1000} ms")

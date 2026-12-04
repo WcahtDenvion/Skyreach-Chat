@@ -13,6 +13,12 @@
         android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- A live keeps going when the streamer leaves the app (LiveService): the camera or the
+         screen, and the microphone, carry on only from a foreground service of these types. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 
     <application
@@ -30,6 +36,12 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- "You're live": keeps a live going outside the app. Not exported: only the app starts it. -->
+        <service
+            android:name=".LiveService"
+            android:exported="false"
+            android:foregroundServiceType="camera|microphone|mediaProjection" />
 
         <!-- Hands a DECRYPTED video to an external player. Scoped to files/media only, so
              seeds, transcripts and ciphertext chunks are never grantable. -->

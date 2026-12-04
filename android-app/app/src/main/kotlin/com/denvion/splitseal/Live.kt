@@ -1,6 +1,8 @@
 package com.denvion.splitseal
 
 import android.content.Context
+import android.content.Intent
+import android.media.projection.MediaProjection
 import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -43,8 +45,17 @@ import java.util.concurrent.atomic.AtomicBoolean
 // public live is the same stream, but its key goes into a card signed by the streamer on the
 // relays' /lives list (seal-core public_live.rs), so anyone with the app can find and watch it,
 // and contacts still get the usual invite. Not secret, but still signed: nobody can fake what
-// was shown or said, or post a card for someone else's live. Remove becomes block there: their
-// messages stop and they leave the list, but a public live can't be locked to them.
+// was shown or said, or post a card for someone else's live.
+//
+// Kick out and ban. Kick out: off this live. In a live for friends the key changes and their
+// phone can't open anything after (as before); in a public live, whose key is on the card, the
+// streamer's signed "out" list in every segment (LiveMedia.kt track 4) makes their app close it
+// and turn them away if they come back, and their messages and "watching" notes are dropped. Ban:
+// the same, and for every later live too until lifted (LiveBans, on the streamer's phone): no
+// invite, no key, and on the out list of public lives.
+//
+// What a live shows: the camera, or the phone's screen (a game, say) with its sound mixed under
+// the microphone (LiveCapture.kt). Either keeps going outside the app (LiveService.kt).
 
 private const val TAG = "Live"
 
@@ -301,6 +312,23 @@ internal object LiveInvites {
 /** The one live this phone is streaming, if any. */
 internal object LiveHost {
     val current = MutableStateFlow<LiveSession?>(null)
+    /** A live that just ended, for the app to send its fingerprint message (it may have ended outside the app). */
+    val finished = MutableStateFlow<LiveSummary?>(null)
+
+    /** End this live (blocking: IO thread). Null if it had already ended. */
+    fun finish(session: LiveSession): LiveSummary? {
+        val summary = session.end() ?: return null
+        if (current.value === session) current.value = null
+        finished.value = summary
+        return summary
+    }
+
+    /** End my live from outside its screen (screen sharing stopped, say), saying why. */
+    fun finishAsync(reason: String) {
+        val s = current.value ?: return
+        s.endReason = reason
+        Thread({ finish(s) }, "live-end").start()
+    }
 
     /** A signed note from my mailbox: true if it was someone watching my live (not typing). */
     fun onWatchNote(seal: String, from: String): Boolean = current.value?.onWatchNote(seal, from) == true
@@ -336,22 +364,57 @@ internal data class LiveChat(
     }
 }
 
-internal class LiveSummary(val seconds: Long, val segments: Long, val fingerprint: String, val audience: List<LiveFriend>)
+internal class LiveSummary(
+    val seconds: Long,
+    val segments: Long,
+    val fingerprint: String,
+    val audience: List<LiveFriend>,
+    /** Why it ended, if not by my End (shown to me). */
+    val reason: String? = null,
+)
 
-internal class LiveSession(ctx: Context, audience: List<LiveFriend>, val title: String, val mode: LiveMode = LiveMode.PICK) {
+/**
+ * One live I'm streaming. [screenGrant]: the screen-sharing permission Android gave for a screen
+ * live (MediaProjection consent); null for the camera.
+ */
+internal class LiveSession(
+    ctx: Context,
+    audience: List<LiveFriend>,
+    val title: String,
+    val mode: LiveMode = LiveMode.PICK,
+    screenGrant: Intent? = null,
+) {
+    /** A screen live (not the camera). */
+    val sharing = screenGrant != null
+    /** Android's screen-sharing permission, waiting for LiveService to use it (once: it can't be used twice). */
+    @Volatile private var grant: Intent? = screenGrant
+    /**
+     * Screen sharing stopped while the live goes on (the shared app closed, Android stopped it,
+     * or it couldn't start): viewers keep the last picture and my voice until I share again.
+     */
+    val screenPaused = MutableStateFlow(false)
+
     val stream: String
     private val token: String
     private val keys = ConcurrentHashMap<Int, String>()
     @Volatile private var epoch = 0
     val watchId: String
     private val startedAt = System.currentTimeMillis()
+    /** How long I've been live (the screen's clock carries on from here when it is drawn again). */
+    fun elapsedMs() = System.currentTimeMillis() - startedAt
     private val running = AtomicBoolean(true)
+    private val begun = AtomicBoolean(false)
+    private val ended = AtomicBoolean(false)
+    private val app: Context = ctx.applicationContext
+    /** Why the live ended, when it wasn't my End. */
+    @Volatile var endReason: String? = null
 
-    /** Friends who may watch (removed ones leave this list). */
-    val audience = MutableStateFlow(audience)
+    /** Friends who may watch (kicked and banned ones leave this list; banned ones never join it). */
+    val audience = MutableStateFlow(audience.filter { !LiveBans.has(it.identityPub) })
     /** identity pub -> when (SystemClock) their last "watching" note arrived. */
     val watching = MutableStateFlow<Map<String, Long>>(emptyMap())
-    val removed = MutableStateFlow<Set<String>>(emptySet())
+    /** Kicked out of this live, or banned from all of mine (those from the start). */
+    val removed = MutableStateFlow<Set<String>>(LiveBans.list.value.map { it.identityPub }.toSet())
     /** Segments delivered so far, and how many wait to upload. */
     val sent = MutableStateFlow(0L)
     val backlog = MutableStateFlow(0)
@@ -382,6 +445,9 @@ internal class LiveSession(ctx: Context, audience: List<LiveFriend>, val title: 
     private val putPool = Executors.newCachedThreadPool()
 
     val encoder = LiveEncoder { seg -> enqueue(seg) }
+    /** The camera (a camera live), or the screen (a screen live, once the service has the projection). */
+    val camera: LiveCamera? = if (sharing) null else LiveCamera(app, encoder)
+    @Volatile private var screen: LiveScreenCapture? = null
 
     init {
         val s = JSONObject(SealCore.liveNew())
@@ -389,6 +455,95 @@ internal class LiveSession(ctx: Context, audience: List<LiveFriend>, val title: 
         token = s.getString("token")
         keys[0] = s.getString("key")
         watchId = liveIds(stream, 0).getString("watch_id")
+        updateOutList()
+    }
+
+    /**
+     * Go: microphone and camera (or, for a screen live, the service that gets the screen), the
+     * live itself, and the service that keeps all of it going outside the app. Once only, however
+     * often the screen asks (it is drawn again when the phone turns).
+     */
+    fun begin(micOk: Boolean, cameraOk: Boolean) {
+        if (!begun.compareAndSet(false, true)) return
+        if (!sharing) {
+            if (micOk) encoder.startAudio()
+            if (cameraOk) camera?.start()
+        }
+        start()
+        Thread({ followMailbox() }, "live-inbox").start()
+        LiveService.start(app)
+    }
+
+    /** For LiveService: the screen-sharing permission to use now, once. */
+    fun takeScreenGrant(): Intent? = synchronized(this) { grant.also { grant = null } }
+
+    /** Share the screen again into this same live, with a new permission from Android. */
+    fun shareAgain(newGrant: Intent) {
+        grant = newGrant
+        LiveService.start(app)
+    }
+
+    /** The service has the screen: mirror it into the encoder, with the phone's sound under my voice. */
+    fun startScreen(ctx: Context, projection: MediaProjection, micOk: Boolean): Boolean {
+        if (!running.get()) {
+            runCatching { projection.stop() }
+            return false
+        }
+        val cap = LiveScreenCapture(ctx, projection, encoder) { onScreenStopped() }
+        if (!cap.start()) {
+            cap.stop()
+            onScreenStopped()
+            return false
+        }
+        screen = cap
+        screenPaused.value = false
+        if (micOk) encoder.startAudio(projection)
+        encoder.requestKeyFrame()
+        return true
+    }
+
+    /**
+     * Sharing stopped from outside (the one app I shared closed, or Android stopped it) or never
+     * started. The live goes on: the encoder keeps repeating the last picture and my voice goes
+     * out, until I share again or end it. Ending it here would end a kid's stream the moment the
+     * game closed (seen 2026-12-04: one app shared, it closed 2.5 s later, the live ended).
+     */
+    fun onScreenStopped() {
+        screen?.stop()
+        screen = null
+        encoder.usePhoneSound(null)
+        if (running.get()) {
+            screenPaused.value = true
+            Log.i(TAG, "screen sharing stopped: live paused until shared again")
+        }
+    }
+
+    /**
+     * Chat and who's watching both arrive as notes with my mailbox reads (InboxSync): twice a
+     * second, here rather than on the live's screen, so they keep coming while I'm in a game.
+     */
+    private fun followMailbox() {
+        var lastPrune = 0L
+        while (running.get()) {
+            runCatching { kotlinx.coroutines.runBlocking { InboxSync.fetch(LiveMe.tag, LiveMe.devicePub) } }
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastPrune > 2000) {
+                lastPrune = now
+                watching.update { m -> m.filterValues { now - it < 15_000 } }
+            }
+            runCatching { Thread.sleep(500) }
+        }
+    }
+
+    /**
+     * The out list in every segment of a public live: everyone kicked out or banned (the newest
+     * 100), so their app turns them away. Not in a live for friends: the key already does that,
+     * and the squad needn't learn whom I banned.
+     */
+    private fun updateOutList() {
+        if (mode != LiveMode.PUBLIC) return
+        val ids = removed.value.toList().takeLast(100).map { outId(it) }
+        encoder.outList = if (ids.isEmpty()) null else JSONObject().put("out", JSONArray(ids)).toString().toByteArray(Charsets.UTF_8)
     }
 
     private fun meta(ended: Boolean = false, extra: JSONObject.() -> Unit = {}): String =
@@ -471,7 +626,7 @@ internal class LiveSession(ctx: Context, audience: List<LiveFriend>, val title: 
         made.add(part)
     }
 
-    fun start() {
+    private fun start() {
         Thread({ makeList(0) }, "live-list").start() // ready before the first segment is
         uploader.start()
         Thread({ notify(audience.value, 0, keys[0]!!, meta()) }, "live-invite").start()
@@ -663,19 +818,29 @@ internal class LiveSession(ctx: Context, audience: List<LiveFriend>, val title: 
         return true
     }
 
+    /** Ban: kicked out now, and kept out of every later live of mine until unbanned. */
+    fun ban(f: LiveFriend) {
+        LiveBans.ban(f)
+        kick(f)
+        Log.i(TAG, "banned ${f.name} from my lives")
+    }
+
     /**
-     * Remove a friend from this live. Everyone left gets a new key first; then the segments
-     * switch to it. The removed phone keeps nothing that opens them.
+     * Kick a viewer out of this live. For friends: everyone left gets a new key first, then the
+     * segments switch to it, and the kicked phone keeps nothing that opens them. Public: they go
+     * on the signed out list in every segment, so their app closes the live and turns them away.
      */
-    fun remove(f: LiveFriend) {
-        removed.update { it + f.identityPub }
+    fun kick(f: LiveFriend) {
+        removed.update { (it - f.identityPub) + f.identityPub } // newest last: the out list keeps the newest 100
         audience.update { list -> list.filter { it.identityPub != f.identityPub } }
         watching.update { it - f.identityPub }
+        updateOutList()
         if (mode == LiveMode.PUBLIC) {
-            // The key is on the public card: a new one would be there too. Block instead: their
-            // messages and "watching" notes are dropped, and a contact's app is told to stop.
+            // The key is on the public card: a new one would be there too. Their messages and
+            // "watching" notes are dropped, the out list closes it on their phone, and a
+            // contact's app is told at once as well.
             if (f.devicePub.isNotBlank()) Thread({ notify(listOf(f), epoch, "", meta(ended = true) { put("removed", true) }) }, "live-remove").start()
-            Log.i(TAG, "blocked ${f.name} on this public live")
+            Log.i(TAG, "kicked ${f.name} out of this public live")
             return
         }
         Thread({
@@ -691,8 +856,14 @@ internal class LiveSession(ctx: Context, audience: List<LiveFriend>, val title: 
         }, "live-remove").start()
     }
 
-    /** End the live: last pieces out, everyone told, pieces wiped from the relays shortly after. */
-    fun end(): LiveSummary {
+    /**
+     * End the live: last pieces out, everyone told, pieces wiped from the relays shortly after.
+     * Null if it had already ended (my End and the system stopping screen sharing can both ask).
+     */
+    fun end(): LiveSummary? {
+        if (!ended.compareAndSet(false, true)) return null
+        screen?.stop() // the screen stops feeding the encoder before the encoder goes
+        camera?.stop()
         encoder.stop()
         running.set(false)
         runCatching { uploader.join(4000) }
@@ -725,8 +896,9 @@ internal class LiveSession(ctx: Context, audience: List<LiveFriend>, val title: 
             for (p in made.sorted()) for (r in Server.relays) httpPost("$r/pending/${liveIds(stream, p).getString("part_id")}", cancel)
             Log.i(TAG, "live ${stream.take(12)}: ${made.size} piece list(s) wiped")
         }, "live-wipe").start()
-        Log.i(TAG, "live ${stream.take(12)} ended after ${seconds}s, $n segments, fingerprint ${prev.take(16)}")
-        return LiveSummary(seconds, n, prev, summaryTo)
+        Log.i(TAG, "live ${stream.take(12)} ended after ${seconds}s, $n segments, fingerprint ${prev.take(16)}${endReason?.let { " ($it)" } ?: ""}")
+        LiveService.stop(app)
+        return LiveSummary(seconds, n, prev, summaryTo, endReason)
     }
 }
 
@@ -948,6 +1120,7 @@ internal class LiveWatch(ctx: Context, val inv: LiveInvite) {
             }
             if (r.optString("name") != name) return Took.Bad // the relay handed back something else
             val parsed = LiveFormat.read(outF.readBytes()) ?: return Took.Bad
+            parsed.second.lastOrNull { it.track == 4 }?.let { checkOut(it.data) }
             player?.push(parsed.first, parsed.second)
             if (r.optLong("n") % 20 == 0L) parsed.second.lastOrNull { it.track == 1 }?.let { f ->
                 val age = (System.currentTimeMillis() * 1000L - (parsed.first.wallAtPts0Us + f.ptsUs)) / 1000
@@ -957,6 +1130,17 @@ internal class LiveWatch(ctx: Context, val inv: LiveInvite) {
         } finally {
             inF.delete()
             outF.delete()
+        }
+    }
+
+    /** The streamer's signed out list (a public live): am I on it? Then this live is over for me. */
+    private fun checkOut(data: ByteArray) {
+        if (inv.removed) return
+        val out = runCatching { JSONObject(String(data, Charsets.UTF_8)).optJSONArray("out") }.getOrNull() ?: return
+        val me = outId(LiveMe.identityPub)
+        if ((0 until out.length()).any { out.optString(it) == me }) {
+            inv.removed = true
+            Log.i(TAG, "${inv.fromName} removed me from their live")
         }
     }
 

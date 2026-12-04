@@ -32,8 +32,18 @@ import Security
 // public live is the same stream, but its key goes into a card signed by the streamer on the
 // relays' /lives list (seal-core public_live.rs), so anyone with the app can find and watch it,
 // and contacts still get the usual invite. Not secret, but still signed: nobody can fake what
-// was shown or said, or post a card for someone else's live. Remove becomes block there: their
-// messages stop and they leave the list, but a public live can't be locked to them.
+// was shown or said, or post a card for someone else's live.
+//
+// Kick out and ban. Kick out: off this live. In a live for friends the key changes and their
+// phone can't open anything after; in a public live, whose key is on the card, the streamer's
+// signed "out" list in every segment (LiveMedia.swift track 4) makes their app close it and turn
+// them away if they come back, and their messages and "watching" notes are dropped. Ban: the
+// same, and for every later live too until lifted (LiveBans, on the streamer's phone): no invite,
+// no key, and on the out list of public lives.
+//
+// Leaving the app: the camera stops (iOS allows no camera in the background), but the live goes
+// on with my voice, chat and who's watching (audio background mode) and the picture comes back
+// when I do. Viewers keep the last picture meanwhile.
 //
 // The streaming and watching loops run on their own threads with blocking HTTP, like the
 // Android version; anything the screens show is published on the main thread.
@@ -57,6 +67,54 @@ struct LiveFriend: Hashable {
     let identityPub: String
     let devicePub: String
 }
+
+/// Someone I banned from my lives: they get no invite, and are turned away from public ones.
+struct LiveBan: Hashable {
+    let identityPub: String
+    let name: String
+    let at: Int64
+}
+
+/// Bans last across lives until lifted (kick-outs last one live). Kept on this phone only: the
+/// streamer's phone is what enforces them, by never sending the key and by the signed out list.
+final class LiveBans: ObservableObject, @unchecked Sendable {
+    static let shared = LiveBans()
+    private static let key = "denvion_live_bans"
+    private let lock = NSLock()
+    private var bans: [LiveBan]
+    /// For the screens (main thread).
+    @Published private(set) var list: [LiveBan]
+
+    private init() {
+        let raw = UserDefaults.standard.array(forKey: LiveBans.key) as? [[String: Any]] ?? []
+        let loaded = raw.compactMap { d -> LiveBan? in
+            guard let pub = d["pub"] as? String, !pub.isEmpty else { return nil }
+            return LiveBan(identityPub: pub, name: d["name"] as? String ?? "", at: (d["at"] as? NSNumber)?.int64Value ?? 0)
+        }
+        bans = loaded
+        list = loaded
+    }
+
+    var all: [LiveBan] { lock.withLock { bans } }
+    func has(_ identityPub: String) -> Bool { lock.withLock { bans.contains { $0.identityPub == identityPub } } }
+
+    func ban(_ f: LiveFriend) {
+        guard !has(f.identityPub) else { return }
+        save(all + [LiveBan(identityPub: f.identityPub, name: f.name, at: Int64(Date().timeIntervalSince1970))])
+    }
+
+    func unban(_ identityPub: String) { save(all.filter { $0.identityPub != identityPub }) }
+
+    private func save(_ next: [LiveBan]) {
+        lock.withLock { bans = next }
+        UserDefaults.standard.set(next.map { ["pub": $0.identityPub, "name": $0.name, "at": NSNumber(value: $0.at)] as [String: Any] },
+                                  forKey: LiveBans.key)
+        if Thread.isMainThread { list = next } else { DispatchQueue.main.async { self.list = next } }
+    }
+}
+
+/// How the signed out list names someone: enough of their key to be unique, short enough to repeat.
+func liveOutId(_ identityPub: String) -> String { String(identityPub.prefix(16)) }
 
 /// One chat message on a live, as this phone shows it.
 struct LiveChat: Identifiable, Equatable {
@@ -503,6 +561,8 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
     private var epoch = 0
     private var audienceNow: [LiveFriend]
     private var removedSet = Set<String>()
+    /// The same people, oldest first (the out list keeps the newest 100). Under `lock`.
+    private var removedOrder: [String] = []
     private var notesSeen = Set<String>()
     private var chatIds = Set<String>()
     /// Everyone who watched at some point: in a contacts or public live, the end summary goes to them.
@@ -538,11 +598,26 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
         self.title = title
         self.mode = mode
         self.watchId = liveIds(stream, 0).watch
-        self.audience = audience
-        self.audienceNow = audience
+        // Banned people never join (the setup screen leaves them out too), and are out from the start.
+        let open = audience.filter { !LiveBans.shared.has($0.identityPub) }
+        self.audience = open
+        self.audienceNow = open
+        let banned = LiveBans.shared.all.map(\.identityPub)
+        self.removedOrder = banned
+        self.removedSet = Set(banned)
         self.dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("live-out")
         self.keys = [0: key]
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        updateOutList()
+    }
+
+    /// The out list in every segment of a public live: everyone kicked out or banned (the newest
+    /// 100), so their app turns them away. Not in a live for friends: the key already does that,
+    /// and the squad needn't learn whom I banned.
+    private func updateOutList() {
+        guard mode == .publicLive else { return }
+        let ids = lock.withLock { removedOrder.suffix(100).map(liveOutId) }
+        encoder.outList = ids.isEmpty ? nil : lvString(["out": ids]).map { Data($0.utf8) }
     }
 
     private func meta(ended: Bool = false, extra: [String: Any] = [:]) -> String {
@@ -881,24 +956,36 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
         return true
     }
 
-    /// Remove a friend from this live. Everyone left gets a new key first; then the segments
-    /// switch to it. The removed phone keeps nothing that opens them, and is told.
-    @MainActor func remove(_ f: LiveFriend) {
+    /// Ban: kicked out now, and kept out of every later live of mine until unbanned.
+    @MainActor func ban(_ f: LiveFriend) {
+        LiveBans.shared.ban(f)
+        kick(f)
+        print("Live: banned \(f.name) from my lives")
+    }
+
+    /// Kick a viewer out of this live. For friends: everyone left gets a new key first, then the
+    /// segments switch to it, and the kicked phone keeps nothing that opens them, and is told.
+    /// Public: they go on the signed out list in every segment, so their app closes the live.
+    @MainActor func kick(_ f: LiveFriend) {
         lock.withLock {
             removedSet.insert(f.identityPub)
+            removedOrder.removeAll { $0 == f.identityPub }
+            removedOrder.append(f.identityPub)
             audienceNow.removeAll { $0.identityPub == f.identityPub }
         }
         audience.removeAll { $0.identityPub == f.identityPub }
         watching[f.identityPub] = nil
+        updateOutList()
         if mode == .publicLive {
-            // The key is on the public card: a new one would be there too. Block instead: their
-            // messages and "watching" notes are dropped, and a contact's app is told to stop.
+            // The key is on the public card: a new one would be there too. Their messages and
+            // "watching" notes are dropped, the out list closes it on their phone, and a
+            // contact's app is told at once as well.
             if !f.devicePub.isEmpty {
                 let ep = lock.withLock { epoch }
                 let m = meta(ended: true, extra: ["removed": true])
                 Thread { [self] in notify([f], ep, "", m) }.start()
             }
-            print("Live: blocked \(f.name) on this public live")
+            print("Live: kicked \(f.name) out of this public live")
             return
         }
         Thread { [self] in
@@ -1216,6 +1303,7 @@ final class LiveWatch: ObservableObject, @unchecked Sendable {
         }
         if (r["name"] as? String) != name { return .bad } // the relay handed back something else
         guard let plain = try? Data(contentsOf: outF), let parsed = LiveFormat.read(plain) else { return .bad }
+        if let out = parsed.1.last(where: { $0.track == 4 }) { checkOut(out.data) }
         currentPlayer?.push(parsed.0, parsed.1)
         let n = (r["n"] as? NSNumber)?.int64Value ?? 0
         if n % 20 == 0, let f = parsed.1.last(where: { $0.track == 1 }) {
@@ -1223,6 +1311,15 @@ final class LiveWatch: ObservableObject, @unchecked Sendable {
             print("Live: segment \(n) here: newest picture \(age) ms old")
         }
         return .ok(n, r["prev"] as? String ?? "")
+    }
+
+    /// The streamer's signed out list (a public live): am I on it? Then this live is over for me.
+    private func checkOut(_ data: Data) {
+        guard !inv.removed, let o = lvParse(String(decoding: data, as: UTF8.self)), let out = o["out"] as? [String] else { return }
+        if out.contains(liveOutId(LiveMe.current.identityPub)) {
+            inv.removed = true
+            print("Live: \(inv.fromName) removed me from their live")
+        }
     }
 
     /// Up to 8 s for the new key to reach my mailbox.

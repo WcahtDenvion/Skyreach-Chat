@@ -1129,6 +1129,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Server.configure(this, Store(this).serverHost()) // apply settings + start validator discovery
+        LiveBans.load(this)
         ensureNotifChannel(this)
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
             runCatching { requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1001) }
@@ -1224,6 +1225,16 @@ private fun App(proto: String) {
     }
     /** The live (mine or one I watch) fills the screen, or floats small over the app. */
     var liveFull by remember { mutableStateOf(true) }
+    // My live ended (my End, or outside the app: screen sharing stopped). The fingerprint goes out
+    // as an ordinary sealed message: the chain records it.
+    val finishedLive by LiveHost.finished.collectAsState()
+    LaunchedEffect(finishedLive) {
+        val summary = finishedLive ?: return@LaunchedEffect
+        LiveHost.finished.value = null
+        liveFull = true
+        summary.reason?.let { android.widget.Toast.makeText(ctx, "Your live ended: $it", android.widget.Toast.LENGTH_LONG).show() }
+        scope.launch(Dispatchers.IO) { sendLiveSummary(store, identity, summary) }
+    }
     // One live at a time on this phone: while I stream, Watch does nothing; Go live opens mine.
     val startWatching: (LiveInvite) -> Unit = { inv ->
         if (LiveHost.current.value == null) {
@@ -1425,11 +1436,11 @@ private fun App(proto: String) {
                     friends = LiveMe.friends,
                     preselected = setup,
                     onCancel = { liveSetup = null },
-                ) { squad, title, mode ->
+                ) { squad, title, mode, screenGrant ->
                     liveSetup = null
                     watchingLive = null
                     liveFull = true
-                    LiveHost.current.value = LiveSession(ctx, squad, title, mode)
+                    LiveHost.current.value = LiveSession(ctx, squad, title, mode, screenGrant)
                 }
                 showLiveNow -> LiveNowScreen(onWatch = startWatching, onClose = { showLiveNow = false })
                 chat != null -> ConversationScreen(
@@ -1526,12 +1537,7 @@ private fun App(proto: String) {
         }
         // The live on top: full screen, or floating while the app is used underneath (chats stay as they were).
         if (host != null) {
-            LiveHostScreen(host, full = liveFull, onMinimize = { liveFull = false }, onExpand = { liveFull = true }) { summary ->
-                LiveHost.current.value = null
-                liveFull = true
-                // The fingerprint goes out as an ordinary sealed message: the chain records it.
-                scope.launch(Dispatchers.IO) { sendLiveSummary(store, identity, summary) }
-            }
+            LiveHostScreen(host, full = liveFull, onMinimize = { liveFull = false }, onExpand = { liveFull = true })
         } else if (watch != null) {
             LiveWatchScreen(watch, full = liveFull, onMinimize = { liveFull = false }, onExpand = { liveFull = true }) {
                 watchingLive = null

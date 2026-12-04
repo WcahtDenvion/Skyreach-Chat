@@ -84,17 +84,24 @@ private struct LiveModeRow: View {
 
 /// A title, who can watch (anyone, all my contacts, or the friends I pick), then go live.
 struct LiveSetupView: View {
-    let friends: [LiveFriend]
+    private let allFriends: [LiveFriend]
     let onCancel: () -> Void
     let onStart: ([LiveFriend], String, LiveMode) -> Void
+    @ObservedObject private var bans = LiveBans.shared
     @State private var picked: Set<String>
     @State private var title = ""
     /// Never public unless chosen: a live starts as friends you pick.
     @State private var mode = LiveMode.pick
+    @State private var showBanned = false
+
+    /// Banned people aren't offered: unban them first (the Banned row).
+    private var friends: [LiveFriend] {
+        allFriends.filter { f in !bans.list.contains { $0.identityPub == f.identityPub } }
+    }
 
     init(friends: [LiveFriend], preselected: Set<String>, onCancel: @escaping () -> Void,
          onStart: @escaping ([LiveFriend], String, LiveMode) -> Void) {
-        self.friends = friends
+        self.allFriends = friends
         self.onCancel = onCancel
         self.onStart = onStart
         _picked = State(initialValue: preselected)
@@ -144,6 +151,21 @@ struct LiveSetupView: View {
             }
             .padding(.horizontal, 20)
 
+            if !bans.list.isEmpty {
+                Button(action: { showBanned = true }) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "nosign").font(.system(size: 15)).foregroundColor(.dvSub)
+                        Text("Banned from your lives · \(bans.list.count)").font(.system(size: 14)).foregroundColor(.dvInk)
+                        Spacer()
+                        Text("Manage").font(.system(size: 14, weight: .semibold)).foregroundColor(.dvBlue)
+                    }
+                    .padding(.horizontal, 20).padding(.vertical, 10)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 6)
+            }
+
             if mode == .pick {
                 ScrollView {
                     LazyVStack(spacing: 0) {
@@ -182,6 +204,45 @@ struct LiveSetupView: View {
                 .disabled(!ready)
             }
             .padding(20)
+        }
+        .background(Color.white)
+        .sheet(isPresented: $showBanned) { LiveBannedView { showBanned = false } }
+    }
+}
+
+/// People I banned from my lives: unban them here.
+struct LiveBannedView: View {
+    let onClose: () -> Void
+    @ObservedObject private var bans = LiveBans.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                Button(action: onClose) { Image(systemName: "xmark").font(.system(size: 20, weight: .semibold)).foregroundColor(.dvInk) }
+                Text("Banned from your lives").font(.system(size: 20, weight: .bold)).foregroundColor(.dvInk)
+                Spacer()
+            }
+            .padding(.horizontal, 16).padding(.vertical, 12)
+            Text("They get no invite and can't watch or chat, in lives for friends or public ones. Only this phone knows the list.")
+                .font(.system(size: 12)).foregroundColor(.dvSub).padding(.horizontal, 20).padding(.bottom, 6)
+            if bans.list.isEmpty {
+                Text("Nobody is banned").font(.system(size: 15)).foregroundColor(.dvSub)
+                    .frame(maxWidth: .infinity).padding(.top, 60)
+            }
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(bans.list, id: \.identityPub) { b in
+                        HStack(spacing: 12) {
+                            Avatar(b.name, 40)
+                            Text(b.name).font(.system(size: 16)).foregroundColor(.dvInk).lineLimit(1)
+                            Spacer()
+                            Button("Unban") { bans.unban(b.identityPub) }
+                                .font(.system(size: 14, weight: .semibold)).foregroundColor(.dvBlue)
+                        }
+                        .padding(.horizontal, 20).padding(.vertical, 10)
+                    }
+                }
+            }
         }
         .background(Color.white)
     }
@@ -414,8 +475,9 @@ private func liveRoundIcon(_ name: String, _ size: CGFloat = 20) -> some View {
         .frame(width: 40, height: 40).background(liveScrim).clipShape(Circle())
 }
 
-/// Streaming: camera, chat, who's watching (with Remove), flip, mute, end. `full` false shrinks
-/// it to a floating window over the app; the live keeps going.
+/// Streaming: camera, chat, who's watching (kick out or ban), flip, mute, end. `full` false shrinks
+/// it to a floating window over the app; the live keeps going, in the background too (sound only:
+/// iOS stops the camera outside the app).
 struct LiveHostView: View {
     @ObservedObject var session: LiveSession
     let full: Bool
@@ -512,15 +574,22 @@ struct LiveHostView: View {
             Text(session.mode == .pick ? "Your squad gets a message with its fingerprint, recorded on the WCAHT chain as proof."
                 : "Contacts who watched get a message with its fingerprint, recorded on the WCAHT chain as proof.")
         }
-        .alert("\(isPublic ? "Block" : "Remove") \(removing?.name ?? "")?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } })) {
-            Button("Cancel", role: .cancel) { removing = nil }
-            Button(isPublic ? "Block" : "Remove", role: .destructive) {
-                if let f = removing { session.remove(f) }
+        // Tap a viewer or their message: kick them out of this live, or ban them from all my lives.
+        .confirmationDialog(removing?.name ?? "", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
+                            titleVisibility: .visible) {
+            Button("Kick out", role: .destructive) {
+                if let f = removing { session.kick(f) }
                 removing = nil
             }
+            Button("Ban from all my lives", role: .destructive) {
+                if let f = removing { session.ban(f) }
+                removing = nil
+            }
+            Button("Cancel", role: .cancel) { removing = nil }
         } message: {
-            Text(isPublic ? "Their messages stop showing and they leave the list. This live is public, so it can't be locked against one person: end it if you need them gone."
-                : "They're locked out of this live right away: the key changes and their phone can't open anything after this.")
+            Text(isPublic
+                ? "Kick out: their app closes this live and their messages stop; they can watch your next one. Ban: this live and every one after it, until you unban them (Go live → Banned). A public live isn't encrypted for one person: Denvion's app keeps them out, but a modified one could still watch."
+                : "Kick out: locked out of this live right away (the key changes); they can watch your next one. Ban: this live and every one after it, until you unban them (Go live → Banned).")
         }
     }
 
@@ -562,7 +631,7 @@ struct LiveHostView: View {
             }
             Spacer()
 
-            // bottom: chat (tap a message to remove who wrote it), the squad, then say / mute / flip
+            // bottom: chat (tap a message to kick out or ban who wrote it), the squad, then say / mute / flip
             LiveChatList(items: session.chat) { m in
                 if let f = session.audience.first(where: { $0.identityPub == m.from }) { removing = f }
             }
@@ -578,7 +647,7 @@ struct LiveHostView: View {
                             .padding(.leading, 10).padding(.trailing, 12).padding(.vertical, 6)
                             .background(liveScrim).clipShape(Capsule())
                         }
-                        .accessibilityLabel("\(isPublic ? "Block" : "Remove") \(f.name)")
+                        .accessibilityLabel("Kick out or ban \(f.name)")
                     }
                 }
                 .padding(.horizontal, 12)

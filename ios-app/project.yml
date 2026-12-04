@@ -24,6 +24,10 @@ targets:
       properties:
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
+        # A live keeps going (microphone, chat, uploads) when the streamer leaves the app:
+        # recording sound in the background keeps the app running. The camera still stops.
+        UIBackgroundModes:
+          - audio
     settings:
       base:
         PRODUCT_NAME: SplitSeal

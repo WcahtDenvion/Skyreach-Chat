@@ -1,22 +1,15 @@
 package com.denvion.splitseal
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.SurfaceTexture
 import android.os.SystemClock
-import android.util.Log
-import android.util.Size
 import android.view.Surface
 import android.view.TextureView
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.camera.core.CameraSelector
-import androidx.camera.core.ImageAnalysis
-import androidx.camera.core.Preview
-import androidx.camera.core.resolutionselector.ResolutionSelector
-import androidx.camera.core.resolutionselector.ResolutionStrategy
-import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -55,6 +48,9 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
+import androidx.compose.material.icons.automirrored.filled.ScreenShare
+import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Verified
 import androidx.compose.material.icons.filled.Visibility
@@ -102,7 +98,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
-import java.util.concurrent.Executors
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -175,19 +172,94 @@ private fun ModeRow(title: String, sub: String, icon: androidx.compose.ui.graphi
     }
 }
 
-/** A title, who can watch (anyone, all my contacts, or the friends I pick), then go live. */
+/** Camera or screen: one of the two "what to show" choices. */
+@Composable
+private fun SourceChip(title: String, icon: androidx.compose.ui.graphics.vector.ImageVector, on: Boolean, modifier: Modifier, onPick: () -> Unit) {
+    Row(
+        modifier.clip(RoundedCornerShape(12.dp)).background(if (on) Color(0xFFEAF4FE) else Color(0xFFF6F8FA))
+            .clickable(onClick = onPick).padding(horizontal = 12.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center,
+    ) {
+        Icon(icon, null, tint = if (on) LiveBlue else LiveSub, modifier = Modifier.size(22.dp))
+        Spacer(Modifier.width(8.dp))
+        Text(title, color = if (on) LiveBlue else LiveInk, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+/** People I banned from my lives: unban them here. */
+@Composable
+private fun BannedScreen(onClose: () -> Unit) {
+    BackHandler(onBack = onClose)
+    val bans by LiveBans.list.collectAsState()
+    Column(Modifier.fillMaxSize().background(Color.White)) {
+        Row(Modifier.fillMaxWidth().padding(top = 36.dp, start = 8.dp, end = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onClose) { Icon(Icons.Filled.Close, "Close", tint = LiveInk) }
+            Text("Banned from your lives", color = LiveInk, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        }
+        Text(
+            "They get no invite and can't watch or chat, in lives for friends or public ones. Only this phone knows the list.",
+            color = LiveSub, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
+        )
+        if (bans.isEmpty()) Text(
+            "Nobody is banned", color = LiveSub, fontSize = 15.sp, textAlign = TextAlign.Center,
+            modifier = Modifier.fillMaxWidth().padding(top = 60.dp),
+        )
+        LazyColumn(Modifier.weight(1f)) {
+            items(bans, key = { it.identityPub }) { b ->
+                Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(40.dp).clip(CircleShape).background(Color(0xFF9AA7B4)), contentAlignment = Alignment.Center) {
+                        Text(b.name.take(1).uppercase(), color = Color.White, fontWeight = FontWeight.Bold)
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Text(b.name, color = LiveInk, fontSize = 16.sp, modifier = Modifier.weight(1f), maxLines = 1)
+                    Text(
+                        "Unban", color = LiveBlue, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.clip(RoundedCornerShape(16.dp)).clickable { LiveBans.unban(b.identityPub) }
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * A title, what to show (camera or screen), who can watch (anyone, all my contacts, or the
+ * friends I pick), then go live. A screen live asks Android's screen-sharing permission here,
+ * before anything starts: [onStart] gets what it granted.
+ */
 @Composable
 internal fun LiveSetupScreen(
     friends: List<LiveFriend>,
     preselected: Set<String>,
     onCancel: () -> Unit,
-    onStart: (List<LiveFriend>, String, LiveMode) -> Unit,
+    onStart: (List<LiveFriend>, String, LiveMode, Intent?) -> Unit,
 ) {
-    BackHandler(onBack = onCancel)
+    val ctx = LocalContext.current
+    var showBanned by remember { mutableStateOf(false) }
+    val bans by LiveBans.list.collectAsState()
+    // Banned people aren't offered: unban them first (the Banned row below).
+    val open = friends.filter { f -> bans.none { it.identityPub == f.identityPub } }
     var picked by remember { mutableStateOf(preselected) }
     var title by remember { mutableStateOf("") }
     // Never public unless chosen: a live starts as friends you pick.
     var mode by remember { mutableStateOf(LiveMode.PICK) }
+    var screen by remember { mutableStateOf(false) }
+    var refused by remember { mutableStateOf(false) }
+    var pending by remember { mutableStateOf<Triple<List<LiveFriend>, String, LiveMode>?>(null) }
+    val askScreen = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
+        val go = pending
+        pending = null
+        if (res.resultCode == android.app.Activity.RESULT_OK && res.data != null && go != null) onStart(go.first, go.second, go.third, res.data)
+        else refused = true
+    }
+    // The banned list over this screen: what was typed and picked here stays.
+    if (showBanned) {
+        BannedScreen { showBanned = false }
+        return
+    }
+    BackHandler(onBack = onCancel)
     Column(Modifier.fillMaxSize().background(Color.White)) {
         Row(Modifier.fillMaxWidth().padding(top = 36.dp, start = 8.dp, end = 16.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onCancel) { Icon(Icons.Filled.Close, "Cancel", tint = LiveInk) }
@@ -205,17 +277,38 @@ internal fun LiveSetupScreen(
                 }
             }
             Spacer(Modifier.height(18.dp))
+            Text("WHAT TO SHOW", color = LiveSub, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                SourceChip("Camera", Icons.Filled.Videocam, !screen, Modifier.weight(1f)) { screen = false; refused = false }
+                SourceChip("My screen", Icons.AutoMirrored.Filled.ScreenShare, screen, Modifier.weight(1f)) { screen = true; refused = false }
+            }
+            if (screen) Text(
+                if (refused) "Screen sharing wasn't allowed. Tap Go live to ask again."
+                else "A game or any app" + (if (canCapturePhoneSound) ", with its sound" else "") + ". Your viewers see everything on your screen, notifications too.",
+                color = if (refused) LiveRed else LiveSub, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp),
+            )
+            Spacer(Modifier.height(18.dp))
             Text("WHO CAN WATCH", color = LiveSub, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(8.dp))
             ModeRow("Anyone on Denvion", "Listed under Live now for anyone with the app", Icons.Filled.Public, mode == LiveMode.PUBLIC) { mode = LiveMode.PUBLIC }
             Spacer(Modifier.height(8.dp))
-            ModeRow("All my contacts", "Every contact (${friends.size}) can watch, nobody else", Icons.Filled.Group, mode == LiveMode.CONTACTS) { mode = LiveMode.CONTACTS }
+            ModeRow("All my contacts", "Every contact (${open.size}) can watch, nobody else", Icons.Filled.Group, mode == LiveMode.CONTACTS) { mode = LiveMode.CONTACTS }
             Spacer(Modifier.height(8.dp))
             ModeRow("Choose who", "Only the friends you tick", Icons.Filled.Lock, mode == LiveMode.PICK) { mode = LiveMode.PICK }
         }
+        if (bans.isNotEmpty()) Row(
+            Modifier.fillMaxWidth().clickable { showBanned = true }.padding(horizontal = 20.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(Icons.Filled.Block, null, tint = LiveSub, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("Banned from your lives · ${bans.size}", color = LiveInk, fontSize = 14.sp, modifier = Modifier.weight(1f))
+            Text("Manage", color = LiveBlue, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+        }
         if (mode == LiveMode.PICK) {
             LazyColumn(Modifier.weight(1f).padding(top = 6.dp)) {
-                items(friends) { f ->
+                items(open, key = { it.identityPub }) { f ->
                     val on = f.identityPub in picked
                     Row(
                         Modifier.fillMaxWidth().clickable { picked = if (on) picked - f.identityPub else picked + f.identityPub }
@@ -254,8 +347,8 @@ internal fun LiveSetupScreen(
             }
             Spacer(Modifier.height(12.dp))
             val squad = when (mode) {
-                LiveMode.PICK -> friends.filter { it.identityPub in picked }
-                else -> friends
+                LiveMode.PICK -> open.filter { it.identityPub in picked }
+                else -> open
             }
             val ready = mode == LiveMode.PUBLIC || squad.isNotEmpty()
             Text(
@@ -268,7 +361,16 @@ internal fun LiveSetupScreen(
                 },
                 color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center,
                 modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(if (ready) LiveRed else LiveSub)
-                    .clickable(enabled = ready) { onStart(squad, title.trim(), mode) }
+                    .clickable(enabled = ready && pending == null) {
+                        if (!screen) onStart(squad, title.trim(), mode, null)
+                        else {
+                            // Android's own "start recording or casting?" (on newer phones: one app or the whole screen)
+                            pending = Triple(squad, title.trim(), mode)
+                            refused = false
+                            val mpm = ctx.getSystemService(android.content.Context.MEDIA_PROJECTION_SERVICE) as android.media.projection.MediaProjectionManager
+                            runCatching { askScreen.launch(mpm.createScreenCaptureIntent()) }.onFailure { pending = null; refused = true }
+                        }
+                    }
                     .padding(vertical = 14.dp),
             )
         }
@@ -445,8 +547,10 @@ private fun Modifier.liveLayer(full: Boolean): Modifier =
     if (full) fillMaxSize().background(Color.Black).pointerInput(Unit) { detectTapGestures { } } else fillMaxSize()
 
 /**
- * Streaming: camera, chat, who's watching (with Remove), flip, mute, end. [full] false shrinks it
- * to a floating window over the app (the live keeps going): back or the arrow does that.
+ * Streaming: the camera or the screen, chat, who's watching (kick out or ban), flip, mute, end.
+ * [full] false shrinks it to a floating window over the app (the live keeps going): back or the
+ * arrow does that. The live also keeps going outside the app (LiveService): this screen only
+ * shows it, so it can come and go (the phone turning, the app in the background) without a gap.
  */
 @Composable
 internal fun LiveHostScreen(
@@ -454,12 +558,17 @@ internal fun LiveHostScreen(
     full: Boolean,
     onMinimize: () -> Unit,
     onExpand: () -> Unit,
-    onEnded: (LiveSummary) -> Unit,
 ) {
     val ctx = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val view = LocalView.current
     val scope = rememberCoroutineScope()
+    val sharing = session.sharing
+    val paused by session.screenPaused.collectAsState()
+    // Sharing stopped (the shared app closed, say): Android's permission again, into this same live.
+    val askScreen = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
+        if (res.resultCode == android.app.Activity.RESULT_OK && res.data != null) session.shareAgain(res.data!!)
+    }
     fun granted(p: String) = ContextCompat.checkSelfPermission(ctx, p) == PackageManager.PERMISSION_GRANTED
     var cameraOk by remember { mutableStateOf(granted(Manifest.permission.CAMERA)) }
     var micOk by remember { mutableStateOf(granted(Manifest.permission.RECORD_AUDIO)) }
@@ -471,19 +580,19 @@ internal fun LiveHostScreen(
     }
     LaunchedEffect(Unit) {
         val need = listOfNotNull(
-            Manifest.permission.CAMERA.takeIf { !cameraOk },
+            Manifest.permission.CAMERA.takeIf { !cameraOk && !sharing }, // a screen live needs no camera
             Manifest.permission.RECORD_AUDIO.takeIf { !micOk },
         )
         if (need.isNotEmpty()) ask.launch(need.toTypedArray()) else asked = true
     }
-    var back by remember { mutableStateOf(false) } // a live starts on the front camera
-    var cameras by remember { mutableStateOf(-1) } // -1 = not known yet
-    var muted by remember { mutableStateOf(false) }
+    val camera = session.camera
+    val back by (camera?.back ?: remember { kotlinx.coroutines.flow.MutableStateFlow(false) }).collectAsState()
+    val cameras by (camera?.cameras ?: remember { kotlinx.coroutines.flow.MutableStateFlow(0) }).collectAsState()
+    var muted by remember { mutableStateOf(session.encoder.muted) }
     var confirmEnd by remember { mutableStateOf(false) }
     var removing by remember { mutableStateOf<LiveFriend?>(null) }
     var ending by remember { mutableStateOf(false) }
-    var started by remember { mutableStateOf(false) }
-    val startedAt = remember { SystemClock.elapsedRealtime() }
+    val startedAt = remember { SystemClock.elapsedRealtime() - session.elapsedMs() }
     var elapsed by remember { mutableLongStateOf(0L) }
     val watching by session.watching.collectAsState()
     val audience by session.audience.collectAsState()
@@ -494,91 +603,89 @@ internal fun LiveHostScreen(
         view.keepScreenOn = true
         onDispose { view.keepScreenOn = false }
     }
+    // Once only (begin is): a screen drawn again after the phone turns doesn't start a second live.
     LaunchedEffect(asked, cameraOk, micOk) {
-        if (!asked || started) return@LaunchedEffect
-        if (micOk) session.encoder.startAudio()
-        session.start()
-        started = true
+        if (asked) session.begin(micOk, cameraOk)
     }
     LaunchedEffect(Unit) {
-        var lastPrune = 0L
         while (true) {
             elapsed = (SystemClock.elapsedRealtime() - startedAt) / 1000
-            // Chat and who's watching both arrive as notes with my mailbox reads (InboxSync):
-            // twice a second here, so a message is on screen (and in the stream) within ~0.5 s.
-            withContext(Dispatchers.IO) { runCatching { InboxSync.fetch(LiveMe.tag, LiveMe.devicePub) } }
-            val now = SystemClock.elapsedRealtime()
-            if (now - lastPrune > 2000) {
-                lastPrune = now
-                session.watching.value = session.watching.value.filterValues { now - it < 15_000 }
-            }
             delay(500)
         }
     }
 
+    // The camera belongs to the live; this screen only lends it a preview while it is showing.
     val previewView = remember { PreviewView(ctx).apply { scaleType = PreviewView.ScaleType.FILL_CENTER } }
-    val analyzerThread = remember { Executors.newSingleThreadExecutor() }
-    DisposableEffect(cameraOk, back) {
-        var provider: ProcessCameraProvider? = null
-        if (cameraOk) {
-            val future = ProcessCameraProvider.getInstance(ctx)
-            future.addListener({
-                runCatching {
-                    val p = future.get()
-                    provider = p
-                    p.unbindAll()
-                    val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
-                    val analysis = ImageAnalysis.Builder()
-                        .setResolutionSelector(
-                            ResolutionSelector.Builder().setResolutionStrategy(
-                                ResolutionStrategy(Size(1280, 720), ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER),
-                            ).build(),
-                        )
-                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                        .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
-                        .setOutputImageRotationEnabled(true) // upright frames: viewers need no rotation
-                        .build()
-                    analysis.setAnalyzer(analyzerThread) { img -> session.encoder.onImage(img) }
-                    // Some phones, tablets and emulators have one camera only: use the one there is.
-                    val has = { s: CameraSelector -> runCatching { p.hasCamera(s) }.getOrDefault(false) }
-                    val front = has(CameraSelector.DEFAULT_FRONT_CAMERA)
-                    val rear = has(CameraSelector.DEFAULT_BACK_CAMERA)
-                    cameras = (if (front) 1 else 0) + (if (rear) 1 else 0)
-                    val selector = when {
-                        back && rear || !front && rear -> CameraSelector.DEFAULT_BACK_CAMERA
-                        front -> CameraSelector.DEFAULT_FRONT_CAMERA
-                        else -> null
-                    }
-                    if (selector == null) Log.w("Live", "no camera on this device")
-                    else p.bindToLifecycle(lifecycleOwner, selector, preview, analysis)
-                }.onFailure { Log.w("Live", "camera bind failed: ${it.message}") }
-            }, ContextCompat.getMainExecutor(ctx))
+    DisposableEffect(camera, lifecycleOwner) {
+        val watcher = LifecycleEventObserver { _, e ->
+            when (e) {
+                Lifecycle.Event.ON_START -> camera?.showPreview(previewView.surfaceProvider)
+                Lifecycle.Event.ON_STOP -> camera?.showPreview(null) // to the background: the live goes on without it
+                else -> {}
+            }
         }
-        onDispose { runCatching { provider?.unbindAll() } }
+        lifecycleOwner.lifecycle.addObserver(watcher)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(watcher)
+            camera?.showPreview(null)
+        }
     }
-    DisposableEffect(Unit) { onDispose { analyzerThread.shutdown() } }
 
     fun end() {
         if (ending) return
         ending = true
-        scope.launch {
-            val summary = withContext(Dispatchers.IO) { session.end() }
-            onEnded(summary)
-        }
+        scope.launch { withContext(Dispatchers.IO) { LiveHost.finish(session) } }
     }
     // Back shrinks the live to its floating window. Keyed on `full` so it registers again (and
     // so comes first) whenever the live is opened back up over whatever screen is underneath.
     key(full) { BackHandler(enabled = full) { onMinimize() } }
 
     Box(Modifier.liveLayer(full)) {
-        // The camera picture: full screen, or the floating window. Always this same view, so the
+        // The picture: full screen, or the floating window. Always this same view, so the
         // camera never restarts when it changes size.
         Box(if (full) Modifier.fillMaxSize() else Modifier.align(Alignment.BottomEnd).floating(108.dp, 192.dp, onExpand)) {
-            if (cameraOk && cameras != 0) AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
-            else if (full) Text(
-                if (cameraOk) "This phone has no camera we can use" else "Camera permission is needed to go live", color = Color.White,
-                modifier = Modifier.align(Alignment.Center).padding(24.dp), textAlign = TextAlign.Center,
-            )
+            if (sharing) {
+                // My own screen: a picture of it here would only mirror itself.
+                Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0xFF1B2533), Color(0xFF0B1118)))))
+                if (full) Column(
+                    Modifier.align(Alignment.Center).padding(horizontal = 32.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.ScreenShare, null, tint = if (paused) Color(0xFFFFC857) else Color.White, modifier = Modifier.size(56.dp))
+                    Spacer(Modifier.height(14.dp))
+                    Text(
+                        if (paused) "Screen sharing stopped" else "You're sharing your screen",
+                        color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.SemiBold,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        if (paused) "The app you shared closed, or Android stopped sharing. You're still live: " +
+                            "viewers see the last picture and hear you until you share again."
+                        else "Open the game or app you want to show. Everything you share goes out, " +
+                            "notifications too. Your live keeps going when you leave Denvion.",
+                        color = Color(0xCCFFFFFF), fontSize = 14.sp, textAlign = TextAlign.Center,
+                    )
+                    Spacer(Modifier.height(18.dp))
+                    Text(
+                        if (paused) "Share my screen again" else "Go to my game", color = LiveInk, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.clip(RoundedCornerShape(20.dp)).background(Color.White)
+                            .clickable {
+                                if (paused) {
+                                    val mpm = ctx.getSystemService(android.content.Context.MEDIA_PROJECTION_SERVICE) as android.media.projection.MediaProjectionManager
+                                    runCatching { askScreen.launch(mpm.createScreenCaptureIntent()) }
+                                } else (ctx as? android.app.Activity)?.moveTaskToBack(true)
+                            }
+                            .padding(horizontal = 20.dp, vertical = 10.dp),
+                    )
+                } else Icon(Icons.AutoMirrored.Filled.ScreenShare, null, tint = Color.White, modifier = Modifier.align(Alignment.Center).size(30.dp))
+            } else if (cameraOk && cameras != 0) {
+                AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
+            } else if (full) {
+                Text(
+                    if (cameraOk) "This phone has no camera we can use" else "Camera permission is needed to go live", color = Color.White,
+                    modifier = Modifier.align(Alignment.Center).padding(24.dp), textAlign = TextAlign.Center,
+                )
+            }
             if (!full) {
                 Row(Modifier.align(Alignment.TopStart).padding(6.dp), verticalAlignment = Alignment.CenterVertically) {
                     LivePill()
@@ -629,7 +736,7 @@ internal fun LiveHostScreen(
                 )
             }
 
-            // bottom: chat (tap a message to remove who wrote it), the squad, then say / mute / flip
+            // bottom: chat (tap a message to kick out or ban who wrote it), the squad, then say / mute / flip
             Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(bottom = 28.dp)) {
                 LiveChatList(chat, onTap = { m -> audience.firstOrNull { it.identityPub == m.from }?.let { removing = it } })
                 Spacer(Modifier.height(10.dp))
@@ -647,7 +754,7 @@ internal fun LiveHostScreen(
                             Spacer(Modifier.width(6.dp))
                             Text(f.name, color = Color.White, fontSize = 13.sp)
                             Spacer(Modifier.width(6.dp))
-                            Icon(Icons.Filled.Close, "${if (session.mode == LiveMode.PUBLIC) "Block" else "Remove"} ${f.name}", tint = Color(0xCCFFFFFF), modifier = Modifier.size(14.dp))
+                            Icon(Icons.Filled.Close, "Kick out or ban ${f.name}", tint = Color(0xCCFFFFFF), modifier = Modifier.size(14.dp))
                         }
                     }
                 }
@@ -658,10 +765,10 @@ internal fun LiveHostScreen(
                     IconButton(onClick = { muted = !muted; session.encoder.muted = muted }, modifier = Modifier.size(46.dp).clip(CircleShape).background(Scrim)) {
                         Icon(if (muted) Icons.Filled.MicOff else Icons.Filled.Mic, if (muted) "Unmute" else "Mute", tint = Color.White)
                     }
-                    if (cameras > 1) {
+                    if (!sharing && cameras > 1) {
                         Spacer(Modifier.width(8.dp))
-                        IconButton(onClick = { back = !back }, modifier = Modifier.size(46.dp).clip(CircleShape).background(Scrim)) {
-                            Icon(Icons.Filled.Cameraswitch, "Switch camera", tint = Color.White)
+                        IconButton(onClick = { camera?.flip() }, modifier = Modifier.size(46.dp).clip(CircleShape).background(Scrim)) {
+                            Icon(Icons.Filled.Cameraswitch, if (back) "Front camera" else "Back camera", tint = Color.White)
                         }
                     }
                 }
@@ -670,19 +777,11 @@ internal fun LiveHostScreen(
     }
 
     removing?.let { f ->
-        val public = session.mode == LiveMode.PUBLIC
-        AlertDialog(
-            onDismissRequest = { removing = null },
-            title = { Text(if (public) "Block ${f.name}?" else "Remove ${f.name}?") },
-            text = {
-                Text(
-                    if (public) "Their messages stop showing and they leave the list. This live is public, so it can't be locked " +
-                        "against one person: end it if you need them gone."
-                    else "They're locked out of this live right away: the key changes and their phone can't open anything after this.",
-                )
-            },
-            confirmButton = { TextButton(onClick = { session.remove(f); removing = null }) { Text(if (public) "Block" else "Remove", color = LiveRed) } },
-            dismissButton = { TextButton(onClick = { removing = null }) { Text("Cancel") } },
+        KickOrBanDialog(
+            f, public = session.mode == LiveMode.PUBLIC,
+            onKick = { session.kick(f); removing = null },
+            onBan = { session.ban(f); removing = null },
+            onCancel = { removing = null },
         )
     }
     if (confirmEnd) AlertDialog(
@@ -696,6 +795,49 @@ internal fun LiveHostScreen(
         },
         confirmButton = { TextButton(onClick = { confirmEnd = false; end() }) { Text("End live", color = LiveRed) } },
         dismissButton = { TextButton(onClick = { confirmEnd = false }) { Text("Keep going") } },
+    )
+}
+
+/** One choice in the kick-out-or-ban sheet. */
+@Composable
+private fun RemoveChoice(title: String, sub: String, onPick: () -> Unit) {
+    Column(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Color(0xFFF6F8FA))
+            .clickable(onClick = onPick).padding(horizontal = 14.dp, vertical = 11.dp),
+    ) {
+        Text(title, color = LiveRed, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+        Text(sub, color = LiveSub, fontSize = 12.sp)
+    }
+}
+
+/** Tap a viewer or their message: kick them out of this live, or ban them from all my lives. */
+@Composable
+private fun KickOrBanDialog(f: LiveFriend, public: Boolean, onKick: () -> Unit, onBan: () -> Unit, onCancel: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onCancel,
+        title = { Text(f.name) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                RemoveChoice(
+                    "Kick out",
+                    if (public) "Their app closes this live and their messages stop. They can watch your next one."
+                    else "Locked out of this live right away: the key changes. They can watch your next one.",
+                    onKick,
+                )
+                RemoveChoice(
+                    "Ban",
+                    "Out of this live and every live of yours after it, until you unban them " +
+                        "(Go live → Banned).",
+                    onBan,
+                )
+                if (public) Text(
+                    "A public live isn't encrypted for one person: Denvion's app keeps them out, but a modified one could still watch.",
+                    color = LiveSub, fontSize = 11.sp,
+                )
+            }
+        },
+        confirmButton = {},
+        dismissButton = { TextButton(onClick = onCancel) { Text("Cancel") } },
     )
 }
 
