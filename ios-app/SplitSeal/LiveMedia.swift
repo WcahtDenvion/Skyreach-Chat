@@ -12,7 +12,7 @@ import VideoToolbox
 //
 //   "DLV1" | i64 wall_at_pts0_us | u16 width | u16 height | u16 sps_len | sps | u16 pps_len | pps
 //          | u32 audio_rate (0 = no audio) | u8 channels | u16 asc_len | asc
-//          | u32 frames | per frame: u8 track (1 video, 2 audio, 3 chat, 4 out) | u8 flags (1 = key frame)
+//          | u32 frames | per frame: u8 track (1 video, 2 audio, 3 chat, 4 out, 5 show) | u8 flags (1 = key frame)
 //                                    | i64 pts_us | u32 len | bytes
 //
 // A chat frame is one signed message (UTF-8 JSON, seal-ffi live.rs "comment") at the moment of
@@ -22,6 +22,11 @@ import VideoToolbox
 // An "out" frame (track 4, UTF-8 JSON {"out": [identity prefix, …]}) lists who the streamer
 // kicked out or banned. It rides in every segment of a public live, signed like the rest, so a
 // removed viewer's app closes the live and turns them away if they come back. Older players skip it.
+//
+// A "show" frame (track 5, UTF-8 JSON {"show": {id, kind, mime, file, size, save, pieces}}) is in
+// every segment while the streamer shows something from the live's folder (LiveShow.swift): what
+// it is, and its sealed pieces on the relays. A segment without one: nothing is shown. Older
+// players skip it.
 //
 // Little-endian. Video is H.264 baseline in ANNEX-B form (start codes, as Android's encoder
 // writes it; sps/pps carry their start code too). VideoToolbox works in AVCC form (4-byte
@@ -247,6 +252,7 @@ final class LiveEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
     private var camerasFound = -1
     private var encLatencyUs: Int64 = 0
     private var outFrame: Data?
+    private var showData: Data?
 
     // video queue only
     private var compression: VTCompressionSession?
@@ -286,6 +292,12 @@ final class LiveEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
     var outList: Data? {
         get { lock.withLock { outFrame } }
         set { lock.withLock { outFrame = newValue } }
+    }
+
+    /// What the streamer shows from the folder (track 5) in every segment; nil while nothing is.
+    var showFrame: Data? {
+        get { lock.withLock { showData } }
+        set { lock.withLock { showData = newValue } }
     }
 
     /// Cameras on this phone (-1 until the camera has started). With one, there is nothing to flip.
@@ -621,12 +633,12 @@ final class LiveEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
     }
 
     private func cut() {
-        let taken = lock.withLock { () -> (frames: [LiveFrame], sps: Data?, pps: Data?, w: Int, h: Int, audio: Bool, enc: Int64, out: Data?) in
+        let taken = lock.withLock { () -> (frames: [LiveFrame], sps: Data?, pps: Data?, w: Int, h: Int, audio: Bool, enc: Int64, out: Data?, show: Data?) in
             // no picture yet: keep what is waiting (a chat message, say) for the first segment
-            guard sps != nil, pps != nil else { return ([], nil, nil, 0, 0, false, 0, nil) }
+            guard sps != nil, pps != nil else { return ([], nil, nil, 0, 0, false, 0, nil, nil) }
             let f = pending.sorted { $0.ptsUs < $1.ptsUs }
             pending.removeAll()
-            return (f, sps, pps, vw, vh, audioOn, encLatencyUs, outFrame)
+            return (f, sps, pps, vw, vh, audioOn, encLatencyUs, outFrame, showData)
         }
         guard !taken.frames.isEmpty, let s = taken.sps, let p = taken.pps else { return }
         let cfg = LiveConfig(
@@ -636,7 +648,10 @@ final class LiveEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
             wallAtPts0Us: Int64(Date().timeIntervalSince1970 * 1_000_000) - nowUs()
         )
         var kept = taken.audio ? taken.frames : taken.frames.filter { $0.track != 2 }
-        if let out = taken.out, let last = kept.last { kept.append(LiveFrame(track: 4, key: false, ptsUs: last.ptsUs, data: out)) }
+        if let last = kept.last {
+            if let out = taken.out { kept.append(LiveFrame(track: 4, key: false, ptsUs: last.ptsUs, data: out)) }
+            if let show = taken.show { kept.append(LiveFrame(track: 5, key: false, ptsUs: last.ptsUs, data: show)) }
+        }
         if !kept.isEmpty { onSegment(LiveFormat.write(cfg, kept)) }
         if cuts % 20 == 0, let newest = taken.frames.last(where: { $0.track == 1 })?.ptsUs {
             print("Live: cut \(kept.count) frames, newest picture \((nowUs() - newest) / 1000) ms old, encoder \(taken.enc / 1000) ms")

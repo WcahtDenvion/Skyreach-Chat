@@ -1,9 +1,12 @@
 import AVFoundation
+import PhotosUI
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 // Squad live screens (mirror android-app/.../LiveScreens.kt): the "is live" banner, picking
-// the squad, streaming, watching. The work itself is in Live.swift and LiveMedia.swift.
+// the squad, streaming, watching. The work itself is in Live.swift and LiveMedia.swift; the live's
+// folder (show a photo, video or file to viewers) in LiveShow.swift.
 
 private let liveRed = Color(red: 0.89, green: 0.22, blue: 0.21)
 private let liveGreen = Color(red: 0.25, green: 0.78, blue: 0.42)
@@ -433,29 +436,37 @@ private struct LiveChatInput: View {
 }
 
 /// Full screen, or a floating window in the bottom-right corner that can be dragged and tapped.
-/// The view it wraps is always the same one, so a camera or player is never restarted.
+/// With `pip` (full screen, but something from the live's folder is on show): small and fixed in
+/// the corner above the chat. The view it wraps is always the same one, so a camera or player is
+/// never restarted.
 private struct LiveWindow: ViewModifier {
     let full: Bool
     let size: CGSize
+    let pip: CGSize?
+    let pipBottom: CGFloat
     let onTap: () -> Void
     @State private var drag: CGSize = .zero
     @State private var dragStart: CGSize = .zero
 
-    init(full: Bool, size: CGSize, onTap: @escaping () -> Void) {
+    init(full: Bool, size: CGSize, pip: CGSize? = nil, pipBottom: CGFloat = 150, onTap: @escaping () -> Void) {
         self.full = full
         self.size = size
+        self.pip = full ? pip : nil
+        self.pipBottom = pipBottom
         self.onTap = onTap
     }
 
     func body(content: Content) -> some View {
+        let whole = full && pip == nil
+        let box = pip ?? size
         content
-            .frame(width: full ? nil : size.width, height: full ? nil : size.height)
-            .frame(maxWidth: full ? .infinity : nil, maxHeight: full ? .infinity : nil)
-            .clipShape(RoundedRectangle(cornerRadius: full ? 0 : 14))
+            .frame(width: whole ? nil : box.width, height: whole ? nil : box.height)
+            .frame(maxWidth: whole ? .infinity : nil, maxHeight: whole ? .infinity : nil)
+            .clipShape(RoundedRectangle(cornerRadius: whole ? 0 : (pip != nil ? 12 : 14)))
             .contentShape(Rectangle())
             .offset(full ? .zero : drag)
-            .padding(.trailing, full ? 0 : 12).padding(.bottom, full ? 0 : 110)
-            .ignoresSafeArea(edges: full ? .all : [])
+            .padding(.trailing, whole ? 0 : 12).padding(.bottom, whole ? 0 : (pip != nil ? pipBottom : 110))
+            .ignoresSafeArea(edges: whole ? .all : [])
             .gesture(
                 DragGesture()
                     .onChanged { v in
@@ -495,6 +506,14 @@ struct LiveHostView: View {
     @State private var cameraOk = true
     @State private var cameras = -1
     @State private var started = false
+    // the live's folder: things to show over the picture (LiveShow.swift)
+    @State private var folderOpen = false
+    @State private var pickingMedia = false
+    @State private var pickingFile = false
+    @State private var pickedMedia: PhotosPickerItem?
+    @State private var picked: PickedForShow?
+    @State private var preparing = false
+    @State private var folderProblem: String?
     private let tick = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     init(session: LiveSession, full: Bool, onMinimize: @escaping () -> Void, onExpand: @escaping () -> Void,
@@ -510,12 +529,18 @@ struct LiveHostView: View {
         ZStack(alignment: .bottomTrailing) {
             if full { Color.black.ignoresSafeArea() }
 
-            // The camera picture: full screen or the floating window, always this same view.
+            // Something from the folder on show: it fills the screen, and I go small in the corner.
+            if full, let item = session.showing {
+                ShownContentView(kind: item.kind, name: item.name, size: item.size, file: item.local).ignoresSafeArea()
+            }
+
+            // The camera picture: full screen, small in the corner, or the floating window. Always
+            // this same view, so the camera never restarts when it changes size.
             ZStack {
                 Color.black
                 if cameraOk && cameras != 0 {
                     LiveCameraPreview(session: session.encoder.session)
-                } else if full {
+                } else if full && session.showing == nil {
                     Text(cameraOk ? "This phone has no camera we can use" : "Camera permission is needed to go live")
                         .foregroundColor(.white).multilineTextAlignment(.center).padding(24)
                 }
@@ -534,9 +559,11 @@ struct LiveHostView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 }
             }
-            .modifier(LiveWindow(full: full, size: CGSize(width: 108, height: 192), onTap: onExpand))
+            .modifier(LiveWindow(full: full, size: CGSize(width: 108, height: 192),
+                                 pip: session.showing != nil ? CGSize(width: 96, height: 170) : nil, pipBottom: 150, onTap: onExpand))
 
             if full { controls }
+            if full { folderLayer }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
         .onAppear {
@@ -602,6 +629,110 @@ struct LiveHostView: View {
             }
         } message: {
             Text(letBackText)
+        }
+        // The folder: pick a photo or video, or a file; then show it only, or let viewers save it.
+        .photosPicker(isPresented: $pickingMedia, selection: $pickedMedia, matching: .any(of: [.images, .videos]))
+        .fileImporter(isPresented: $pickingFile, allowedContentTypes: [.item]) { result in
+            guard case .success(let url) = result else { return }
+            preparing = true
+            Task.detached {
+                let r = Result { try pickedFromFiles(url) }
+                await MainActor.run {
+                    preparing = false
+                    switch r {
+                    case .success(let p): picked = p
+                    case .failure(let e): folderProblem = e.localizedDescription
+                    }
+                }
+            }
+        }
+        .onChange(of: pickedMedia) { _, item in
+            guard let item else { return }
+            pickedMedia = nil
+            preparing = true
+            Task {
+                do { picked = try await pickedFromLibrary(item) } catch { folderProblem = error.localizedDescription }
+                preparing = false
+            }
+        }
+        .confirmationDialog("Show to your viewers?", isPresented: Binding(get: { picked != nil }, set: { if !$0 { picked = nil } }),
+                            titleVisibility: .visible, presenting: picked) { p in
+            if p.kind == .file {
+                Button("Share it") { prepare(p, save: true) }
+            } else {
+                Button("Just show it") { prepare(p, save: false) }
+                Button("Show it and let them save it") { prepare(p, save: true) }
+            }
+            Button("Cancel", role: .cancel) { try? FileManager.default.removeItem(at: p.src) }
+        } message: { p in
+            Text(showPickedMessage(p))
+        }
+        .alert(folderProblem ?? "", isPresented: Binding(get: { folderProblem != nil }, set: { if !$0 { folderProblem = nil } })) {
+            Button("OK", role: .cancel) { folderProblem = nil }
+        }
+        .onChange(of: session.showError) { _, e in
+            guard let e else { return }
+            folderProblem = e
+            session.showError = nil
+        }
+    }
+
+    /// Into the folder and on show, once copied in (a photo shown only goes out smaller).
+    private func prepare(_ p: PickedForShow, save: Bool) {
+        preparing = true
+        let s = session
+        Task.detached {
+            let r = Result { try prepareShowItem(p, save: save) }
+            await MainActor.run {
+                preparing = false
+                switch r {
+                case .success(let item):
+                    s.addToFolder(item)
+                    s.show(item)
+                    folderOpen = false
+                case .failure(let e):
+                    folderProblem = e.localizedDescription
+                }
+            }
+        }
+    }
+
+    /// The folder on the right, and what's on show: with the viewers yet? Stop showing it.
+    private var folderLayer: some View {
+        ZStack {
+            if let item = session.showing {
+                let sent = session.sendingShow[item.id]
+                HStack(spacing: 2) {
+                    Text(sent != nil ? "Sending to viewers · \(Int((sent ?? 0) * 100))%" : "Viewers see this")
+                        .font(.system(size: 13)).foregroundColor(.white)
+                    Button(action: { session.stopShowing() }) {
+                        Image(systemName: "xmark").font(.system(size: 13, weight: .semibold)).foregroundColor(.white)
+                            .frame(width: 30, height: 30)
+                    }
+                    .accessibilityLabel("Stop showing")
+                }
+                .padding(.leading, 12).padding(.trailing, 2).padding(.vertical, 2)
+                .background(liveScrim).clipShape(Capsule())
+                .padding(.top, 58).padding(.trailing, 10)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+            }
+            Group {
+                if folderOpen {
+                    LiveFolderPanel(
+                        items: session.folder, showing: session.showing, sending: session.sendingShow, busy: preparing,
+                        onAddMedia: { pickingMedia = true },
+                        onAddFile: { pickingFile = true },
+                        onShow: { session.show($0); folderOpen = false },
+                        onStop: { session.stopShowing() },
+                        onDelete: { session.removeFromFolder($0) },
+                        onClose: { folderOpen = false }
+                    )
+                } else {
+                    LiveFolderButton(count: session.folder.count) { folderOpen = true }
+                }
+            }
+            .padding(.trailing, 10)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
         }
     }
 
@@ -762,6 +893,10 @@ struct LiveWatchView: View {
     let onExpand: () -> Void
     let onClose: () -> Void
     @StateObject private var watch: LiveWatch
+    // Saving what the streamer shows (where they allow it): ids saved, the one being saved, a note.
+    @State private var saved = Set<String>()
+    @State private var saving: String?
+    @State private var saveNote: String?
 
     init(inv: LiveInvite, full: Bool, onMinimize: @escaping () -> Void, onExpand: @escaping () -> Void,
          onClose: @escaping () -> Void) {
@@ -781,7 +916,13 @@ struct LiveWatchView: View {
         ZStack(alignment: .bottomTrailing) {
             if full { Color.black.ignoresSafeArea() }
 
-            // The picture: full screen or the floating window, always this same view (and player).
+            // What the streamer is showing fills the screen, and their picture goes small in the corner.
+            if full, let s = watch.shown {
+                ShownContentView(kind: s.meta.kind, name: s.meta.name, size: s.meta.size, file: s.file,
+                                 progress: s.progress, failed: s.failed).ignoresSafeArea()
+            }
+
+            // The picture: full screen, small in the corner, or the floating window. Always this same view (and player).
             ZStack(alignment: .topLeading) {
                 LivePlayerSurface(watch: watch)
                 if !full {
@@ -795,7 +936,8 @@ struct LiveWatchView: View {
                     .accessibilityLabel("Close")
                 }
             }
-            .modifier(LiveWindow(full: full, size: CGSize(width: miniW, height: miniH), onTap: onExpand))
+            .modifier(LiveWindow(full: full, size: CGSize(width: miniW, height: miniH),
+                                 pip: watch.shown != nil ? CGSize(width: miniW, height: miniH) : nil, pipBottom: 100, onTap: onExpand))
 
             if full { controls(inv) }
         }
@@ -852,10 +994,53 @@ struct LiveWatchView: View {
             }
             .padding(.horizontal, 12).padding(.top, 8)
 
+            // What's shown, if the streamer lets viewers keep it: save it to this phone.
+            if let s = watch.shown, s.meta.save, let file = s.file {
+                saveButton(s, file)
+                    .padding(.top, 104).padding(.trailing, 12)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+            }
+
             if let message = status(inv) {
                 Text(message).font(.system(size: 16)).foregroundColor(.white).multilineTextAlignment(.center)
                     .padding(.horizontal, 18).padding(.vertical, 12).background(liveScrim).clipShape(RoundedRectangle(cornerRadius: 12))
+            } else if let note = saveNote {
+                Text(note).font(.system(size: 14)).foregroundColor(.white).multilineTextAlignment(.center)
+                    .padding(.horizontal, 16).padding(.vertical, 10).background(liveScrim).clipShape(RoundedRectangle(cornerRadius: 12))
+                    .padding(.horizontal, 24)
             }
+        }
+        .task(id: saveNote) {
+            guard saveNote != nil else { return }
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            if !Task.isCancelled { saveNote = nil }
+        }
+    }
+
+    /// Save: a photo or video into Photos; a file through the share sheet (Save to Files, or send it on).
+    @ViewBuilder private func saveButton(_ s: LiveShown, _ file: URL) -> some View {
+        let done = saved.contains(s.meta.id)
+        let label = HStack(spacing: 6) {
+            Image(systemName: done ? "checkmark" : "square.and.arrow.down").font(.system(size: 15, weight: .semibold))
+            Text(done ? "Saved" : saving == s.meta.id ? "Saving…" : "Save").font(.system(size: 14, weight: .semibold))
+        }
+        .foregroundColor(done ? .white : Color.dvInk)
+        .padding(.horizontal, 14).padding(.vertical, 8)
+        .background(done ? liveScrim : Color.white).clipShape(Capsule())
+        if s.meta.kind == .file {
+            ShareLink(item: file) { label }
+        } else {
+            Button(action: { save(s, file) }) { label }.disabled(done || saving != nil)
+        }
+    }
+
+    private func save(_ s: LiveShown, _ file: URL) {
+        saving = s.meta.id
+        Task {
+            let err = await saveShownToPhotos(file, s.meta)
+            saving = nil
+            if err == nil { saved.insert(s.meta.id) }
+            saveNote = err ?? "Saved to your photos"
         }
     }
 

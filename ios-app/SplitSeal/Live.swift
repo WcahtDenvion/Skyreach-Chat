@@ -46,6 +46,11 @@ import Security
 // my contact can't be sent a notice: the public card lists them under "back" instead. Kick and
 // let-back-in notices carry the time they were sent ("at"), so the newest wins in any order.
 //
+// The folder (LiveShow.swift): during the live the streamer shows a photo, a video or a file
+// from the folder on the right; viewers see it big with the picture small in the corner, and
+// save it where the streamer allows. Sealed and signed in pieces like segments, named by the show
+// frame in every segment (LiveMedia.swift track 5).
+//
 // Leaving the app: the camera stops (iOS allows no camera in the background), but the live goes
 // on with my voice, chat and who's watching (audio background mode) and the picture comes back
 // when I do. Viewers keep the last picture meanwhile.
@@ -644,6 +649,22 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
     private var relayCache: (list: [String], at: Date) = ([], .distantPast)
     private let dir: URL
 
+    /// The live's folder (LiveShow.swift): things I can show viewers, newest last. Main thread.
+    @Published private(set) var folder: [ShowItem] = []
+    /// What I'm showing over the picture (nil: just me). Viewers get it once it's sent. Main thread.
+    @Published private(set) var showing: ShowItem?
+    /// Things being sealed and sent: id -> how far (0...1). Main thread.
+    @Published private(set) var sendingShow: [String: Double] = [:]
+    /// Something couldn't go out (shown once, then cleared by the screen). Main thread.
+    @Published var showError: String?
+    /// `showing`, for the sender queue. Set together with the encoder's show frame, under `lock`,
+    /// so a send that finishes late can't put back something I've stopped showing since.
+    private var showingNow: ShowItem?
+    /// Sealing and sending shown things, one at a time.
+    private let showSender = DispatchQueue(label: "denvion.live.show")
+    /// The next shown piece's number (sender queue only).
+    private var showN = SHOW_N0
+
     private(set) lazy var encoder = LiveEncoder { [weak self] seg in self?.enqueue(seg) }
 
     init?(audience: [LiveFriend], title: String, mode: LiveMode = .pick) {
@@ -1075,7 +1096,139 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
             // Tell them too (no key in it): their phone stops at once and drops the banner.
             notify([f], ep, "", meta(ended: true, extra: ["removed": true, "at": at]))
             print("Live: removed \(f.name): now on key \(ep)")
+            // What I'm showing goes again under the new key (the old pieces stay up meanwhile),
+            // so someone who joins or is let back in from now on can open it, and they can't.
+            Task { @MainActor [weak self] in
+                guard let self, let item = self.showing else { return }
+                self.show(item)
+            }
         }
+    }
+
+    // ── the folder: show a photo, a video or a file over the picture (LiveShow.swift) ──
+
+    @MainActor func addToFolder(_ item: ShowItem) { folder.append(item) }
+
+    /// Show this to viewers: sealed and sent first, unless it already went under the key in use now.
+    @MainActor func show(_ item: ShowItem) {
+        let (live, ep) = lock.withLock { (running, epoch) }
+        guard live else { return }
+        let was = showing
+        showing = item
+        if !item.pieces.isEmpty && item.epoch == ep {
+            let frame = item.meta().frame()
+            lock.withLock {
+                showingNow = item
+                encoder.showFrame = frame
+            }
+            print("Live: showing \(item.kind.rawValue) \(item.name)")
+            return
+        }
+        lock.withLock {
+            showingNow = item
+            if was !== item { encoder.showFrame = nil } // viewers keep the picture until this one is there
+        }
+        sendingShow[item.id] = 0
+        showSender.async { [self] in send(item) }
+    }
+
+    @MainActor func stopShowing() {
+        showing = nil
+        lock.withLock {
+            showingNow = nil
+            encoder.showFrame = nil
+        }
+        print("Live: showing nothing")
+    }
+
+    /// Out of the folder (and off the screen if shown). Viewers who saved it keep their copy.
+    @MainActor func removeFromFolder(_ item: ShowItem) {
+        if showing === item { stopShowing() }
+        folder.removeAll { $0 === item }
+        try? FileManager.default.removeItem(at: item.local)
+    }
+
+    /// On the sender queue: seal and store the pieces, then (if still wanted) put it on screen.
+    private func send(_ item: ShowItem) {
+        let t0 = Date()
+        var failed: String?
+        while failed == nil {
+            let (live, ep) = lock.withLock { (running, epoch) }
+            if !live || (!item.pieces.isEmpty && item.epoch == ep) { break }
+            if let pieces = sealPieces(item, ep) {
+                item.pieces = pieces
+                item.epoch = ep
+            } else {
+                failed = "no relay took it"
+            }
+        }
+        let live = lock.withLock { running }
+        let failure = failed
+        if failure == nil && live {
+            print("Live: \(item.name) (\(sizeText(item.size)), \(item.pieces.count) piece(s)) sent in \(Int(Date().timeIntervalSince(t0) * 1000)) ms")
+            let frame = item.meta().frame()
+            let shown = lock.withLock { () -> Bool in
+                guard showingNow === item, running else { return false }
+                encoder.showFrame = frame
+                return true
+            }
+            if shown { print("Live: showing \(item.kind.rawValue) \(item.name)") }
+        } else if let failure, live {
+            print("Live: couldn't send \(item.name): \(failure)")
+            lock.withLock {
+                if showingNow === item {
+                    showingNow = nil
+                    encoder.showFrame = nil
+                }
+            }
+        }
+        DispatchQueue.main.async { [self] in
+            sendingShow[item.id] = nil
+            guard failure != nil, live else { return }
+            if showing === item { showing = nil }
+            if folder.contains(where: { $0 === item }) { showError = "Couldn't send \(item.name) to your viewers" }
+        }
+    }
+
+    /// The file sealed under key `ep` in pieces, each stored on a relay and listed for the end wipe.
+    private func sealPieces(_ item: ShowItem, _ ep: Int) -> [String]? {
+        guard let key = lock.withLock({ keys[ep] }), let input = try? FileHandle(forReadingFrom: item.local) else { return nil }
+        defer { try? input.close() }
+        makeList(SHOW_PART)
+        let partId = liveIds(stream, SHOW_PART).part
+        let me = LiveMe.current
+        let total = Double(max(item.size, 1))
+        var done = 0
+        var names: [String] = []
+        while lock.withLock({ running }) {
+            guard let chunk = try? input.read(upToCount: SHOW_PIECE_BYTES), !chunk.isEmpty else { break }
+            let inF = dir.appendingPathComponent("show-in")
+            let outF = dir.appendingPathComponent("show-out")
+            defer {
+                try? FileManager.default.removeItem(at: inF)
+                try? FileManager.default.removeItem(at: outF)
+            }
+            let n = showN
+            showN += 1
+            guard (try? chunk.write(to: inF)) != nil,
+                  let r = lvParse(SealCore.liveSealSegment(me.identitySeed, stream, ep, n, "", key, inF.path, outF.path)),
+                  (r["ok"] as? Bool) == true, let name = r["name"] as? String,
+                  let bytes = try? Data(contentsOf: outF) else {
+                print("Live: \(item.name): piece not sealed")
+                return nil
+            }
+            let rs = relays()
+            // A big piece takes a while to go up: no second copy to the far relay unless this one fails.
+            guard let home = storeOnFirstRelay(rs, hedgeMs: 30_000, note: { print("Live: \(item.name): \($0)") },
+                                               put: { putBlob($0, name, bytes) }) else { return nil }
+            addToLists([home] + rs.filter { $0 != home }, partId, name)
+            names.append(name)
+            done += chunk.count
+            let p = Double(done) / total
+            DispatchQueue.main.async { [self] in if sendingShow[item.id] != nil { sendingShow[item.id] = p } }
+            if chunk.count < SHOW_PIECE_BYTES { break }
+        }
+        return names.isEmpty ? nil : names
     }
 
     /// Let someone I kicked out or banned back into this live (a ban is lifted too). For friends:
@@ -1114,8 +1267,18 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
     /// End the live: last pieces out, everyone told, pieces wiped from the relays shortly after.
     /// Blocking: call it off the main thread.
     func end() -> LiveSummary {
+        lock.withLock {
+            showingNow = nil
+            encoder.showFrame = nil
+        }
         encoder.stop()
         lock.withLock { running = false }
+        // The folder goes with the live (a piece being sealed stops at the next one).
+        let items = DispatchQueue.main.sync { () -> [ShowItem] in
+            showing = nil
+            return folder
+        }
+        showSender.async { for item in items { try? FileManager.default.removeItem(at: item.local) } }
         queueSignal.signal()
         _ = uploaderDone.wait(timeout: .now() + 4)
         // The last pieces' list updates go out before "done", so no viewer stops reading short
@@ -1175,10 +1338,18 @@ final class LiveWatch: ObservableObject, @unchecked Sendable {
     @Published private(set) var aspect: CGFloat?
     /// The live's chat since I joined, oldest first. Main thread.
     @Published private(set) var chat: [LiveChat] = []
+    /// What the streamer shows over the picture now (nil: nothing), and the file once it's here. Main thread.
+    @Published private(set) var shown: LiveShown?
 
     private let lock = NSLock()
     private var running = true
     private var player: LivePlayer?
+    /// The show frame on screen now, for the watch thread. Under `lock`.
+    private var shownMeta: ShowMeta?
+    /// Fetched already, by first piece: shown again, it's there at once. Under `lock`.
+    private var fetched: [String: URL] = [:]
+    private var fetching = Set<String>()
+    private let showDir: URL
     private var stateNow: WatchState = .connecting
     private let watchId: String
     private let dir: URL
@@ -1190,7 +1361,9 @@ final class LiveWatch: ObservableObject, @unchecked Sendable {
         watchId = liveIds(inv.stream, 0).watch
         streamerTag = lvParse(SealCore.mailboxTag(inv.fromDevicePub))?["mailbox_tag"] as? String ?? ""
         dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("live-in")
+        showDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("live-show")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: showDir, withIntermediateDirectories: true)
         let t = Thread { [weak self] in self?.follow() }
         t.name = "live-watch"
         t.start()
@@ -1257,6 +1430,13 @@ final class LiveWatch: ObservableObject, @unchecked Sendable {
             return p
         }
         p?.release()
+        // What was shown goes with the live (saving it, where allowed, made a copy).
+        let mine = "\(inv.stream.prefix(12))-"
+        let folder = showDir
+        DispatchQueue.global(qos: .utility).async {
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+            for n in names where n.hasPrefix(mine) { try? FileManager.default.removeItem(at: folder.appendingPathComponent(n)) }
+        }
     }
 
     private var isRunning: Bool { lock.withLock { running } }
@@ -1416,6 +1596,7 @@ final class LiveWatch: ObservableObject, @unchecked Sendable {
         if (r["name"] as? String) != name { return .bad } // the relay handed back something else
         guard let plain = try? Data(contentsOf: outF), let parsed = LiveFormat.read(plain) else { return .bad }
         if let out = parsed.1.last(where: { $0.track == 4 }) { checkOut(out.data) }
+        onShow(parsed.1.last(where: { $0.track == 5 })?.data)
         currentPlayer?.push(parsed.0, parsed.1)
         let n = (r["n"] as? NSNumber)?.int64Value ?? 0
         if n % 20 == 0, let f = parsed.1.last(where: { $0.track == 1 }) {
@@ -1423,6 +1604,103 @@ final class LiveWatch: ObservableObject, @unchecked Sendable {
             print("Live: segment \(n) here: newest picture \(age) ms old")
         }
         return .ok(n, r["prev"] as? String ?? "")
+    }
+
+    /// The segment's show frame (or none: nothing is shown). Something new is fetched on its own thread.
+    private func onShow(_ data: Data?) {
+        guard let m = data.flatMap(ShowMeta.parse) else {
+            let had = lock.withLock { () -> Bool in
+                let had = shownMeta != nil
+                shownMeta = nil
+                return had
+            }
+            if had {
+                DispatchQueue.main.async { self.shown = nil }
+                print("Live: \(inv.fromName) stopped showing")
+            }
+            return
+        }
+        let first = m.pieces[0]
+        let (same, ready, start) = lock.withLock { () -> (Bool, URL?, Bool) in
+            if shownMeta == m { return (true, nil, false) }
+            shownMeta = m
+            if let f = fetched[first] { return (false, f, false) }
+            return (false, nil, fetching.insert(first).inserted)
+        }
+        if same { return }
+        if let ready {
+            DispatchQueue.main.async { self.shown = LiveShown(meta: m, file: ready, progress: 1) }
+            return
+        }
+        DispatchQueue.main.async { self.shown = LiveShown(meta: m) }
+        print("Live: \(inv.fromName) is showing \(m.kind.rawValue) \(m.name) (\(sizeText(m.size)))")
+        if start {
+            let t = Thread { [weak self] in self?.fetchShow(m) }
+            t.name = "live-show"
+            t.start()
+        }
+    }
+
+    /// Every piece: fetched, its signature checked, that it is the piece named, opened; in order.
+    private func fetchShow(_ m: ShowMeta) {
+        let first = m.pieces[0]
+        let folder = showDir.appendingPathComponent("\(inv.stream.prefix(12))-\(first.prefix(16))")
+        let out = folder.appendingPathComponent(shownFileName(m))
+        let t0 = Date()
+        let relays = liveRelays()
+        var problem: String?
+        do {
+            try? FileManager.default.removeItem(at: folder)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            guard FileManager.default.createFile(atPath: out.path, contents: nil) else { throw ShowProblem("couldn't write it") }
+            let sink = try FileHandle(forWritingTo: out)
+            defer { try? sink.close() }
+            for (i, name) in m.pieces.enumerated() {
+                guard isRunning else { throw ShowProblem("closed") }
+                var bytes: Data?
+                for attempt in 0..<4 { // the far relay may not have its copy yet
+                    bytes = relays.lazy.compactMap({ getBlob($0, name) }).first
+                    if bytes != nil { break }
+                    if attempt < 3 { Thread.sleep(forTimeInterval: 0.7) }
+                }
+                guard let bytes else { throw ShowProblem("piece \(i + 1) isn't on the relays") }
+                let inF = dir.appendingPathComponent("show-\(name)")
+                let plainF = dir.appendingPathComponent("show-plain-\(name)")
+                defer {
+                    try? FileManager.default.removeItem(at: inF)
+                    try? FileManager.default.removeItem(at: plainF)
+                }
+                try bytes.write(to: inF)
+                guard let r = lvParse(SealCore.liveOpenSegment(inv.stream, inv.from, inv.keysJson(), inF.path, plainF.path)) else {
+                    throw ShowProblem("couldn't open it")
+                }
+                guard (r["ok"] as? Bool) == true else { throw ShowProblem(r["reason"] as? String ?? "refused") }
+                guard (r["name"] as? String) == name, ((r["n"] as? NSNumber)?.int64Value ?? 0) >= SHOW_N0 else {
+                    throw ShowProblem("not the piece named")
+                }
+                try sink.write(contentsOf: Data(contentsOf: plainF))
+                let p = Double(i + 1) / Double(m.pieces.count)
+                DispatchQueue.main.async { if self.shown?.meta == m { self.shown?.progress = p } }
+            }
+        } catch {
+            problem = (error as? ShowProblem)?.message ?? error.localizedDescription
+        }
+        let ok = problem == nil
+        lock.withLock {
+            fetching.remove(first)
+            if ok { fetched[first] = out }
+        }
+        if ok {
+            print("Live: \(m.name) here in \(Int(Date().timeIntervalSince(t0) * 1000)) ms")
+        } else {
+            print("Live: couldn't get \(m.name) from \(inv.fromName): \(problem ?? "")")
+            try? FileManager.default.removeItem(at: folder)
+        }
+        DispatchQueue.main.async {
+            guard self.shown?.meta == m else { return }
+            self.shown?.file = ok ? out : nil
+            self.shown?.failed = !ok
+        }
     }
 
     /// The streamer's signed out list (a public live): am I on it? Then this live is over for me.
