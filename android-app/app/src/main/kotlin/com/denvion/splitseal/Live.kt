@@ -156,9 +156,24 @@ internal class LiveInvite(
             (invited || SystemClock.elapsedRealtime() - cardAt < CARD_GONE_MS)
 }
 
+/**
+ * One version of the lives list, equal only to itself. An invite changes in place (ended, removed,
+ * a new key, the card's viewer count), so a new map holding the same invites compares equal to the
+ * old one, and a StateFlow drops an equal value: the screens never heard that a live had ended and
+ * its banner stayed up (2026-12-04). Every update is now a new version, so the screens redraw.
+ */
+private class LivesVersion(lives: Map<String, LiveInvite>) : Map<String, LiveInvite> by lives {
+    override fun equals(other: Any?) = this === other
+    override fun hashCode() = System.identityHashCode(this)
+}
+
 internal object LiveInvites {
-    /** stream id -> invite, for lives I was invited to. */
-    val active = MutableStateFlow<Map<String, LiveInvite>>(emptyMap())
+    /** stream id -> invite, for lives I was invited to. Set only through [publish]. */
+    val active = MutableStateFlow<Map<String, LiveInvite>>(LivesVersion(emptyMap()))
+
+    private fun publish(change: (Map<String, LiveInvite>) -> Map<String, LiveInvite>) {
+        active.update { LivesVersion(change(it)) }
+    }
     private val handled: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     /** A mailbox item with a "live" invite or notice. Only contacts' invites count. */
@@ -199,7 +214,7 @@ internal object LiveInvites {
         }
         val what = if (inv.removed) " (removed)" else if (inv.ended) " (ended)" else ""
         Log.i(TAG, "invite from ${friend.name}: stream ${stream.take(12)} epoch ${a.optInt("epoch")}$what")
-        active.update { it + (stream to inv) }
+        publish { it + (stream to inv) }
     }
 
     /** Lives found over by watching them (ended, or I was removed): no banner for them again. */
@@ -209,7 +224,7 @@ internal object LiveInvites {
         over.add(stream)
         val inv = active.value[stream] ?: return
         inv.ended = true
-        active.update { it - stream }
+        publish { it - stream }
     }
 
     /** The live this contact is running right now, if I'm invited or it is public. */
@@ -237,12 +252,14 @@ internal object LiveInvites {
             if (body != null) break
         }
         val cards = runCatching { JSONObject(body ?: return).optJSONArray("lives") }.getOrNull() ?: return
-        val now = active.value.toMutableMap()
-        for (i in 0 until cards.length()) {
-            val inv = considerCard(cards.optJSONObject(i) ?: continue, now) ?: continue
-            now[inv.stream] = inv
+        publish { current ->
+            val now = current.toMutableMap()
+            for (i in 0 until cards.length()) {
+                val inv = considerCard(cards.optJSONObject(i) ?: continue, now) ?: continue
+                now[inv.stream] = inv
+            }
+            now // a new version even when no card is new: a card may say its live ended, or stop coming
         }
-        active.value = now
     }
 
     /** One card from /lives: the live it describes (new or updated), or null. */
