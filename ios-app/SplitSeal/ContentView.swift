@@ -1681,9 +1681,11 @@ struct ChatListView: View {
                             }
                         }
                         // friends live right now, and you're invited; then public lives anyone can watch
-                        // Many friends live at once: one row of pictures, not a banner each (owner 2026-12-05).
-                        LiveStrip(lives: lives.current) { inv in hideKeyboard(); onWatchLive(inv) }
-                        if !lives.publicNow.isEmpty { LiveNowRow(count: lives.publicNow.count, onOpen: onLiveNow) }
+                        // Who is live: one clean row of pictures (friends, then one "public" circle),
+                        // not a banner each and no second bar (owner 2026-12-05).
+                        LiveStrip(lives: lives.current, publicCount: lives.publicNow.count,
+                                  onWatch: { inv in hideKeyboard(); onWatchLive(inv) },
+                                  onPublic: { hideKeyboard(); onLiveNow() })
                         ForEach(rows.indices, id: \.self) { i in
                             let c = rows[i]
                             // Someone on the list who is live right now shows it on their row (owner 2026-12-05).
@@ -1753,7 +1755,7 @@ struct ChatListView: View {
 
 private struct ChatListRow: View {
     let c: Chat
-    /// Their live right now (a person, not a group): ring on the picture, LIVE by the name, Watch.
+    /// Their live right now (a person, not a group): a ring on the picture (tap it to watch), LIVE by the name.
     let live: LiveInvite?
     let onWatchLive: (LiveInvite) -> Void
     init(_ c: Chat, live: LiveInvite? = nil, onWatchLive: @escaping (LiveInvite) -> Void = { _ in }) {
@@ -1781,7 +1783,6 @@ private struct ChatListRow: View {
                 HStack(alignment: .top, spacing: 8) {
                     Text(c.last).font(.system(size: 15)).foregroundColor(.dvSub).lineLimit(2)
                     Spacer(minLength: 0)
-                    if let live { LiveWatchPill { onWatchLive(live) } }
                     if c.unread > 0 {
                         Text("\(c.unread)").font(.system(size: 12, weight: .bold)).foregroundColor(.white)
                             .padding(.horizontal, 6).frame(minWidth: 22, minHeight: 22)

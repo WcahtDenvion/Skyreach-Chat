@@ -305,9 +305,13 @@ internal fun ChatListScreen(
                 // friends live right now, and you're invited; then public lives anyone can watch
                 item {
                     Column(Modifier.padding(top = 6.dp)) {
-                        // Many friends live at once: one row of pictures, not a banner each (owner 2026-12-05).
-                        LiveStrip(LiveInvites.current(lives)) { focus.clearFocus(); onWatchLive(it) }
-                        LiveInvites.publicNow(lives).size.let { n -> if (n > 0) LiveNowRow(n, onLiveNow) }
+                        // Who is live: one clean row of pictures (friends, then one "public" circle),
+                        // not a banner each and no second bar (owner 2026-12-05).
+                        LiveStrip(
+                            LiveInvites.current(lives), LiveInvites.publicNow(lives).size,
+                            onWatch = { focus.clearFocus(); onWatchLive(it) },
+                            onPublic = { focus.clearFocus(); onLiveNow() },
+                        )
                     }
                 }
                 items(rows) { c ->
@@ -436,7 +440,7 @@ private fun ChatListRow(
     c: Chat,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
-    /** Their live right now (a person, not a group): ring on the picture, LIVE by the name, Watch. */
+    /** Their live right now (a person, not a group): a ring on the picture (tap it to watch), LIVE by the name. */
     live: LiveInvite? = null,
     onWatchLive: (LiveInvite) -> Unit = {},
 ) {
@@ -481,14 +485,6 @@ private fun ChatListRow(
                     c.last, color = Sub, fontSize = 15.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
                     lineHeight = 20.sp, modifier = Modifier.weight(1f),
                 )
-                if (live != null) {
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        "Watch", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.clip(RoundedCornerShape(14.dp)).background(LiveRed)
-                            .clickable { onWatchLive(live) }.padding(horizontal = 12.dp, vertical = 4.dp),
-                    )
-                }
                 if (c.unread > 0) {
                     Spacer(Modifier.width(8.dp))
                     Box(

@@ -50,97 +50,94 @@ struct LiveBanner: View {
     }
 }
 
-/// Friends live right now, as one row of round pictures (newest first) that scrolls sideways. With
-/// several friends live at once, a banner each pushed the chats off the screen (owner 2026-12-05);
-/// the row stays one line high however many there are. Tap a picture to watch.
+/// The live ring: red into orange, the look people know a live by (steady, no blinking).
+private let liveRing = LinearGradient(colors: [Color(red: 1, green: 0.18, blue: 0.33), Color(red: 1, green: 0.48, blue: 0.18)],
+                                      startPoint: .topLeading, endPoint: .bottomTrailing)
+
+/// Who is live right now: one clean row of round pictures under the search, newest first, scrolling
+/// sideways however many there are (owner 2026-12-05: a banner each stacked up; then "UI sucks, we
+/// need a clean look"). No header and no second bar: friends first, then, while public lives are on,
+/// one "public" circle that opens them all. Tap to watch.
 struct LiveStrip: View {
     let lives: [LiveInvite]
+    let publicCount: Int
     let onWatch: (LiveInvite) -> Void
+    let onPublic: () -> Void
     var body: some View {
-        if !lives.isEmpty {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 7) {
-                    Circle().fill(liveRed).frame(width: 8, height: 8)
-                    Text("Live now").font(.system(size: 15, weight: .semibold)).foregroundColor(.dvInk)
-                    Text("\(lives.count)").font(.system(size: 14)).foregroundColor(.dvSub)
-                }
-                .padding(.horizontal, 16)
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 4) {
-                        ForEach(lives) { inv in
-                            Button(action: { onWatch(inv) }) {
-                                VStack(spacing: 13) {
-                                    LiveAvatar(name: inv.fromName, size: 62, live: true)
-                                    Text(inv.fromName).font(.system(size: 12)).foregroundColor(.dvInk)
-                                        .lineLimit(1).frame(width: 70)
-                                }
-                                .frame(width: 78).padding(.top, 4).padding(.bottom, 6)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
+        if !lives.isEmpty || publicCount > 0 {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 2) {
+                    ForEach(lives) { inv in
+                        LiveStripItem(label: inv.fromName, action: { onWatch(inv) }) {
+                            LiveAvatar(name: inv.fromName, size: 64, live: true)
                         }
                     }
-                    .padding(.horizontal, 10)
+                    if publicCount > 0 {
+                        LiveStripItem(label: "\(publicCount) public", action: onPublic) {
+                            Circle().fill(Color(red: 0.945, green: 0.953, blue: 0.961)).frame(width: 64, height: 64)
+                                .overlay(Image(systemName: "globe").font(.system(size: 26)).foregroundColor(.dvInk))
+                        }
+                    }
                 }
-                Rectangle().fill(Color(red: 0.93, green: 0.945, blue: 0.957)).frame(height: 1)
-                    .padding(.horizontal, 16).padding(.top, 4)
+                .padding(.horizontal, 10)
             }
-            .padding(.top, 10)
+            .padding(.top, 14).padding(.bottom, 2)
         }
     }
 }
 
-/// A person's round picture: while they're live, inside a softly pulsing red ring, with a LIVE tag
-/// on its lower edge in the live row (`tag`); the Chats / Contacts rows put the tag by the name.
+private struct LiveStripItem<Picture: View>: View {
+    let label: String
+    let action: () -> Void
+    @ViewBuilder let picture: () -> Picture
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 12) {
+                picture()
+                Text(label).font(.system(size: 12)).foregroundColor(Color(red: 0.23, green: 0.27, blue: 0.31))
+                    .lineLimit(1).frame(width: 68)
+            }
+            .frame(width: 76).padding(.top, 4).padding(.bottom, 8)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// A person's round picture: while they're live, inside a thin red-orange ring, with a small LIVE
+/// label sitting on the ring's lower edge in the live row (`tag`); the list rows show the ring only.
 struct LiveAvatar: View {
     let name: String
     let size: CGFloat
     let live: Bool
     var tag: Bool = true
-    @State private var dim = false
     var body: some View {
         if !live {
             Avatar(name, size)
         } else {
             ZStack(alignment: .bottom) {
-                Avatar(name, size - 8)
+                Avatar(name, size - 10)
                     .frame(width: size, height: size)
-                    .overlay(Circle().strokeBorder(liveRed.opacity(dim ? 0.45 : 1), lineWidth: 2.5))
+                    .overlay(Circle().strokeBorder(liveRing, lineWidth: 2))
                 if tag {
-                    // centred on the ring's lower edge, so the initials stay clear
-                    Text("LIVE").font(.system(size: size < 50 ? 8 : 9, weight: .bold)).foregroundColor(.white)
-                        .padding(.horizontal, 5).padding(.vertical, 1)
-                        .background(liveRed).clipShape(RoundedRectangle(cornerRadius: 3))
-                        .padding(1.5).background(Color.white).clipShape(RoundedRectangle(cornerRadius: 4))
-                        .offset(y: 9)
+                    // centred on the ring's lower edge, clear of the initials
+                    Text("LIVE").font(.system(size: 8, weight: .bold)).kerning(0.6).foregroundColor(.white)
+                        .padding(.horizontal, 6).padding(.vertical, 1)
+                        .background(liveRing).clipShape(RoundedRectangle(cornerRadius: 4))
+                        .padding(2).background(Color.white).clipShape(RoundedRectangle(cornerRadius: 5))
+                        .offset(y: 8)
                 }
             }
-            .onAppear {
-                withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) { dim = true }
-            }
         }
     }
 }
 
-/// A small red LIVE tag, next to a name on the Chats and Contacts lists.
+/// A quiet LIVE tag next to a name on the Chats and Contacts lists.
 struct LiveTag: View {
     var body: some View {
-        Text("LIVE").font(.system(size: 10, weight: .bold)).foregroundColor(.white)
-            .padding(.horizontal, 5).padding(.vertical, 1)
-            .background(liveRed).clipShape(RoundedRectangle(cornerRadius: 4))
-    }
-}
-
-/// "Watch" on the row of someone who is live (Chats and Contacts lists).
-struct LiveWatchPill: View {
-    let onWatch: () -> Void
-    var body: some View {
-        Button(action: onWatch) {
-            Text("Watch").font(.system(size: 13, weight: .semibold)).foregroundColor(.white)
-                .padding(.horizontal, 12).padding(.vertical, 4)
-                .background(liveRed).clipShape(Capsule())
-        }
-        .buttonStyle(.plain)
+        Text("LIVE").font(.system(size: 10, weight: .bold)).kerning(0.6).foregroundColor(liveRed)
+            .padding(.horizontal, 6).padding(.vertical, 2)
+            .background(liveRed.opacity(0.10)).clipShape(RoundedRectangle(cornerRadius: 5))
     }
 }
 

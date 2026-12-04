@@ -12,11 +12,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.view.PreviewView
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -160,48 +155,62 @@ internal fun LiveBanner(inv: LiveInvite, onWatch: () -> Unit) {
     }
 }
 
+/** The live ring: red into orange, the look people know a live by (steady, no blinking). */
+private val LiveRing = Brush.linearGradient(listOf(Color(0xFFFF2D55), Color(0xFFFF7A2F)))
+
 /**
- * Friends live right now, as one row of round pictures (newest first) that scrolls sideways. With
- * several friends live at once, a banner each pushed the chats off the screen (owner 2026-12-05);
- * the row stays one line high however many there are. Tap a picture to watch.
+ * Who is live right now: one clean row of round pictures under the search, newest first, scrolling
+ * sideways however many there are (owner 2026-12-05: a banner each stacked up; then "UI sucks, we
+ * need a clean look"). No header and no second bar: friends first, then, while public lives are on,
+ * one "public" circle that opens them all. Tap to watch.
  */
 @Composable
-internal fun LiveStrip(lives: List<LiveInvite>, onWatch: (LiveInvite) -> Unit) {
-    if (lives.isEmpty()) return
-    Column(Modifier.fillMaxWidth().padding(top = 10.dp)) {
-        Row(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.size(8.dp).clip(CircleShape).background(LiveRed))
-            Spacer(Modifier.width(7.dp))
-            Text("Live now", color = LiveInk, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-            Text("  ${lives.size}", color = LiveSub, fontSize = 14.sp)
+internal fun LiveStrip(
+    lives: List<LiveInvite>,
+    publicCount: Int,
+    onWatch: (LiveInvite) -> Unit,
+    onPublic: () -> Unit,
+) {
+    if (lives.isEmpty() && publicCount == 0) return
+    LazyRow(
+        Modifier.fillMaxWidth().padding(top = 14.dp, bottom = 2.dp),
+        contentPadding = PaddingValues(horizontal = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        items(lives, key = { it.stream }) { inv ->
+            StripItem(inv.fromName, onClick = { onWatch(inv) }) { LiveAvatar(inv.fromName, 64.dp, live = true) }
         }
-        LazyRow(
-            contentPadding = PaddingValues(horizontal = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            items(lives, key = { it.stream }) { inv ->
-                Column(
-                    Modifier.width(78.dp).clip(RoundedCornerShape(12.dp)).clickable { onWatch(inv) }
-                        .padding(top = 4.dp, bottom = 6.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    LiveAvatar(inv.fromName, 62.dp, live = true)
-                    Spacer(Modifier.height(13.dp))
-                    Text(
-                        inv.fromName, color = LiveInk, fontSize = 12.sp, maxLines = 1,
-                        overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center,
-                        modifier = Modifier.padding(horizontal = 4.dp),
-                    )
-                }
+        if (publicCount > 0) item(key = "public") {
+            StripItem("$publicCount public", onClick = onPublic) {
+                Box(
+                    Modifier.size(64.dp).clip(CircleShape).background(Color(0xFFF1F3F5)),
+                    contentAlignment = Alignment.Center,
+                ) { Icon(Icons.Filled.Public, "Public lives", tint = LiveInk, modifier = Modifier.size(28.dp)) }
             }
         }
-        Box(Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp).fillMaxWidth().height(1.dp).background(Color(0xFFEEF1F4)))
+    }
+}
+
+@Composable
+private fun StripItem(label: String, onClick: () -> Unit, picture: @Composable () -> Unit) {
+    Column(
+        Modifier.width(76.dp).clip(RoundedCornerShape(14.dp)).clickable(onClick = onClick)
+            .padding(top = 4.dp, bottom = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        picture()
+        Spacer(Modifier.height(12.dp))
+        Text(
+            label, color = Color(0xFF3B4650), fontSize = 12.sp, maxLines = 1,
+            overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center,
+            modifier = Modifier.padding(horizontal = 4.dp),
+        )
     }
 }
 
 /**
- * A person's round picture: while they're live, inside a softly pulsing red ring, with a LIVE tag
- * on its lower edge in the live row (`tag`); the Chats / Contacts rows put the tag by the name.
+ * A person's round picture: while they're live, inside a thin red-orange ring, with a small LIVE
+ * label sitting on the ring's lower edge in the live row (`tag`); the list rows show the ring only.
  */
 @Composable
 internal fun LiveAvatar(name: String, size: Dp, live: Boolean, tag: Boolean = true) {
@@ -209,32 +218,28 @@ internal fun LiveAvatar(name: String, size: Dp, live: Boolean, tag: Boolean = tr
         Avatar(name, size)
         return
     }
-    val pulse = rememberInfiniteTransition(label = "live ring")
-    val ring by pulse.animateFloat(
-        initialValue = 1f, targetValue = 0.45f,
-        animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse), label = "live ring alpha",
-    )
     Box(contentAlignment = Alignment.BottomCenter) {
         Box(
-            Modifier.size(size).border(2.5.dp, LiveRed.copy(alpha = ring), CircleShape).padding(4.dp),
+            Modifier.size(size).border(2.dp, LiveRing, CircleShape).padding(3.dp),
             contentAlignment = Alignment.Center,
-        ) { Avatar(name, size - 8.dp) }
+        ) { Avatar(name, size - 10.dp) }
         if (tag) Text(
-            "LIVE", color = Color.White, fontSize = if (size < 50.dp) 8.sp else 9.sp, fontWeight = FontWeight.Bold,
-            // centred on the ring's lower edge, so the initials stay clear
-            modifier = Modifier.offset(y = 9.dp).clip(RoundedCornerShape(4.dp)).background(Color.White)
-                .padding(1.5.dp).clip(RoundedCornerShape(3.dp)).background(LiveRed)
-                .padding(horizontal = 5.dp, vertical = 1.dp),
+            "LIVE", color = Color.White, fontSize = 8.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.6.sp,
+            // centred on the ring's lower edge, clear of the initials
+            modifier = Modifier.offset(y = 8.dp).clip(RoundedCornerShape(5.dp)).background(Color.White)
+                .padding(2.dp).clip(RoundedCornerShape(4.dp)).background(LiveRing)
+                .padding(horizontal = 6.dp, vertical = 1.dp),
         )
     }
 }
 
-/** A small red LIVE tag, next to a name on the Chats and Contacts lists. */
+/** A quiet LIVE tag next to a name on the Chats and Contacts lists. */
 @Composable
 internal fun LiveTag() {
     Text(
-        "LIVE", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold,
-        modifier = Modifier.clip(RoundedCornerShape(4.dp)).background(LiveRed).padding(horizontal = 5.dp, vertical = 1.dp),
+        "LIVE", color = LiveRed, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.6.sp,
+        modifier = Modifier.clip(RoundedCornerShape(5.dp)).background(LiveRed.copy(alpha = 0.10f))
+            .padding(horizontal = 6.dp, vertical = 2.dp),
     )
 }
 

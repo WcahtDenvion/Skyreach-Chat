@@ -476,6 +476,12 @@ Chats / Contacts list and pushed it off the screen. Now:
   "Joining Tef's live…". Tef's iPhone (old build) sent no picture to D, so after 20 s the viewer called that live
   over and it left the lists (the existing rule for a live with no new piece for 20 s).
 
+**Cleaner look (same day; owner: "looking great but UI sucks, we need a clean look"):** the first version showed each live person twice in solid red
+(row + list: LIVE tags and a big Watch button) and two "Live now" bars. Now: no header and no second bar. The top row holds friends'
+pictures with a thin red-orange ring and a small LIVE label on the ring's edge, then one grey "N public" circle (globe) that opens
+all public lives, replacing the old "Live now · N public lives · See all" bar. List rows show only the thin ring and a quiet LIVE tag
+(red text on pale red) by the name, with no Watch button and no pulsing. Tapping the ringed picture still watches.
+
 ### A folder in every chat (2026-12-05; Android 3b484bb tested, iOS not compiled)
 
 - A folder button in each chat's header (one-to-one and groups) opens "Media and files" with two
