@@ -825,7 +825,8 @@ internal fun GroupInfoScreen(
                 }
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    if (group.gone) "You're no longer in this group" else "Group · ${group.members.size} members",
+                    if (group.gone) "You're no longer in this group"
+                    else "Group · ${group.members.size} ${if (group.members.size == 1) "member" else "members"}",
                     color = Sub, fontSize = 15.sp,
                 )
             }
@@ -839,7 +840,7 @@ internal fun GroupInfoScreen(
                 if (admin) InfoButton(Icons.Filled.PersonAdd, "Add", onAddMembers)
             }
         }
-        item { SectionLabel("${group.members.size} MEMBERS") }
+        item { SectionLabel("${group.members.size} ${if (group.members.size == 1) "MEMBER" else "MEMBERS"}") }
         item {
             InfoCard {
                 if (admin && group.members.size < GROUP_MAX_MEMBERS) {

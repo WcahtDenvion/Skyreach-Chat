@@ -1380,6 +1380,19 @@ private fun App(proto: String) {
     var watchingLive by remember { mutableStateOf<LiveInvite?>(null) }
     /** The "Live now" list of public lives is open. */
     var showLiveNow by remember { mutableStateOf(false) }
+    var showNewChat by remember { mutableStateOf(false) }
+    /** Picking people: "new" for a new group, else the id of the group they join. */
+    var pickingFor by remember { mutableStateOf<String?>(null) }
+    /** People picked for a new group, while it is being named. */
+    var naming by remember { mutableStateOf<List<Contact>?>(null) }
+    var groupInfo by remember { mutableStateOf<String?>(null) }
+    /**
+     * The open chat is what's on screen, and it polls the mailbox itself. Anything drawn in its
+     * place (group info, picking members, a live's setup) leaves the poll below running, or a
+     * group info page showed members who had already left.
+     */
+    val chatOnScreen = openChat != null && liveSetup == null && !showLiveNow &&
+        naming == null && pickingFor == null && groupInfo == null
     val hosting by LiveHost.current.collectAsState()
     // Public lives (anyone's, listed on the relays): checked every few seconds while the app is open.
     LaunchedEffect(Unit) {
@@ -1412,16 +1425,16 @@ private fun App(proto: String) {
         if (LiveHost.current.value != null) liveFull = true else liveSetup = picked
     }
 
-    // ── Always-on inbox poll (while on the chat list) ──
+    // ── Always-on inbox poll (whenever no chat is on screen) ──
     // Receive messages even when the specific chat isn't open: fetch → open → auto-create the
     // sender as a replyable contact (from the card embedded in the bundle) → store → notify.
     val seenGlobal = remember { mutableSetOf<String>() }
     val verifiedAnchorsGlobal = remember { mutableMapOf<String, Long>() }
     val anchorRetriesGlobal = remember { mutableMapOf<String, AnchorRetry>() }
-    LaunchedEffect(openChat == null, myTag) {
-        if (openChat != null || myTag.isBlank()) return@LaunchedEffect
+    LaunchedEffect(chatOnScreen, myTag) {
+        if (chatOnScreen || myTag.isBlank()) return@LaunchedEffect
         store.inbox(myTag).let { s -> for (i in 0 until s.length()) seenGlobal.add(s.getJSONObject(i).optString("id")) }
-        while (openChat == null) {
+        while (true) { // stopped by the key changing: a chat came on screen
             val items = withContext(Dispatchers.IO) { fetchInboxAll(myTag, identity.optString("device_pub")) }
             for (item in items) {
                 val sealId = item.optString("seal_id")
@@ -1672,12 +1685,6 @@ private fun App(proto: String) {
     /** The open chat is gone: the list shows what changed in it. */
     LaunchedEffect(openChat) { if (openChat == null) listTick++ }
     val chatRows = remember(contacts, listTick) { buildChatRows(store, contacts, groupStore.all()) }
-    var showNewChat by remember { mutableStateOf(false) }
-    /** Picking people: "new" for a new group, else the id of the group they join. */
-    var pickingFor by remember { mutableStateOf<String?>(null) }
-    /** People picked for a new group, while it is being named. */
-    var naming by remember { mutableStateOf<List<Contact>?>(null) }
-    var groupInfo by remember { mutableStateOf<String?>(null) }
 
     // Tell a freshly-added contact they were added: ship a small hello so THEIR device gets a real
     // inbound event → the chat + a notification appear on their side ("X added you").
@@ -2442,6 +2449,8 @@ private fun ConversationScreen(
     var group by remember { mutableStateOf(if (isGroup) groups.get(chat.group) else null) }
     // A "real" conversation is linked to a contact's device key or is a group (vs. the demo threads).
     val real = chat.devicePub.isNotBlank() || isGroup
+    /** A group I have left or was removed from: no message box, no going live to it. */
+    val leftGroup = isGroup && (group == null || group?.gone == true)
     // My own inbox tag: every message sealed TO me lands here, and I poll it to receive.
     val myTag = remember(myDevicePub) {
         if (myDevicePub.isBlank()) ""
@@ -3377,7 +3386,7 @@ private fun ConversationScreen(
                 )
             }
             // Squad live: start one with this friend already picked (LiveScreens.kt)
-            if (real) IconButton(onClick = onGoLive) { Icon(Icons.Filled.Videocam, "Go live", tint = Blue, modifier = Modifier.size(24.dp)) }
+            if (real && !leftGroup) IconButton(onClick = onGoLive) { Icon(Icons.Filled.Videocam, "Go live", tint = Blue, modifier = Modifier.size(24.dp)) }
             if (!isGroup) IconButton(onClick = {}) { Icon(Icons.Filled.Call, "Call", tint = Blue, modifier = Modifier.size(22.dp)) }
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(Hair))
@@ -3414,7 +3423,14 @@ private fun ConversationScreen(
             destroyAt > 0 -> "💥 Destroys in ${relLabel(destroyAt)}"
             else -> null
         }
-        Composer(
+        if (leftGroup) {
+            // Left or removed: no message box, as other messengers do.
+            Text(
+                "You can't send messages to this group because you're no longer a member.",
+                color = Sub, fontSize = 13.sp, textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth().background(Color.White).padding(horizontal = 28.dp, vertical = 18.dp),
+            )
+        } else Composer(
             draft, { draft = it }, timerLabel, { showTimer = true }, { revealAt = 0L; destroyAt = 0L },
             onPlus = { showAttach = true },
             onAttach = { pickMedia.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) },

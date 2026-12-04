@@ -1125,6 +1125,12 @@ struct ContentView: View {
     /// People picked for a new group, while it is being named.
     @State private var naming: [Contact]? = nil
     @State private var groupInfo: String? = nil
+    /// The open chat is what's on screen, and it polls the mailbox itself. Anything drawn in its
+    /// place (group info, picking members, a live's setup) leaves the always-on poll running, or
+    /// a group info page showed members who had already left.
+    private var chatOnScreen: Bool {
+        openChat != nil && liveSetup == nil && !showLiveNow && naming == nil && pickingFor == nil && groupInfo == nil
+    }
 
     private var myIdentityPub: String { identity["identity_pub"] as? String ?? "" }
 
@@ -1337,7 +1343,7 @@ struct ContentView: View {
     /// auto-create the sender as a replyable contact (from the embedded card), store + notify.
     @MainActor private func globalPoll() async {
         let tag = myMailboxTag()
-        guard openChat == nil, !tag.isEmpty else { return }
+        guard !chatOnScreen, !tag.isEmpty else { return }
         for o in Store.inbox(tag) { if let id = o["id"] as? String { seenGlobal.insert(id) } }
         while !Task.isCancelled {
             let deviceSeed = identity["device_seed"] as? String ?? ""
@@ -1561,7 +1567,7 @@ struct ContentView: View {
         .onAppear { requestNotifs(); syncLiveMe() }
         .onChange(of: contacts.map { $0.identityPub }) { syncLiveMe() }
         // run the always-on inbox poll whenever we're NOT inside a conversation
-        .task(id: openChat == nil) { await globalPoll() }
+        .task(id: chatOnScreen) { await globalPoll() }
         // back from a chat: the list shows what changed in it
         .onChange(of: openChat == nil) { _, closed in if closed { listTick += 1 } }
         // Public lives on the relays (anyone's): the "Live now" row and contacts' public lives.
@@ -2256,6 +2262,11 @@ struct ConversationView: View {
     private var isGroup: Bool { !chat.group.isEmpty }
     // A "real" conversation is linked to a contact's device key or is a group (vs. the demo threads).
     private var real: Bool { !chat.devicePub.isEmpty || isGroup }
+    /// A group I have left or was removed from: no message box, no going live to it.
+    private var leftGroup: Bool {
+        guard isGroup, let g = group ?? GroupStore.get(chat.group) else { return isGroup }
+        return g.gone
+    }
     /// Is the other person typing to us? Drives the header line and the "…" bubble at the end of
     /// the chat. nowSecs ticks every second, so both also go away on their own.
     @MainActor private var peerTyping: Bool {
@@ -2301,7 +2312,7 @@ struct ConversationView: View {
                     Image(systemName: fastMode ? "bolt.fill" : "lock.fill").font(.system(size: 19)).foregroundColor(.dvBlue)
                 }
                 // Squad live: start one with this friend already picked (LiveScreens.swift)
-                if real {
+                if real && !leftGroup {
                     Button(action: onGoLive) { Image(systemName: "video.fill").font(.system(size: 19)).foregroundColor(.dvBlue) }
                         .padding(.leading, 4)
                         .accessibilityLabel("Go live")
@@ -2358,7 +2369,15 @@ struct ConversationView: View {
             }
             .background(Color.dvConv)
 
-            composer
+            if leftGroup {
+                // Left or removed: no message box, as other messengers do.
+                Text("You can't send messages to this group because you're no longer a member.")
+                    .font(.system(size: 13)).foregroundColor(.dvSub).multilineTextAlignment(.center)
+                    .padding(.horizontal, 28).padding(.vertical, 18)
+                    .frame(maxWidth: .infinity).background(Color.white)
+            } else {
+                composer
+            }
         }
         .background(Color.dvConv)
         .navigationBarHidden(true)

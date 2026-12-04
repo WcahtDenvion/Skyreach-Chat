@@ -476,7 +476,8 @@ struct GroupInfoView: View {
                     }
                 }
                 .padding(.horizontal, 24).padding(.top, 12)
-                Text(group.gone ? "You're no longer in this group" : "Group · \(group.members.count) members")
+                Text(group.gone ? "You're no longer in this group"
+                     : "Group · \(group.members.count) \(group.members.count == 1 ? "member" : "members")")
                     .font(.system(size: 15)).foregroundColor(.dvSub).padding(.top, 4)
                 if !group.gone {
                     HStack(spacing: 10) {
@@ -485,7 +486,7 @@ struct GroupInfoView: View {
                     }
                     .padding(.vertical, 12)
                 }
-                SectionLabel("\(group.members.count) MEMBERS")
+                SectionLabel("\(group.members.count) \(group.members.count == 1 ? "MEMBER" : "MEMBERS")")
                 VStack(spacing: 0) {
                     if admin && group.members.count < GROUP_MAX_MEMBERS {
                         ActionRow(icon: "person.badge.plus", label: "Add members", onTap: onAddMembers)
