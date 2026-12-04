@@ -725,9 +725,10 @@ internal fun LiveWatchScreen(
     val size by watch.size.collectAsState()
     val chat by watch.chat.collectAsState()
     val over = state == WatchState.ENDED || state == WatchState.REMOVED
-    // Floating and over: it goes away by itself after a moment.
-    LaunchedEffect(over, full) {
-        if (over && !full) {
+    // Over (the live ended, or I was removed): the message shows for a moment, then the screen
+    // closes by itself, full screen or floating. Full screen used to stay on the last picture until ✕.
+    LaunchedEffect(over) {
+        if (over) {
             delay(4000)
             onClose()
         }

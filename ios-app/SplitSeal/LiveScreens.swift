@@ -700,9 +700,10 @@ struct LiveWatchView: View {
             UIApplication.shared.isIdleTimerDisabled = false
             watch.stop()
         }
-        // Floating and over: it goes away by itself after a moment.
-        .task(id: over && !full) {
-            guard over && !full else { return }
+        // Over (the live ended, or I was removed): the message shows for a moment, then the screen
+        // closes by itself, full screen or floating. Full screen used to stay on the last picture until ✕.
+        .task(id: over) {
+            guard over else { return }
             try? await Task.sleep(nanoseconds: 4_000_000_000)
             if !Task.isCancelled { close() }
         }
