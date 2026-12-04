@@ -44,36 +44,65 @@ class LiveService : Service() {
             return START_NOT_STICKY
         }
         ensureChannel(this)
-        val screen = session.sharing
-        val mic = granted(this, Manifest.permission.RECORD_AUDIO)
-        val cam = !screen && granted(this, Manifest.permission.CAMERA)
-        val type = when {
-            Build.VERSION.SDK_INT >= 30 ->
-                (if (screen) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION else 0) or
-                    (if (cam) ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA else 0) or
-                    (if (mic) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0)
-            Build.VERSION.SDK_INT == 29 && screen -> ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            else -> 0
-        }
-        try {
-            ServiceCompat.startForeground(this, NOTE_ID, note(session), type)
-        } catch (e: Exception) {
-            Log.w(TAG, "can't keep the live going in the background: ${e.message}")
-            if (screen) session.onScreenStopped()
+        if (!goForeground(session, withScreen = session.hasScreenGrant())) {
             stopSelf()
             return START_NOT_STICKY
         }
-        // A screen live: the projection the person allowed (first, or to share again), now that the service is running.
-        session.takeScreenGrant()?.let { grant ->
-            val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            val projection = runCatching { mpm.getMediaProjection(Activity.RESULT_OK, grant) }
-                .onFailure { Log.w(TAG, "screen sharing refused: ${it.message}") }.getOrNull()
-            if (projection == null) session.onScreenStopped()
-            else session.startScreen(applicationContext, projection, mic)
-        }
+        running = this
         if (updater == null) updater = Thread({ keepNoteFresh() }, "live-note").apply { start() }
-        Log.i(TAG, "live kept going in the background (${if (screen) "screen" else "camera"}${if (mic) " + microphone" else ""})")
+        useGrant(session)
         return START_NOT_STICKY
+    }
+
+    /**
+     * Foreground with everything this live uses: camera or screen, and the microphone. Android
+     * allows the camera and microphone types only to a service started while the app was on
+     * screen; if that was missed, the screen alone (its permission was just given) rather than nothing.
+     */
+    private fun goForeground(session: LiveSession, withScreen: Boolean): Boolean {
+        val mic = granted(this, Manifest.permission.RECORD_AUDIO)
+        val cam = !session.sharing && granted(this, Manifest.permission.CAMERA)
+        fun types(whileInUse: Boolean) = when {
+            Build.VERSION.SDK_INT >= 30 ->
+                (if (withScreen) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION else 0) or
+                    (if (whileInUse && cam) ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA else 0) or
+                    (if (whileInUse && mic) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0)
+            Build.VERSION.SDK_INT == 29 && withScreen -> ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            else -> 0
+        }
+        val what = (if (withScreen) "screen" else if (cam) "camera" else "live") + (if (mic) " + microphone" else "")
+        try {
+            ServiceCompat.startForeground(this, NOTE_ID, note(session), types(whileInUse = true))
+            Log.i(TAG, "live kept going in the background ($what)")
+            return true
+        } catch (e: Exception) {
+            Log.w(TAG, "can't keep the live going in the background with $what: ${e.message}")
+        }
+        if (!withScreen) return false
+        return try {
+            ServiceCompat.startForeground(this, NOTE_ID, note(session), types(whileInUse = false))
+            Log.w(TAG, "live kept going in the background (screen only: the microphone stays off outside the app)")
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "screen sharing can't run in the background: ${e.message}")
+            false
+        }
+    }
+
+    /** A screen live: the permission just given, used now (first time, or to share again). */
+    private fun useGrant(session: LiveSession) {
+        if (!session.hasScreenGrant()) return
+        if (!goForeground(session, withScreen = true)) {
+            session.takeScreenGrant()
+            session.onScreenStopped()
+            return
+        }
+        val grant = session.takeScreenGrant() ?: return
+        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        val projection = runCatching { mpm.getMediaProjection(Activity.RESULT_OK, grant) }
+            .onFailure { Log.w(TAG, "screen sharing refused: ${it.message}") }.getOrNull()
+        if (projection == null) session.onScreenStopped()
+        else session.startScreen(applicationContext, projection, granted(this, Manifest.permission.RECORD_AUDIO))
     }
 
     /** Watchers and the latest message, on the notification: at most every 2 s, only when it changed. */
@@ -96,7 +125,8 @@ class LiveService : Service() {
     }
 
     private fun noteText(s: LiveSession): String {
-        if (s.screenPaused.value) return "Screen sharing stopped · open Denvion to share again"
+        if (s.screenPaused.value) return if (s.screenShared.value) "Screen sharing stopped · open Denvion to share again"
+        else "Not sharing your screen yet · open Denvion to share it"
         val n = s.watching.value.size
         val watching = if (n == 0) "Nobody watching yet" else "$n watching"
         val last = s.chat.value.lastOrNull { !it.mine && SystemClock.elapsedRealtime() - it.at < 60_000 }
@@ -132,12 +162,29 @@ class LiveService : Service() {
     }
 
     override fun onDestroy() {
+        if (running === this) running = null
         updater?.interrupt()
         updater = null
         super.onDestroy()
     }
 
     companion object {
+        /** The running service (same process): handed a screen permission directly, from the background too. */
+        @Volatile private var running: LiveService? = null
+
+        /**
+         * Screen-sharing permission just given (the app may already be behind the shared app):
+         * the running service takes it. Starting the service again from the background isn't
+         * allowed, and isn't needed: it is already running for this live.
+         */
+        fun useScreenGrant(ctx: Context) {
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                val s = running
+                val session = LiveHost.current.value ?: return@post
+                if (s != null) s.useGrant(session) else start(ctx)
+            }
+        }
+
         private fun granted(ctx: Context, p: String) =
             ContextCompat.checkSelfPermission(ctx, p) == PackageManager.PERMISSION_GRANTED
 

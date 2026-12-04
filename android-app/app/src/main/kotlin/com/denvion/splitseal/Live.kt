@@ -374,25 +374,32 @@ internal class LiveSummary(
 )
 
 /**
- * One live I'm streaming. [screenGrant]: the screen-sharing permission Android gave for a screen
- * live (MediaProjection consent); null for the camera.
+ * One live I'm streaming: the camera, or with [sharing] the phone's screen.
+ *
+ * A screen live starts like a camera one, while the app is on screen (Android lets a service
+ * start the microphone only then), and asks to share the screen after: with "a single app"
+ * Android opens that app straight away, so the app is already in the background when the
+ * permission comes back. Starting there left the live without its service and the microphone
+ * (2026-12-04 20:01).
  */
 internal class LiveSession(
     ctx: Context,
     audience: List<LiveFriend>,
     val title: String,
     val mode: LiveMode = LiveMode.PICK,
-    screenGrant: Intent? = null,
+    val sharing: Boolean = false,
 ) {
-    /** A screen live (not the camera). */
-    val sharing = screenGrant != null
     /** Android's screen-sharing permission, waiting for LiveService to use it (once: it can't be used twice). */
-    @Volatile private var grant: Intent? = screenGrant
+    @Volatile private var grant: Intent? = null
+    /** The screen-sharing question has been asked for this live (the screen asks once by itself). */
+    @Volatile var screenAsked = false
     /**
-     * Screen sharing stopped while the live goes on (the shared app closed, Android stopped it,
-     * or it couldn't start): viewers keep the last picture and my voice until I share again.
+     * A screen live not sharing right now: not yet allowed, or stopped while the live goes on (the
+     * shared app closed, Android stopped it). Viewers keep the last picture and my voice meanwhile.
      */
-    val screenPaused = MutableStateFlow(false)
+    val screenPaused = MutableStateFlow(sharing)
+    /** The screen has been shared at some point in this live. */
+    val screenShared = MutableStateFlow(false)
 
     val stream: String
     private val token: String
@@ -477,10 +484,12 @@ internal class LiveSession(
     /** For LiveService: the screen-sharing permission to use now, once. */
     fun takeScreenGrant(): Intent? = synchronized(this) { grant.also { grant = null } }
 
-    /** Share the screen again into this same live, with a new permission from Android. */
-    fun shareAgain(newGrant: Intent) {
+    fun hasScreenGrant() = grant != null
+
+    /** Share the screen into this live (first time or again), with the permission Android just gave. */
+    fun shareScreen(newGrant: Intent) {
         grant = newGrant
-        LiveService.start(app)
+        LiveService.useScreenGrant(app)
     }
 
     /** The service has the screen: mirror it into the encoder, with the phone's sound under my voice. */
@@ -497,6 +506,7 @@ internal class LiveSession(
         }
         screen = cap
         screenPaused.value = false
+        screenShared.value = true
         if (micOk) encoder.startAudio(projection)
         encoder.requestKeyFrame()
         return true

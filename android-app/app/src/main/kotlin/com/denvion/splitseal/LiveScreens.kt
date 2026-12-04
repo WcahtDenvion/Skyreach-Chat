@@ -1,7 +1,7 @@
 package com.denvion.splitseal
 
 import android.Manifest
-import android.content.Intent
+import android.util.Log
 import android.content.pm.PackageManager
 import android.graphics.SurfaceTexture
 import android.os.SystemClock
@@ -234,9 +234,8 @@ internal fun LiveSetupScreen(
     friends: List<LiveFriend>,
     preselected: Set<String>,
     onCancel: () -> Unit,
-    onStart: (List<LiveFriend>, String, LiveMode, Intent?) -> Unit,
+    onStart: (List<LiveFriend>, String, LiveMode, Boolean) -> Unit,
 ) {
-    val ctx = LocalContext.current
     var showBanned by remember { mutableStateOf(false) }
     val bans by LiveBans.list.collectAsState()
     // Banned people aren't offered: unban them first (the Banned row below).
@@ -246,14 +245,6 @@ internal fun LiveSetupScreen(
     // Never public unless chosen: a live starts as friends you pick.
     var mode by remember { mutableStateOf(LiveMode.PICK) }
     var screen by remember { mutableStateOf(false) }
-    var refused by remember { mutableStateOf(false) }
-    var pending by remember { mutableStateOf<Triple<List<LiveFriend>, String, LiveMode>?>(null) }
-    val askScreen = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
-        val go = pending
-        pending = null
-        if (res.resultCode == android.app.Activity.RESULT_OK && res.data != null && go != null) onStart(go.first, go.second, go.third, res.data)
-        else refused = true
-    }
     // The banned list over this screen: what was typed and picked here stays.
     if (showBanned) {
         BannedScreen { showBanned = false }
@@ -280,13 +271,12 @@ internal fun LiveSetupScreen(
             Text("WHAT TO SHOW", color = LiveSub, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                SourceChip("Camera", Icons.Filled.Videocam, !screen, Modifier.weight(1f)) { screen = false; refused = false }
-                SourceChip("My screen", Icons.AutoMirrored.Filled.ScreenShare, screen, Modifier.weight(1f)) { screen = true; refused = false }
+                SourceChip("Camera", Icons.Filled.Videocam, !screen, Modifier.weight(1f)) { screen = false }
+                SourceChip("My screen", Icons.AutoMirrored.Filled.ScreenShare, screen, Modifier.weight(1f)) { screen = true }
             }
             if (screen) Text(
-                if (refused) "Screen sharing wasn't allowed. Tap Go live to ask again."
-                else "A game or any app" + (if (canCapturePhoneSound) ", with its sound" else "") + ". Your viewers see everything on your screen, notifications too.",
-                color = if (refused) LiveRed else LiveSub, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp),
+                "A game or any app" + (if (canCapturePhoneSound) ", with its sound" else "") + ". Your viewers see everything you share, notifications too.",
+                color = LiveSub, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp),
             )
             Spacer(Modifier.height(18.dp))
             Text("WHO CAN WATCH", color = LiveSub, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
@@ -361,16 +351,7 @@ internal fun LiveSetupScreen(
                 },
                 color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center,
                 modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(if (ready) LiveRed else LiveSub)
-                    .clickable(enabled = ready && pending == null) {
-                        if (!screen) onStart(squad, title.trim(), mode, null)
-                        else {
-                            // Android's own "start recording or casting?" (on newer phones: one app or the whole screen)
-                            pending = Triple(squad, title.trim(), mode)
-                            refused = false
-                            val mpm = ctx.getSystemService(android.content.Context.MEDIA_PROJECTION_SERVICE) as android.media.projection.MediaProjectionManager
-                            runCatching { askScreen.launch(mpm.createScreenCaptureIntent()) }.onFailure { pending = null; refused = true }
-                        }
-                    }
+                    .clickable(enabled = ready) { onStart(squad, title.trim(), mode, screen) }
                     .padding(vertical = 14.dp),
             )
         }
@@ -565,9 +546,15 @@ internal fun LiveHostScreen(
     val scope = rememberCoroutineScope()
     val sharing = session.sharing
     val paused by session.screenPaused.collectAsState()
-    // Sharing stopped (the shared app closed, say): Android's permission again, into this same live.
+    val shared by session.screenShared.collectAsState()
+    // Android's "share your screen?" (one app or the whole screen): into this live, first time or again.
     val askScreen = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
-        if (res.resultCode == android.app.Activity.RESULT_OK && res.data != null) session.shareAgain(res.data!!)
+        if (res.resultCode == android.app.Activity.RESULT_OK && res.data != null) session.shareScreen(res.data!!)
+        else Log.i("Live", "screen sharing not allowed")
+    }
+    fun askToShare() {
+        val mpm = ctx.getSystemService(android.content.Context.MEDIA_PROJECTION_SERVICE) as android.media.projection.MediaProjectionManager
+        runCatching { askScreen.launch(mpm.createScreenCaptureIntent()) }
     }
     fun granted(p: String) = ContextCompat.checkSelfPermission(ctx, p) == PackageManager.PERMISSION_GRANTED
     var cameraOk by remember { mutableStateOf(granted(Manifest.permission.CAMERA)) }
@@ -604,8 +591,14 @@ internal fun LiveHostScreen(
         onDispose { view.keepScreenOn = false }
     }
     // Once only (begin is): a screen drawn again after the phone turns doesn't start a second live.
+    // A screen live begins here too, on screen, and asks to share the screen after (once by itself).
     LaunchedEffect(asked, cameraOk, micOk) {
-        if (asked) session.begin(micOk, cameraOk)
+        if (!asked) return@LaunchedEffect
+        session.begin(micOk, cameraOk)
+        if (sharing && !session.screenAsked) {
+            session.screenAsked = true
+            askToShare()
+        }
     }
     LaunchedEffect(Unit) {
         while (true) {
@@ -654,27 +647,35 @@ internal fun LiveHostScreen(
                     Icon(Icons.AutoMirrored.Filled.ScreenShare, null, tint = if (paused) Color(0xFFFFC857) else Color.White, modifier = Modifier.size(56.dp))
                     Spacer(Modifier.height(14.dp))
                     Text(
-                        if (paused) "Screen sharing stopped" else "You're sharing your screen",
+                        when {
+                            !paused -> "You're sharing your screen"
+                            shared -> "Screen sharing stopped"
+                            else -> "Share your screen"
+                        },
                         color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.SemiBold,
                     )
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        if (paused) "The app you shared closed, or Android stopped sharing. You're still live: " +
-                            "viewers see the last picture and hear you until you share again."
-                        else "Open the game or app you want to show. Everything you share goes out, " +
-                            "notifications too. Your live keeps going when you leave Denvion.",
+                        when {
+                            !paused -> "Open the game or app you want to show. Everything you share goes out, " +
+                                "notifications too. Your live keeps going when you leave Denvion."
+                            shared -> "The app you shared closed, or Android stopped sharing. You're still live: " +
+                                "viewers see the last picture and hear you until you share again."
+                            else -> "Android asks whether to share one app or the whole screen. " +
+                                "Nothing from your screen goes out until you allow it."
+                        },
                         color = Color(0xCCFFFFFF), fontSize = 14.sp, textAlign = TextAlign.Center,
                     )
                     Spacer(Modifier.height(18.dp))
                     Text(
-                        if (paused) "Share my screen again" else "Go to my game", color = LiveInk, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+                        when {
+                            !paused -> "Go to my game"
+                            shared -> "Share my screen again"
+                            else -> "Share my screen"
+                        },
+                        color = LiveInk, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
                         modifier = Modifier.clip(RoundedCornerShape(20.dp)).background(Color.White)
-                            .clickable {
-                                if (paused) {
-                                    val mpm = ctx.getSystemService(android.content.Context.MEDIA_PROJECTION_SERVICE) as android.media.projection.MediaProjectionManager
-                                    runCatching { askScreen.launch(mpm.createScreenCaptureIntent()) }
-                                } else (ctx as? android.app.Activity)?.moveTaskToBack(true)
-                            }
+                            .clickable { if (paused) askToShare() else (ctx as? android.app.Activity)?.moveTaskToBack(true) }
                             .padding(horizontal = 20.dp, vertical = 10.dp),
                     )
                 } else Icon(Icons.AutoMirrored.Filled.ScreenShare, null, tint = Color.White, modifier = Modifier.align(Alignment.Center).size(30.dp))

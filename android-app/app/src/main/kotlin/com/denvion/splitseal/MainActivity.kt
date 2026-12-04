@@ -1437,11 +1437,11 @@ private fun App(proto: String) {
                     friends = LiveMe.friends,
                     preselected = setup,
                     onCancel = { liveSetup = null },
-                ) { squad, title, mode, screenGrant ->
+                ) { squad, title, mode, screen ->
                     liveSetup = null
                     watchingLive = null
                     liveFull = true
-                    LiveHost.current.value = LiveSession(ctx, squad, title, mode, screenGrant)
+                    LiveHost.current.value = LiveSession(ctx, squad, title, mode, sharing = screen)
                 }
                 showLiveNow -> LiveNowScreen(onWatch = startWatching, onClose = { showLiveNow = false })
                 chat != null -> ConversationScreen(
