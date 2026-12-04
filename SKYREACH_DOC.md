@@ -459,6 +459,16 @@ phone everything, even if the "created the group" message is still on its way.
   30 s 1080p video from a member (about 36 s from Send to shown); remove, add back and leave on
   both sides; a file from the admin. iOS not compiled yet.
 
+### A folder in every chat (2026-12-05; Android 3b484bb tested, iOS not compiled)
+
+- A folder button in each chat's header (one-to-one and groups) opens "Media and files" with two
+  tabs. Media: photos and videos in a 3-column grid by month; a photo opens full screen (who sent
+  it, when, Open / share), a video plays. Files: documents with size, sender and date; a tap
+  opens them (Android: the phone's viewer; iOS: the share sheet).
+- Read from the chat's own stored messages (`media` path in `thread_<key>`): only what is still
+  on the phone, nothing fetched, self-destructed items gone. Code: ChatFiles.kt / ChatFiles.swift.
+- The demo chats (Maya, Ethan...) and the sample conversation were removed the same day.
+
 ### Configurable backend in the app
 Both apps default their server host to **N6** (`51.79.176.134`) — nothing to set up to use the
 live backend. To point elsewhere (e.g. `10.0.2.2` for services on the emulator's own machine,
