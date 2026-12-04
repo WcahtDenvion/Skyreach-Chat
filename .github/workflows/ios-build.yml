@@ -1,0 +1,58 @@
+# Compiles the iPhone app on a Mac (GitHub's macOS machines, free for public repos), so Swift
+# errors show up here before anyone builds it in Xcode. Simulator build, no signing: it proves
+# the Rust core and every Swift file compile and link. Errors: open the run, step "Build app".
+name: iOS build
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "ios-app/**"
+      - "seal-ffi/**"
+      - "seal-core/**"
+      - "seal-crypto/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/ios-build.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ios-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ios
+
+      - name: XcodeGen
+        run: |
+          brew install xcodegen
+          cd ios-app && xcodegen generate
+
+      - name: Build app (simulator)
+        run: |
+          set -o pipefail
+          xcodebuild -version
+          xcodebuild -project ios-app/SplitSeal.xcodeproj -target SplitSeal -configuration Debug \
+            -sdk iphonesimulator CODE_SIGNING_ALLOWED=NO -quiet build 2>&1 | tee build.log
+        # -quiet: only warnings and errors are printed
+
+      - name: Errors, if any
+        if: failure()
+        run: grep -E "error:" build.log | sort -u | head -100 || true
+
+      - name: Keep the log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-build-log
+          path: build.log
+          if-no-files-found: ignore
