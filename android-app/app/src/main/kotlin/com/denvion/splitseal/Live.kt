@@ -355,6 +355,8 @@ internal class LiveSession(ctx: Context, audience: List<LiveFriend>, val title: 
     private var partReady = -1
     /** One thread per relay, so each relay's piece list grows strictly in order. */
     private val listWriters = ConcurrentHashMap<String, java.util.concurrent.ExecutorService>()
+    /** Segment uploads: a stuck one keeps its thread until it times out while the next relay takes over. */
+    private val putPool = Executors.newCachedThreadPool()
 
     val encoder = LiveEncoder { seg -> enqueue(seg) }
 
@@ -502,7 +504,14 @@ internal class LiveSession(ctx: Context, audience: List<LiveFriend>, val title: 
                 val bytes = outF.readBytes()
                 val t0 = SystemClock.elapsedRealtime()
                 val relays = Pieces.relays()
-                val home = relays.firstOrNull { putBlob(it, name, bytes) }
+                val seg = n
+                // Nearest relay first; a stuck one hands the piece to the next after LIVE_HEDGE_MS
+                // instead of holding the live for its whole timeout (LiveUpload.kt).
+                val home = storeOnFirstRelay(relays, putPool, note = { Log.w(TAG, "segment $seg: $it") }) {
+                    putBlob(it, name, bytes)
+                }
+                val took = SystemClock.elapsedRealtime() - t0
+                if (home != null && took > LIVE_HEDGE_MS) Log.w(TAG, "segment $seg stored on $home after $took ms")
                 if (home == null) {
                     // Not stored anywhere: skip it without breaking the chain (n and prev stay).
                     Log.w(TAG, "segment $n: no relay took it")
@@ -512,10 +521,11 @@ internal class LiveSession(ctx: Context, audience: List<LiveFriend>, val title: 
                 }
                 error.value = null
                 val add = JSONObject().put("token", token).put("add", JSONArray().put(name)).toString()
-                // The nearest relay's list first (most viewers read there), the rest in order behind it.
-                httpPost("$home/pending/$partId", add)
-                for (other in relays) if (other != home) {
-                    listWriters.getOrPut(other) { Executors.newSingleThreadExecutor() }.execute { httpPost("$other/pending/$partId", add) }
+                // The home relay's list first (most viewers read there), the rest behind it. Each
+                // relay has one writer, so its list grows in order, and a slow list update waits
+                // in that writer instead of holding the next segment.
+                for (relay in listOf(home) + relays.filter { it != home }) {
+                    listWriters.getOrPut(relay) { Executors.newSingleThreadExecutor() }.execute { httpPost("$relay/pending/$partId", add) }
                 }
                 if (n % 20 == 0L) Log.i(TAG, "segment $n (${bytes.size / 1000} KB, epoch $ep) out in ${SystemClock.elapsedRealtime() - t0} ms")
                 prev = name
@@ -624,6 +634,10 @@ internal class LiveSession(ctx: Context, audience: List<LiveFriend>, val title: 
         encoder.stop()
         running.set(false)
         runCatching { uploader.join(4000) }
+        // The last pieces' list updates go out before "done", so no viewer stops reading short.
+        listWriters.values.forEach { it.shutdown() }
+        listWriters.values.forEach { runCatching { it.awaitTermination(4, TimeUnit.SECONDS) } }
+        putPool.shutdown()
         val parts = if (n == 0L) 0 else ((n - 1) / LIVE_PART_SEGMENTS).toInt() + 1
         val seconds = (System.currentTimeMillis() - startedAt) / 1000
         val lastPart = (parts - 1).coerceAtLeast(0)
@@ -646,7 +660,6 @@ internal class LiveSession(ctx: Context, audience: List<LiveFriend>, val title: 
             for (p in made.sorted()) for (r in Server.relays) httpPost("$r/pending/${liveIds(stream, p).getString("part_id")}", cancel)
             Log.i(TAG, "live ${stream.take(12)}: ${made.size} piece list(s) wiped")
         }, "live-wipe").start()
-        listWriters.values.forEach { it.shutdown() }
         Log.i(TAG, "live ${stream.take(12)} ended after ${seconds}s, $n segments, fingerprint ${prev.take(16)}")
         return LiveSummary(seconds, n, prev, summaryTo)
     }

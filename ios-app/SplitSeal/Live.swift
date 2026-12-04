@@ -141,6 +141,63 @@ private func putBlob(_ relay: String, _ name: String, _ bytes: Data) -> Bool {
     return (200..<300).contains(code)
 }
 
+/// How long the nearest relay gets to store a live segment before the next relay gets it too.
+private let LIVE_HEDGE_MS = 1200
+
+/// Store one live segment on the first relay that takes it (its "home"), nearest first.
+///
+/// If the nearest relay hasn't answered within `hedgeMs` (a dead kept-alive connection, a lost
+/// packet, a busy relay), the next relay gets the same piece at the same time, and whichever stores
+/// it first is home. The slow upload is left to finish or time out on its own. A relay that fails
+/// outright hands over at once.
+///
+/// Before this, a stuck upload waited out its own timeout before the next relay was tried, and that
+/// held the whole live: on 2026-12-04 one stuck piece stopped a live for 13 s and the 28 segments
+/// queued behind it were dropped for every viewer.
+///
+/// Storing a piece on two relays is harmless: a relay answers "exists" to a piece it has, and the
+/// relays copy pieces to each other anyway. Same logic as Android's LiveUpload.kt.
+private func storeOnFirstRelay(_ relays: [String], hedgeMs: Int = LIVE_HEDGE_MS,
+                               note: (String) -> Void = { _ in },
+                               put: @escaping (String) -> Bool) -> String? {
+    if relays.isEmpty { return nil }
+    let answers = LiveBox<[(String, Bool)]>([])
+    let answersLock = NSLock()
+    let answered = DispatchSemaphore(value: 0)
+    let t0 = Date()
+    func ms() -> Int { Int(Date().timeIntervalSince(t0) * 1000) }
+    var next = 0
+    var inFlight = 0
+    func send() {
+        let r = relays[next]
+        next += 1
+        inFlight += 1
+        DispatchQueue.global(qos: .userInitiated).async {
+            let ok = put(r)
+            answersLock.withLock { answers.v.append((r, ok)) }
+            answered.signal()
+        }
+    }
+    send()
+    while inFlight > 0 {
+        // While another relay is left, wait only hedgeMs for an answer; after that, for any answer.
+        let deadline: DispatchTime = next < relays.count ? .now() + .milliseconds(hedgeMs) : .distantFuture
+        if answered.wait(timeout: deadline) == .timedOut {
+            note("\(relays[next - 1]) hasn't answered in \(ms()) ms: sending to \(relays[next]) too")
+            send()
+            continue
+        }
+        inFlight -= 1
+        let (r, ok) = answersLock.withLock { answers.v.removeFirst() }
+        if ok { return r }
+        if next < relays.count {
+            note("\(r) didn't take it (\(ms()) ms): trying \(relays[next])")
+            send()
+        }
+    }
+    return nil
+}
+
 private func getBlob(_ relay: String, _ name: String) -> Data? {
     let (code, data) = liveRequest("\(relay)/blob/\(name)", timeout: 8)
     return code == 200 ? data : nil
@@ -669,19 +726,26 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
             }
             let t0 = Date()
             let rs = relays()
-            guard let home = rs.first(where: { putBlob($0, name, bytes) }) else {
+            let seg = cur.n
+            // Nearest relay first; a stuck one hands the piece to the next after LIVE_HEDGE_MS
+            // instead of holding the live for its whole timeout.
+            guard let home = storeOnFirstRelay(rs, note: { print("Live: segment \(seg): \($0)") },
+                                               put: { putBlob($0, name, bytes) }) else {
                 // Not stored anywhere: skip it without breaking the chain (n and prev stay).
                 print("Live: segment \(cur.n): no relay took it")
                 setError("Connection problem: some video didn't go out")
                 encoder.requestKeyFrame()
                 continue
             }
+            let took = Int(Date().timeIntervalSince(t0) * 1000)
+            if took > LIVE_HEDGE_MS { print("Live: segment \(seg) stored on \(home) after \(took) ms") }
             setError(nil)
             guard let add = lvString(["token": token, "add": [name]] as [String: Any]) else { continue }
-            // The nearest relay's list first (most viewers read there), the rest in order behind it.
-            postJSON("\(home)/pending/\(partId)", add)
-            for other in rs where other != home {
-                writer(other).async { postJSON("\(other)/pending/\(partId)", add) }
+            // The home relay's list first (most viewers read there), the rest behind it. Each relay
+            // has one writer, so its list grows in order, and a slow list update waits in that
+            // writer instead of holding the next segment.
+            for relay in [home] + rs.filter({ $0 != home }) {
+                writer(relay).async { postJSON("\(relay)/pending/\(partId)", add) }
             }
             if cur.n % 20 == 0 {
                 print("Live: segment \(cur.n) (\(bytes.count / 1000) KB, epoch \(cur.ep)) out in \(Int(Date().timeIntervalSince(t0) * 1000)) ms")
@@ -805,6 +869,13 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
         lock.withLock { running = false }
         queueSignal.signal()
         _ = uploaderDone.wait(timeout: .now() + 4)
+        // The last pieces' list updates go out before "done", so no viewer stops reading short.
+        let drained = DispatchGroup()
+        for q in lock.withLock({ Array(listWriters.values) }) {
+            drained.enter()
+            q.async { drained.leave() }
+        }
+        _ = drained.wait(timeout: .now() + 4)
         let s = lock.withLock { (n: n, prev: prev, ep: epoch, squad: audienceNow.filter { !$0.devicePub.isEmpty }, watched: everWatched) }
         let parts = s.n == 0 ? 0 : Int((s.n - 1) / Int64(LIVE_PART_SEGMENTS)) + 1
         let seconds = Int64(Date().timeIntervalSince(startedAt))
