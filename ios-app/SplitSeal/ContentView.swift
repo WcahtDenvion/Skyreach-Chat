@@ -136,10 +136,48 @@ enum Store {
         guard let s = d.string(forKey: "contacts"), let data = s.data(using: .utf8) else { return [] }
         return ((try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]]) ?? []
     }
+    /// Save a contact. Someone already saved (same identity_pub) is updated in place, never added
+    /// twice: one iPhone saved as both "ios" and "Tef" crashed Go live on Android (two squad chips
+    /// with one key). Same as Android.
     static func addContact(_ json: String) {
         guard let data = json.data(using: .utf8),
               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
-        var a = contacts(); a.append(obj)
+        var a = contacts()
+        let idp = obj["identity_pub"] as? String ?? ""
+        if !idp.isEmpty, let i = a.firstIndex(where: { ($0["identity_pub"] as? String) == idp }) {
+            a[i] = mergedContact(a[i], obj)
+        } else {
+            a.append(obj)
+        }
+        saveContacts(a)
+    }
+    /// The later save's fields win; a blank one doesn't wipe what we had (e.g. the phone).
+    private static func mergedContact(_ old: [String: Any], _ new: [String: Any]) -> [String: Any] {
+        var out = old
+        for (k, v) in new {
+            if let s = v as? String, s.isEmpty { continue }
+            out[k] = v
+        }
+        return out
+    }
+    /// Merge people saved twice (same identity_pub), possible before addContact checked: one entry
+    /// each, where the first one was, with the later save's fields. Saved back only if any were.
+    static func mergeDuplicateContacts() {
+        let a = contacts()
+        var out: [[String: Any]] = []
+        var at: [String: Int] = [:]
+        for o in a {
+            let idp = o["identity_pub"] as? String ?? ""
+            if !idp.isEmpty, let i = at[idp] {
+                out[i] = mergedContact(out[i], o)
+                continue
+            }
+            if !idp.isEmpty { at[idp] = out.count }
+            out.append(o)
+        }
+        if out.count != a.count { saveContacts(out) }
+    }
+    private static func saveContacts(_ a: [[String: Any]]) {
         if let out = try? JSONSerialization.data(withJSONObject: a), let s = String(data: out, encoding: .utf8) {
             d.set(s, forKey: "contacts")
         }
@@ -264,7 +302,8 @@ func tryParseCard(_ code: String) -> [String: Any]? {
 }
 
 func loadContacts() -> [Contact] {
-    Store.contacts().map {
+    Store.mergeDuplicateContacts()
+    return Store.contacts().map {
         Contact(name: $0["name"] as? String ?? "", address: $0["address"] as? String ?? "",
                 devicePub: $0["device_pub"] as? String ?? "", identityPub: $0["identity_pub"] as? String ?? "",
                 phone: $0["phone"] as? String ?? "")
@@ -952,7 +991,9 @@ struct ContentView: View {
     private func syncLiveMe() {
         let id = identity
         let tag = myMailboxTag()
-        let friends = contacts.filter { !$0.devicePub.isEmpty && !$0.identityPub.isEmpty }
+        // Once per person: the live screens key everything by identity.
+        var seen = Set<String>()
+        let friends = contacts.filter { !$0.devicePub.isEmpty && !$0.identityPub.isEmpty && seen.insert($0.identityPub).inserted }
             .map { LiveFriend(name: $0.name, identityPub: $0.identityPub, devicePub: $0.devicePub) }
         LiveMe.update { me in
             me.identitySeed = id["identity_seed"] as? String ?? ""

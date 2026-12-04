@@ -258,8 +258,42 @@ private class Store(ctx: Context) {
     fun identity(): JSONObject? = p.getString("identity", null)?.let { JSONObject(it) }
     fun saveIdentity(j: JSONObject) = p.edit().putString("identity", j.toString()).apply()
     fun contacts(): JSONArray = p.getString("contacts", null)?.let { JSONArray(it) } ?: JSONArray()
+    /** Save a contact. Someone already saved (same identity_pub) is updated in place, never added
+     *  twice: one iPhone saved as both "ios" and "Tef" crashed Go live (two squad chips with one key). */
     fun addContact(c: JSONObject) {
-        val a = contacts(); a.put(c); p.edit().putString("contacts", a.toString()).apply()
+        val a = contacts()
+        val idp = c.optString("identity_pub")
+        val same = if (idp.isBlank()) null else (0 until a.length()).map { a.getJSONObject(it) }.firstOrNull { it.optString("identity_pub") == idp }
+        if (same != null) mergeContact(same, c) else a.put(c)
+        p.edit().putString("contacts", a.toString()).apply()
+    }
+    /** The later save's fields win; a blank one doesn't wipe what we had (e.g. the phone). */
+    private fun mergeContact(into: JSONObject, from: JSONObject) {
+        val keys = from.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val v = from.optString(k)
+            if (v.isNotBlank()) into.put(k, v)
+        }
+    }
+    /** Merge people saved twice (same identity_pub), possible before addContact checked: one entry
+     *  each, where the first one was, with the later save's fields. Saved back only if any were. */
+    fun mergeDuplicateContacts() {
+        val a = contacts()
+        val out = JSONArray()
+        val first = HashMap<String, JSONObject>()
+        for (i in 0 until a.length()) {
+            val o = a.getJSONObject(i)
+            val idp = o.optString("identity_pub")
+            val seen = if (idp.isBlank()) null else first[idp]
+            if (seen != null) {
+                mergeContact(seen, o)
+                continue
+            }
+            if (idp.isNotBlank()) first[idp] = o
+            out.put(o)
+        }
+        if (out.length() != a.length()) p.edit().putString("contacts", out.toString()).apply()
     }
     /** Add a contact parsed from a card (from an inbound message) unless one with the same
      *  identity_pub already exists. Returns true if it was newly added. */
@@ -434,6 +468,7 @@ private fun tryParseCard(code: String): JSONObject? {
 }
 
 private fun loadContacts(store: Store): List<Contact> {
+    store.mergeDuplicateContacts()
     val a = store.contacts()
     return (0 until a.length()).map {
         val o = a.getJSONObject(it)
@@ -1169,7 +1204,9 @@ private fun App(proto: String) {
         LiveMe.tag = myTag
     }
     LaunchedEffect(contacts) {
+        // Once per person: the live screens key everything by identity.
         LiveMe.friends = contacts.filter { it.devicePub.isNotBlank() && it.identityPub.isNotBlank() }
+            .distinctBy { it.identityPub }
             .map { LiveFriend(it.name, it.identityPub, it.devicePub) }
     }
     /** Picking the squad for a new live (identity pubs ticked to start with), or null. */
