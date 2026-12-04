@@ -20,15 +20,19 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -38,14 +42,18 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cameraswitch
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
+import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Verified
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.Warning
@@ -59,31 +67,45 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import java.util.concurrent.Executors
+import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.util.concurrent.Executors
 
 private val LiveRed = Color(0xFFE0403A)
 private val LiveInk = Color(0xFF101720)
@@ -198,9 +220,111 @@ internal fun LiveSetupScreen(
     }
 }
 
-/** Streaming: camera, who's watching (with Remove), flip, mute, end. */
+/** The chat over the video: the last few messages, newest at the bottom. */
 @Composable
-internal fun LiveHostScreen(session: LiveSession, onEnded: (LiveSummary) -> Unit) {
+private fun LiveChatList(items: List<LiveChat>, modifier: Modifier = Modifier, onTap: ((LiveChat) -> Unit)? = null) {
+    Column(modifier.fillMaxWidth(0.82f).padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        for (m in items.takeLast(6)) key(m.id) {
+            Row(
+                Modifier.clip(RoundedCornerShape(12.dp)).background(Scrim)
+                    .clickable(enabled = onTap != null && !m.mine) { onTap?.invoke(m) }
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    buildAnnotatedString {
+                        withStyle(SpanStyle(fontWeight = FontWeight.Bold, color = if (m.host) Color(0xFFFFC857) else Color(0xFF9AD0FF))) { append(m.name) }
+                        append("  ")
+                        append(m.text)
+                    },
+                    color = if (m.state == LiveChat.SENDING) Color(0xB3FFFFFF) else Color.White, fontSize = 14.sp,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (m.state == LiveChat.FAILED) {
+                    Spacer(Modifier.width(6.dp))
+                    Text("not sent", color = Color(0xFFFFB4A9), fontSize = 11.sp)
+                }
+            }
+        }
+    }
+}
+
+/** "Say something…" with Send. [onSend] returns null, or why the message can't go. */
+@Composable
+private fun LiveChatInput(enabled: Boolean, onSend: (String) -> String?, modifier: Modifier = Modifier) {
+    var text by remember { mutableStateOf("") }
+    var problem by remember { mutableStateOf<String?>(null) }
+    fun send() {
+        val t = text.trim()
+        if (t.isEmpty() || !enabled) return
+        problem = onSend(t)
+        if (problem == null) text = ""
+    }
+    Row(
+        modifier.clip(RoundedCornerShape(22.dp)).background(Scrim).padding(start = 14.dp, end = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.weight(1f).padding(vertical = 11.dp)) {
+            if (text.isEmpty()) Text(
+                problem ?: "Say something…", fontSize = 15.sp,
+                color = if (problem != null) Color(0xFFFFB4A9) else Color(0xB3FFFFFF),
+            )
+            BasicTextField(
+                text, { text = it.take(LiveChat.MAX_CHARS); problem = null },
+                enabled = enabled, singleLine = true,
+                textStyle = TextStyle(color = Color.White, fontSize = 15.sp),
+                cursorBrush = SolidColor(Color.White),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                keyboardActions = KeyboardActions(onSend = { send() }),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        IconButton(onClick = { send() }, enabled = enabled && text.isNotBlank()) {
+            Icon(Icons.Filled.Send, "Send", tint = if (enabled && text.isNotBlank()) Color.White else Color(0x66FFFFFF), modifier = Modifier.size(22.dp))
+        }
+    }
+}
+
+/** Where the floating window sits (dragged from the bottom-right corner) and how it reacts. */
+@Composable
+private fun Modifier.floating(width: Dp, height: Dp, onTap: () -> Unit): Modifier {
+    var drag by remember { mutableStateOf(Offset.Zero) }
+    val tap by rememberUpdatedState(onTap)
+    val conf = LocalConfiguration.current
+    val density = LocalDensity.current
+    val maxX = with(density) { (conf.screenWidthDp.dp - width - 24.dp).toPx() }.coerceAtLeast(0f)
+    val maxY = with(density) { (conf.screenHeightDp.dp - height - 170.dp).toPx() }.coerceAtLeast(0f)
+    return this
+        .padding(end = 12.dp, bottom = 110.dp)
+        .offset { IntOffset(drag.x.roundToInt(), drag.y.roundToInt()) }
+        .size(width, height)
+        .clip(RoundedCornerShape(14.dp))
+        .background(Color.Black)
+        .pointerInput(Unit) {
+            detectDragGestures { change, amount ->
+                change.consume()
+                drag = Offset((drag.x + amount.x).coerceIn(-maxX, 0f), (drag.y + amount.y).coerceIn(-maxY, 0f))
+            }
+        }
+        .pointerInput(Unit) { detectTapGestures(onTap = { tap() }) }
+}
+
+/** Full screen: blocks the app underneath. Floating: lets every touch through but its own. */
+private fun Modifier.liveLayer(full: Boolean): Modifier =
+    if (full) fillMaxSize().background(Color.Black).pointerInput(Unit) { detectTapGestures { } } else fillMaxSize()
+
+/**
+ * Streaming: camera, chat, who's watching (with Remove), flip, mute, end. [full] false shrinks it
+ * to a floating window over the app (the live keeps going): back or the arrow does that.
+ */
+@Composable
+internal fun LiveHostScreen(
+    session: LiveSession,
+    full: Boolean,
+    onMinimize: () -> Unit,
+    onExpand: () -> Unit,
+    onEnded: (LiveSummary) -> Unit,
+) {
     val ctx = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val view = LocalView.current
@@ -233,6 +357,7 @@ internal fun LiveHostScreen(session: LiveSession, onEnded: (LiveSummary) -> Unit
     val watching by session.watching.collectAsState()
     val audience by session.audience.collectAsState()
     val error by session.error.collectAsState()
+    val chat by session.chat.collectAsState()
 
     DisposableEffect(Unit) {
         view.keepScreenOn = true
@@ -245,13 +370,18 @@ internal fun LiveHostScreen(session: LiveSession, onEnded: (LiveSummary) -> Unit
         started = true
     }
     LaunchedEffect(Unit) {
+        var lastPrune = 0L
         while (true) {
             elapsed = (SystemClock.elapsedRealtime() - startedAt) / 1000
-            // Who's watching: their notes arrive with my mailbox reads (InboxSync), every 2 s here.
+            // Chat and who's watching both arrive as notes with my mailbox reads (InboxSync):
+            // twice a second here, so a message is on screen (and in the stream) within ~0.5 s.
             withContext(Dispatchers.IO) { runCatching { InboxSync.fetch(LiveMe.tag, LiveMe.devicePub) } }
             val now = SystemClock.elapsedRealtime()
-            session.watching.value = session.watching.value.filterValues { now - it < 15_000 }
-            delay(2000)
+            if (now - lastPrune > 2000) {
+                lastPrune = now
+                session.watching.value = session.watching.value.filterValues { now - it < 15_000 }
+            }
+            delay(500)
         }
     }
 
@@ -305,72 +435,101 @@ internal fun LiveHostScreen(session: LiveSession, onEnded: (LiveSummary) -> Unit
             onEnded(summary)
         }
     }
-    BackHandler { confirmEnd = true }
+    // Back shrinks the live to its floating window. Keyed on `full` so it registers again (and
+    // so comes first) whenever the live is opened back up over whatever screen is underneath.
+    key(full) { BackHandler(enabled = full) { onMinimize() } }
 
-    Box(Modifier.fillMaxSize().background(Color.Black)) {
-        if (cameraOk && cameras != 0) AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
-        else Text(
-            if (cameraOk) "This phone has no camera we can use" else "Camera permission is needed to go live", color = Color.White,
-            modifier = Modifier.align(Alignment.Center).padding(24.dp), textAlign = TextAlign.Center,
-        )
-
-        // top: LIVE + time, viewers, end
-        Row(Modifier.fillMaxWidth().padding(top = 36.dp, start = 12.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            LivePill(if (ending) "ENDING" else "LIVE")
-            Spacer(Modifier.width(8.dp))
-            Text(clock(elapsed), color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.clip(RoundedCornerShape(6.dp)).background(Scrim).padding(horizontal = 8.dp, vertical = 3.dp))
-            Spacer(Modifier.width(8.dp))
-            Row(
-                Modifier.clip(RoundedCornerShape(6.dp)).background(Scrim).padding(horizontal = 8.dp, vertical = 3.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(Icons.Filled.Visibility, null, tint = Color.White, modifier = Modifier.size(14.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("${watching.size}", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+    Box(Modifier.liveLayer(full)) {
+        // The camera picture: full screen, or the floating window. Always this same view, so the
+        // camera never restarts when it changes size.
+        Box(if (full) Modifier.fillMaxSize() else Modifier.align(Alignment.BottomEnd).floating(108.dp, 192.dp, onExpand)) {
+            if (cameraOk && cameras != 0) AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
+            else if (full) Text(
+                if (cameraOk) "This phone has no camera we can use" else "Camera permission is needed to go live", color = Color.White,
+                modifier = Modifier.align(Alignment.Center).padding(24.dp), textAlign = TextAlign.Center,
+            )
+            if (!full) {
+                Row(Modifier.align(Alignment.TopStart).padding(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    LivePill()
+                }
+                Row(
+                    Modifier.align(Alignment.BottomStart).padding(6.dp).clip(RoundedCornerShape(6.dp)).background(Scrim)
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(Icons.Filled.Visibility, null, tint = Color.White, modifier = Modifier.size(12.dp))
+                    Spacer(Modifier.width(3.dp))
+                    Text("${watching.size}", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
             }
-            Spacer(Modifier.weight(1f))
-            Text(
-                "End", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.clip(RoundedCornerShape(16.dp)).background(LiveRed).clickable { confirmEnd = true }
-                    .padding(horizontal = 16.dp, vertical = 7.dp),
-            )
-        }
-        error?.let {
-            Text(
-                it, color = Color.White, fontSize = 12.sp,
-                modifier = Modifier.align(Alignment.TopCenter).padding(top = 84.dp).clip(RoundedCornerShape(8.dp))
-                    .background(Color(0xCCB3261E)).padding(horizontal = 10.dp, vertical = 5.dp),
-            )
         }
 
-        // bottom: the squad (watching or not) with Remove, then flip + mute
-        Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(bottom = 36.dp)) {
-            LazyRow(contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(audience) { f ->
-                    val here = f.identityPub in watching
-                    Row(
-                        Modifier.clip(RoundedCornerShape(18.dp)).background(Scrim).clickable { removing = f }
-                            .padding(start = 10.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Box(Modifier.size(8.dp).clip(CircleShape).background(if (here) LiveGreen else LiveSub))
-                        Spacer(Modifier.width(6.dp))
-                        Text(f.name, color = Color.White, fontSize = 13.sp)
-                        Spacer(Modifier.width(6.dp))
-                        Icon(Icons.Filled.Close, "Remove ${f.name}", tint = Color(0xCCFFFFFF), modifier = Modifier.size(14.dp))
+        if (full) {
+            // top: shrink, LIVE + time, viewers, end
+            Row(Modifier.fillMaxWidth().padding(top = 36.dp, start = 4.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onMinimize, modifier = Modifier.padding(end = 4.dp).size(40.dp).clip(CircleShape).background(Scrim)) {
+                    Icon(Icons.Filled.KeyboardArrowDown, "Shrink", tint = Color.White, modifier = Modifier.size(28.dp))
+                }
+                LivePill(if (ending) "ENDING" else "LIVE")
+                Spacer(Modifier.width(8.dp))
+                Text(clock(elapsed), color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.clip(RoundedCornerShape(6.dp)).background(Scrim).padding(horizontal = 8.dp, vertical = 3.dp))
+                Spacer(Modifier.width(8.dp))
+                Row(
+                    Modifier.clip(RoundedCornerShape(6.dp)).background(Scrim).padding(horizontal = 8.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(Icons.Filled.Visibility, null, tint = Color.White, modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("${watching.size}", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                }
+                Spacer(Modifier.weight(1f))
+                Text(
+                    "End", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.clip(RoundedCornerShape(16.dp)).background(LiveRed).clickable { confirmEnd = true }
+                        .padding(horizontal = 16.dp, vertical = 7.dp),
+                )
+            }
+            error?.let {
+                Text(
+                    it, color = Color.White, fontSize = 12.sp,
+                    modifier = Modifier.align(Alignment.TopCenter).padding(top = 92.dp).clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xCCB3261E)).padding(horizontal = 10.dp, vertical = 5.dp),
+                )
+            }
+
+            // bottom: chat (tap a message to remove who wrote it), the squad, then say / mute / flip
+            Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(bottom = 28.dp)) {
+                LiveChatList(chat, onTap = { m -> audience.firstOrNull { it.identityPub == m.from }?.let { removing = it } })
+                Spacer(Modifier.height(10.dp))
+                LazyRow(contentPadding = PaddingValues(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(audience) { f ->
+                        val here = f.identityPub in watching
+                        Row(
+                            Modifier.clip(RoundedCornerShape(18.dp)).background(Scrim).clickable { removing = f }
+                                .padding(start = 10.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(Modifier.size(8.dp).clip(CircleShape).background(if (here) LiveGreen else LiveSub))
+                            Spacer(Modifier.width(6.dp))
+                            Text(f.name, color = Color.White, fontSize = 13.sp)
+                            Spacer(Modifier.width(6.dp))
+                            Icon(Icons.Filled.Close, "Remove ${f.name}", tint = Color(0xCCFFFFFF), modifier = Modifier.size(14.dp))
+                        }
                     }
                 }
-            }
-            Spacer(Modifier.height(16.dp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
-                IconButton(onClick = { muted = !muted; session.encoder.muted = muted }, modifier = Modifier.size(52.dp).clip(CircleShape).background(Scrim)) {
-                    Icon(if (muted) Icons.Filled.MicOff else Icons.Filled.Mic, if (muted) "Unmute" else "Mute", tint = Color.White)
-                }
-                if (cameras > 1) {
-                    Spacer(Modifier.width(24.dp))
-                    IconButton(onClick = { back = !back }, modifier = Modifier.size(52.dp).clip(CircleShape).background(Scrim)) {
-                        Icon(Icons.Filled.Cameraswitch, "Switch camera", tint = Color.White)
+                Spacer(Modifier.height(10.dp))
+                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    LiveChatInput(enabled = !ending, onSend = { session.say(it) }, modifier = Modifier.weight(1f))
+                    Spacer(Modifier.width(8.dp))
+                    IconButton(onClick = { muted = !muted; session.encoder.muted = muted }, modifier = Modifier.size(46.dp).clip(CircleShape).background(Scrim)) {
+                        Icon(if (muted) Icons.Filled.MicOff else Icons.Filled.Mic, if (muted) "Unmute" else "Mute", tint = Color.White)
+                    }
+                    if (cameras > 1) {
+                        Spacer(Modifier.width(8.dp))
+                        IconButton(onClick = { back = !back }, modifier = Modifier.size(46.dp).clip(CircleShape).background(Scrim)) {
+                            Icon(Icons.Filled.Cameraswitch, "Switch camera", tint = Color.White)
+                        }
                     }
                 }
             }
@@ -395,9 +554,15 @@ internal fun LiveHostScreen(session: LiveSession, onEnded: (LiveSummary) -> Unit
     )
 }
 
-/** Watching a friend's live. */
+/** Watching a friend's live, with its chat. [full] false: a floating window over the app. */
 @Composable
-internal fun LiveWatchScreen(inv: LiveInvite, onClose: () -> Unit) {
+internal fun LiveWatchScreen(
+    inv: LiveInvite,
+    full: Boolean,
+    onMinimize: () -> Unit,
+    onExpand: () -> Unit,
+    onClose: () -> Unit,
+) {
     val ctx = LocalContext.current
     val view = LocalView.current
     val watch = remember(inv.stream) { LiveWatch(ctx, inv) }
@@ -408,43 +573,71 @@ internal fun LiveWatchScreen(inv: LiveInvite, onClose: () -> Unit) {
             watch.stop()
         }
     }
-    BackHandler(onBack = onClose)
+    key(full) { BackHandler(enabled = full) { onMinimize() } }
     val state by watch.state.collectAsState()
     val verified by watch.verified.collectAsState()
     val delayMs by watch.delayMs.collectAsState()
     val size by watch.size.collectAsState()
+    val chat by watch.chat.collectAsState()
+    val over = state == WatchState.ENDED || state == WatchState.REMOVED
+    // Floating and over: it goes away by itself after a moment.
+    LaunchedEffect(over, full) {
+        if (over && !full) {
+            delay(4000)
+            onClose()
+        }
+    }
 
-    Box(Modifier.fillMaxSize().background(Color.Black)) {
+    Box(Modifier.liveLayer(full)) {
         val ratio = size?.let { (w, h) -> if (w > 0 && h > 0) w.toFloat() / h else null }
-        AndroidView(
-            factory = { c ->
-                TextureView(c).apply {
-                    surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                        override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
-                            watch.attach(LivePlayer(Surface(st)))
+        val miniW = 110.dp
+        val miniH = miniW / (ratio ?: (9f / 16f))
+        // The picture: full screen, or the floating window. Always this same view (and player).
+        Box(if (full) Modifier.fillMaxSize() else Modifier.align(Alignment.BottomEnd).floating(miniW, miniH, onExpand)) {
+            AndroidView(
+                factory = { c ->
+                    TextureView(c).apply {
+                        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                            override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                                watch.attach(LivePlayer(Surface(st)))
+                            }
+                            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
+                            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                watch.stop()
+                                return true
+                            }
+                            override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
                         }
-                        override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
-                        override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                            watch.stop()
-                            return true
-                        }
-                        override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
                     }
-                }
-            },
-            modifier = Modifier.align(Alignment.Center).let { if (ratio != null) it.fillMaxWidth().aspectRatio(ratio) else it.fillMaxSize() },
-        )
+                },
+                modifier = if (full) Modifier.align(Alignment.Center).let { if (ratio != null) it.fillMaxWidth().aspectRatio(ratio) else it.fillMaxSize() }
+                else Modifier.fillMaxSize(),
+            )
+            if (!full) {
+                Box(Modifier.align(Alignment.TopStart).padding(6.dp)) { LivePill(if (over) "ENDED" else "LIVE") }
+                Icon(
+                    Icons.Filled.Close, "Close", tint = Color.White,
+                    modifier = Modifier.align(Alignment.TopEnd).padding(4.dp).size(26.dp).clip(CircleShape).background(Scrim)
+                        .clickable(onClick = onClose).padding(4.dp),
+                )
+            }
+        }
 
-        Row(Modifier.fillMaxWidth().padding(top = 36.dp, start = 12.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
+        if (full) {
+            Column(Modifier.fillMaxWidth().padding(top = 36.dp, start = 4.dp, end = 8.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = onMinimize, modifier = Modifier.padding(end = 4.dp).size(40.dp).clip(CircleShape).background(Scrim)) {
+                        Icon(Icons.Filled.KeyboardArrowDown, "Shrink", tint = Color.White, modifier = Modifier.size(28.dp))
+                    }
                     LivePill(if (state == WatchState.LIVE || state == WatchState.CONNECTING) "LIVE" else "ENDED")
                     Spacer(Modifier.width(8.dp))
-                    Text(inv.fromName, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                    Text(inv.fromName, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                    IconButton(onClick = onClose, modifier = Modifier.size(40.dp).clip(CircleShape).background(Scrim)) {
+                        Icon(Icons.Filled.Close, "Close", tint = Color.White, modifier = Modifier.size(24.dp))
+                    }
                 }
-                Spacer(Modifier.height(6.dp))
                 Row(
-                    Modifier.clip(RoundedCornerShape(6.dp)).background(Scrim).padding(horizontal = 8.dp, vertical = 3.dp),
+                    Modifier.padding(start = 12.dp).clip(RoundedCornerShape(6.dp)).background(Scrim).padding(horizontal = 8.dp, vertical = 3.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Icon(
@@ -460,26 +653,33 @@ internal fun LiveWatchScreen(inv: LiveInvite, onClose: () -> Unit) {
                         Text("  ·  %.1f s behind".format(delayMs / 1000.0), color = Color(0xCCFFFFFF), fontSize = 12.sp)
                     }
                 }
+                if (inv.title.isNotBlank()) Text(
+                    inv.title, color = Color.White, fontSize = 14.sp,
+                    modifier = Modifier.padding(start = 12.dp, top = 6.dp).clip(RoundedCornerShape(10.dp))
+                        .background(Scrim).padding(horizontal = 12.dp, vertical = 6.dp),
+                )
             }
-            IconButton(onClick = onClose) { Icon(Icons.Filled.Close, "Close", tint = Color.White, modifier = Modifier.size(28.dp)) }
-        }
-        if (inv.title.isNotBlank()) Text(
-            inv.title, color = Color.White, fontSize = 14.sp,
-            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 48.dp).clip(RoundedCornerShape(10.dp))
-                .background(Scrim).padding(horizontal = 12.dp, vertical = 6.dp),
-        )
-        val message = when (state) {
-            WatchState.CONNECTING -> "Joining ${inv.fromName}'s live…"
-            WatchState.REMOVED -> "You were removed from this live"
-            WatchState.ENDED -> "${inv.fromName}'s live has ended"
-            WatchState.LIVE -> null
-        }
-        message?.let {
-            Text(
-                it, color = Color.White, fontSize = 16.sp, textAlign = TextAlign.Center,
-                modifier = Modifier.align(Alignment.Center).clip(RoundedCornerShape(12.dp)).background(Scrim)
-                    .padding(horizontal = 18.dp, vertical = 12.dp),
-            )
+            val message = when (state) {
+                WatchState.CONNECTING -> "Joining ${inv.fromName}'s live…"
+                WatchState.REMOVED -> "You were removed from this live"
+                WatchState.ENDED -> "${inv.fromName}'s live has ended"
+                WatchState.LIVE -> null
+            }
+            message?.let {
+                Text(
+                    it, color = Color.White, fontSize = 16.sp, textAlign = TextAlign.Center,
+                    modifier = Modifier.align(Alignment.Center).clip(RoundedCornerShape(12.dp)).background(Scrim)
+                        .padding(horizontal = 18.dp, vertical = 12.dp),
+                )
+            }
+            Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(bottom = 28.dp)) {
+                LiveChatList(chat)
+                Spacer(Modifier.height(10.dp))
+                LiveChatInput(
+                    enabled = state == WatchState.LIVE, onSend = { watch.say(it) },
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                )
+            }
         }
     }
 }

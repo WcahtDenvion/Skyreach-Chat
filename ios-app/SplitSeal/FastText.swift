@@ -206,6 +206,11 @@ func sendTypingNote(_ myIdentitySeed: String, _ peerDevicePub: String) async {
     }
 
     private func noteTyping(_ note: [String: Any], _ myDevicePub: String) {
+        // A message for my live (Live.swift): sealed under the live's key, opened there.
+        if note["lc"] != nil {
+            LiveHost.shared.onCommentNote(note)
+            return
+        }
         guard let sig = note["sig"] as? String, !sig.isEmpty, !notesSeen.contains(sig) else { return }
         notesSeen.append(sig)
         if notesSeen.count > 512 { notesSeen.removeFirst(notesSeen.count - 512) }

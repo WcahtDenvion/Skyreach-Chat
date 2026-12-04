@@ -12,8 +12,12 @@ import VideoToolbox
 //
 //   "DLV1" | i64 wall_at_pts0_us | u16 width | u16 height | u16 sps_len | sps | u16 pps_len | pps
 //          | u32 audio_rate (0 = no audio) | u8 channels | u16 asc_len | asc
-//          | u32 frames | per frame: u8 track (1 video, 2 audio) | u8 flags (1 = key frame)
+//          | u32 frames | per frame: u8 track (1 video, 2 audio, 3 chat) | u8 flags (1 = key frame)
 //                                    | i64 pts_us | u32 len | bytes
+//
+// A chat frame is one signed message (UTF-8 JSON, seal-ffi live.rs "comment") at the moment of
+// the stream it was said, so every viewer shows it with that picture, and the segment's
+// signature and chain cover it. Players that predate chat skip track 3.
 //
 // Little-endian. Video is H.264 baseline in ANNEX-B form (start codes, as Android's encoder
 // writes it; sps/pps carry their start code too). VideoToolbox works in AVCC form (4-byte
@@ -29,7 +33,7 @@ private let LIVE_AUDIO_RATE: Double = 44_100
 private let LIVE_AAC_ASC = Data([0x12, 0x08])
 
 struct LiveFrame {
-    let track: UInt8 // 1 video, 2 audio
+    let track: UInt8 // 1 video, 2 audio, 3 chat
     let key: Bool
     let ptsUs: Int64
     let data: Data
@@ -532,6 +536,12 @@ final class LiveEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
 
     // ── segments ──
 
+    /// A signed chat message (live.rs comment JSON): into the segment being filled now.
+    func addChat(_ comment: String) {
+        let f = LiveFrame(track: 3, key: false, ptsUs: nowUs(), data: Data(comment.utf8))
+        lock.withLock { pending.append(f) }
+    }
+
     private func add(_ f: LiveFrame) {
         lock.withLock {
             if f.track == 1 {
@@ -546,6 +556,8 @@ final class LiveEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
 
     private func cut() {
         let taken = lock.withLock { () -> (frames: [LiveFrame], sps: Data?, pps: Data?, w: Int, h: Int, audio: Bool, enc: Int64) in
+            // no picture yet: keep what is waiting (a chat message, say) for the first segment
+            guard sps != nil, pps != nil else { return ([], nil, nil, 0, 0, false, 0) }
             let f = pending.sorted { $0.ptsUs < $1.ptsUs }
             pending.removeAll()
             return (f, sps, pps, vw, vh, audioOn, encLatencyUs)
@@ -557,7 +569,7 @@ final class LiveEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
             asc: taken.audio ? LIVE_AAC_ASC : Data(),
             wallAtPts0Us: Int64(Date().timeIntervalSince1970 * 1_000_000) - nowUs()
         )
-        let kept = taken.audio ? taken.frames : taken.frames.filter { $0.track == 1 }
+        let kept = taken.audio ? taken.frames : taken.frames.filter { $0.track != 2 }
         if !kept.isEmpty { onSegment(LiveFormat.write(cfg, kept)) }
         if cuts % 20 == 0, let newest = taken.frames.last(where: { $0.track == 1 })?.ptsUs {
             print("Live: cut \(kept.count) frames, newest picture \((nowUs() - newest) / 1000) ms old, encoder \(taken.enc / 1000) ms")
@@ -580,6 +592,9 @@ final class LivePlayer: @unchecked Sendable {
     private var running = true
     private var vq: [LiveFrame] = []
     private var aq: [LiveFrame] = []
+    /// Chat messages, handed to `onChat` when the picture reaches their moment.
+    private var cq: [LiveFrame] = []
+    private var chatHandler: ((String) -> Void)?
     private var cfg: LiveConfig?
     private var holdingFlag = false
     // clock: media time = clockPts + (now - clockWall); all under lock
@@ -637,6 +652,22 @@ final class LivePlayer: @unchecked Sendable {
     /// Picture size once known (for the screen's aspect ratio).
     var size: (Int, Int)? { lock.withLock { sizeSeen } }
 
+    /// A chat message (signed JSON) whose moment of the stream is on screen now. Video thread.
+    var onChat: ((String) -> Void)? {
+        get { lock.withLock { chatHandler } }
+        set { lock.withLock { chatHandler = newValue } }
+    }
+
+    private func chatUpTo(_ pts: Int64) {
+        let (due, handler) = lock.withLock { () -> ([LiveFrame], ((String) -> Void)?) in
+            var out: [LiveFrame] = []
+            while let f = cq.first, f.ptsUs <= pts { out.append(cq.removeFirst()) }
+            return (out, chatHandler)
+        }
+        guard let handler else { return }
+        for f in due { handler(String(decoding: f.data, as: UTF8.self)) }
+    }
+
     /// Camera to screen, in ms, from the streamer's wall clock (phones keep network time).
     func delayMs() -> Int64 {
         lock.withLock {
@@ -650,7 +681,13 @@ final class LivePlayer: @unchecked Sendable {
             cfg = c
             sizeSeen = (c.width, c.height)
             for f in frames {
-                if f.track == 1 { vq.append(f) } else if f.track == 2 && c.audioRate > 0 { aq.append(f) }
+                if f.track == 1 {
+                    vq.append(f)
+                } else if f.track == 2 && c.audioRate > 0 {
+                    aq.append(f)
+                } else if f.track == 3 {
+                    cq.append(f)
+                }
                 if f.track == 1 && f.ptsUs > newestPts {
                     newestPts = f.ptsUs
                     newestAt = wallUs()
@@ -675,6 +712,8 @@ final class LivePlayer: @unchecked Sendable {
             running = false
             vq.removeAll()
             aq.removeAll()
+            cq.removeAll()
+            chatHandler = nil
         }
         layer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
     }
@@ -758,6 +797,7 @@ final class LivePlayer: @unchecked Sendable {
                 if !vq.isEmpty { vq.removeFirst() }
                 if show { shownPts = f.ptsUs }
             }
+            chatUpTo(f.ptsUs) // said before I joined (not shown) comes at once, the rest with its picture
         }
     }
 

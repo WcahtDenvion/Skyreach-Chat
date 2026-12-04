@@ -183,6 +183,11 @@ internal object InboxSync {
     }
 
     private fun noteTyping(note: JSONObject, myDevicePub: String) {
+        // A message for my live (Live.kt): sealed under the live's key, opened there.
+        if (note.has("lc")) {
+            LiveHost.onCommentNote(note)
+            return
+        }
         val sig = note.optString("sig")
         if (sig.isBlank() || !notesSeen.add(sig)) return
         if (notesSeen.size > 512) notesSeen.remove(notesSeen.first())

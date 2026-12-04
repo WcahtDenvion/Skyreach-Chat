@@ -22,6 +22,12 @@ import Security
 // Watchers tell the streamer they are there with the signed note "typing" uses (FastText.swift),
 // under the stream's watch id: memory-only on the relays, gone after 15 s.
 //
+// Live chat: a viewer's message is signed by them and sealed under the live's key into a note in
+// the streamer's mailbox (same 15-second store). The streamer's phone checks it (in the squad,
+// not removed) and puts it into the next segment as a chat frame, so everyone sees it with the
+// picture it was said over, and the live's fingerprint covers it. Viewers check each message's
+// own signature as well. Someone removed can't read what is said after, and can't say anything.
+//
 // The streaming and watching loops run on their own threads with blocking HTTP, like the
 // Android version; anything the screens show is published on the main thread.
 
@@ -31,6 +37,26 @@ struct LiveFriend: Hashable {
     let identityPub: String
     let devicePub: String
 }
+
+/// One chat message on a live, as this phone shows it.
+struct LiveChat: Identifiable, Equatable {
+    enum State { case sent, sending, failed }
+    /// The message's signature: the same on every phone.
+    let id: String
+    let from: String
+    let name: String
+    let text: String
+    var mine = false
+    /// Said by the streamer.
+    var host = false
+    /// `.sending`: mine, not yet back in the stream. `.failed`: the stream never carried it.
+    var state: State = .sent
+    var at = Date()
+}
+
+let LIVE_CHAT_KEEP = 60
+/// The longest message the box takes (the note must stay under the relay's 1 KB).
+let LIVE_CHAT_MAX_CHARS = 150
 
 /// Invites older than this are not shown: a live that never sent its end notice is long over.
 private let INVITE_MAX_AGE_S: Int64 = 6 * 3600
@@ -175,6 +201,8 @@ final class LiveInvite: Identifiable, @unchecked Sendable {
     }
 
     func setKey(_ epoch: Int, _ key: String) { lock.withLock { keys[epoch] = key } }
+    /// The key of the newest epoch I hold: the one messages are sealed under.
+    func newestKey() -> (epoch: Int, key: String)? { lock.withLock { keys.max { $0.key < $1.key }.map { (epoch: $0.key, key: $0.value) } } }
     func hasKey(_ epoch: Int) -> Bool { lock.withLock { keys[epoch] != nil } }
 
     func keysJson() -> String {
@@ -272,6 +300,9 @@ final class LiveInvite: Identifiable, @unchecked Sendable {
     @Published var current: LiveSession?
 
     func onWatchNote(_ seal: String, _ from: String) -> Bool { current?.onWatchNote(seal, from) ?? false }
+
+    /// A chat note ("lc") from my mailbox, for my live if I'm streaming.
+    func onCommentNote(_ note: [String: Any]) { current?.onCommentNote(note) }
 }
 
 struct LiveSummary {
@@ -293,12 +324,16 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
     /// identity pub -> when their last "watching" note arrived. Main thread.
     @Published var watching: [String: Date] = [:]
     @Published private(set) var error: String?
+    /// The live's chat, oldest first (the last LIVE_CHAT_KEEP). Main thread.
+    @Published private(set) var chat: [LiveChat] = []
 
     private let lock = NSLock()
     private var keys: [Int: String] = [:]
     private var epoch = 0
     private var audienceNow: [LiveFriend]
     private var removedSet = Set<String>()
+    private var notesSeen = Set<String>()
+    private var chatIds = Set<String>()
     private var running = true
     private var queue: [Data] = []
     private let queueSignal = DispatchSemaphore(value: 0)
@@ -486,6 +521,59 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
         }
     }
 
+    private func keysJson() -> String {
+        let k = lock.withLock { keys }
+        var o: [String: String] = [:]
+        for (e, v) in k { o[String(e)] = v }
+        return lvString(o) ?? "{}"
+    }
+
+    @MainActor private func addChat(_ m: LiveChat) { chat = Array((chat + [m]).suffix(LIVE_CHAT_KEEP)) }
+
+    /// A viewer's message (InboxSync, main thread): checked, then into the stream for everyone.
+    @MainActor func onCommentNote(_ note: [String: Any]) {
+        guard let boxed = note["b"] as? String, !boxed.isEmpty else { return }
+        let fresh = lock.withLock { () -> Bool in
+            if notesSeen.count > 512 { notesSeen.removeAll() }
+            return notesSeen.insert(boxed).inserted // the relay hands a note out for 15 s
+        }
+        guard fresh, let noteStr = lvString(note),
+              let o = lvParse(SealCore.liveOpenComment(stream, keysJson(), noteStr)) else { return }
+        guard (o["ok"] as? Bool) == true else {
+            if (o["reason"] as? String) != "another live" { print("Live: message refused: \(o["reason"] as? String ?? "")") }
+            return
+        }
+        let from = o["from"] as? String ?? ""
+        guard let friend = audience.first(where: { $0.identityPub == from }),
+              !lock.withLock({ removedSet.contains(from) }) else {
+            print("Live: message from someone not in the squad: dropped")
+            return
+        }
+        let ts = (o["ts"] as? NSNumber)?.int64Value ?? 0
+        guard abs(Int64(Date().timeIntervalSince1970) - ts) <= 120 else { return } // an old one, replayed
+        guard let comment = o["comment"] as? [String: Any], let commentStr = lvString(comment) else { return }
+        let id = comment["sig"] as? String ?? ""
+        guard lock.withLock({ chatIds.insert(id).inserted }) else { return }
+        encoder.addChat(commentStr)
+        addChat(LiveChat(id: id, from: from, name: friend.name, text: o["text"] as? String ?? ""))
+        print("Live: message from \(friend.name): into the stream")
+    }
+
+    /// My own message: straight into the stream. Nil, or why it can't go.
+    @MainActor func say(_ text: String) -> String? {
+        let me = LiveMe.current
+        let cur = lock.withLock { (ep: epoch, key: keys[epoch]) }
+        guard let key = cur.key,
+              let r = lvParse(SealCore.liveComment(me.identitySeed, stream, cur.ep, key, me.name, text)) else { return "Couldn't send" }
+        guard (r["ok"] as? Bool) == true else { return (r["reason"] as? String) == "too long" ? "Too long" : "Couldn't send" }
+        guard let comment = r["comment"] as? [String: Any], let commentStr = lvString(comment) else { return "Couldn't send" }
+        let id = comment["sig"] as? String ?? ""
+        lock.withLock { _ = chatIds.insert(id) }
+        encoder.addChat(commentStr)
+        addChat(LiveChat(id: id, from: me.identityPub, name: "You", text: comment["t"] as? String ?? text, mine: true, host: true))
+        return nil
+    }
+
     /// A "watching" note under this live's id (InboxSync, main thread).
     @MainActor func onWatchNote(_ seal: String, _ from: String) -> Bool {
         guard seal == watchId else { return false }
@@ -567,6 +655,8 @@ final class LiveWatch: ObservableObject, @unchecked Sendable {
     @Published private(set) var delayMs: Int64 = -1
     /// Picture width / height, once known.
     @Published private(set) var aspect: CGFloat?
+    /// The live's chat since I joined, oldest first. Main thread.
+    @Published private(set) var chat: [LiveChat] = []
 
     private let lock = NSLock()
     private var running = true
@@ -574,10 +664,13 @@ final class LiveWatch: ObservableObject, @unchecked Sendable {
     private var stateNow: WatchState = .connecting
     private let watchId: String
     private let dir: URL
+    /// The streamer's mailbox, where my messages go.
+    private let streamerTag: String
 
     init(_ inv: LiveInvite) {
         self.inv = inv
         watchId = liveIds(inv.stream, 0).watch
+        streamerTag = lvParse(SealCore.mailboxTag(inv.fromDevicePub))?["mailbox_tag"] as? String ?? ""
         dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("live-in")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let t = Thread { [weak self] in self?.follow() }
@@ -585,7 +678,58 @@ final class LiveWatch: ObservableObject, @unchecked Sendable {
         t.start()
     }
 
-    func attach(_ p: LivePlayer) { lock.withLock { player = p } }
+    func attach(_ p: LivePlayer) {
+        p.onChat = { [weak self] json in self?.onChatFrame(json) }
+        lock.withLock { player = p }
+    }
+
+    private func nameOf(_ from: String, _ given: String) -> String {
+        let me = LiveMe.current
+        if from == inv.from { return inv.fromName }
+        if from == me.identityPub { return "You" }
+        return me.friends.first { $0.identityPub == from }?.name ?? (given.isEmpty ? "Someone" : given)
+    }
+
+    /// A message the stream carried, at its moment of the picture (player's video thread).
+    private func onChatFrame(_ json: String) {
+        guard let c = lvParse(SealCore.liveCheckComment(inv.stream, json)) else { return }
+        guard (c["ok"] as? Bool) == true else {
+            print("Live: message in the stream refused: \(c["reason"] as? String ?? "")")
+            DispatchQueue.main.async { self.verified = false }
+            return
+        }
+        let id = lvParse(json)?["sig"] as? String ?? ""
+        let from = c["from"] as? String ?? ""
+        let m = LiveChat(id: id, from: from, name: nameOf(from, c["name"] as? String ?? ""), text: c["text"] as? String ?? "",
+                         mine: from == LiveMe.current.identityPub, host: from == inv.from)
+        DispatchQueue.main.async {
+            if let i = self.chat.firstIndex(where: { $0.id == id }) {
+                if self.chat[i].state != .sent {
+                    print("Live: my message is back in the stream \(Int(Date().timeIntervalSince(self.chat[i].at) * 1000)) ms after Send")
+                }
+                self.chat[i].state = .sent // one of mine, now in the stream: everyone has it
+            } else {
+                self.chat = Array((self.chat + [m]).suffix(LIVE_CHAT_KEEP))
+            }
+        }
+    }
+
+    /// Say something on this live. Nil, or why it can't go.
+    @MainActor func say(_ text: String) -> String? {
+        guard !inv.removed, state == .live, let k = inv.newestKey() else { return "Not connected" }
+        let me = LiveMe.current
+        guard let r = lvParse(SealCore.liveComment(me.identitySeed, inv.stream, k.epoch, k.key, me.name, text)) else { return "Couldn't send" }
+        guard (r["ok"] as? Bool) == true else { return (r["reason"] as? String) == "too long" ? "Too long" : "Couldn't send" }
+        guard let comment = r["comment"] as? [String: Any], let note = r["note"], let noteStr = lvString(note),
+              !streamerTag.isEmpty else { return "Couldn't send" }
+        chat = Array((chat + [LiveChat(id: comment["sig"] as? String ?? "", from: me.identityPub, name: "You",
+                                       text: comment["t"] as? String ?? text, mine: true, state: .sending)]).suffix(LIVE_CHAT_KEEP))
+        // Every relay at once: the streamer reads whichever is nearest to them.
+        let tag = streamerTag
+        for r in relayURLs { Thread { postJSON("\(r)/typing/\(tag)", noteStr) }.start() }
+        print("Live: message sent to \(inv.fromName)")
+        return nil
+    }
 
     func stop() {
         let p = lock.withLock { () -> LivePlayer? in
@@ -690,6 +834,17 @@ final class LiveWatch: ObservableObject, @unchecked Sendable {
             if (inv.ended && quiet > 3) || quiet > 20 {
                 setState(.ended)
                 break
+            }
+            // My messages the stream never carried (the streamer's phone didn't get them): say so.
+            DispatchQueue.main.async {
+                let stale = Date().addingTimeInterval(-10)
+                if self.chat.contains(where: { $0.state == .sending && $0.at < stale }) {
+                    self.chat = self.chat.map { m in
+                        var m = m
+                        if m.state == .sending && m.at < stale { m.state = .failed }
+                        return m
+                    }
+                }
             }
             if let p = currentPlayer {
                 let d = p.delayMs()

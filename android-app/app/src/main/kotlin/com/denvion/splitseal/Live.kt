@@ -32,6 +32,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 //
 // Watchers tell the streamer they are there with the signed note "typing" uses (FastText.kt),
 // under the stream's watch id: memory-only on the relays, gone after 15 s.
+//
+// Live chat: a viewer's message is signed by them and sealed under the live's key into a note in
+// the streamer's mailbox (same 15-second store). The streamer's phone checks it (in the squad,
+// not removed) and puts it into the next segment as a chat frame, so everyone sees it with the
+// picture it was said over, and the live's fingerprint covers it. Viewers check each message's
+// own signature as well. Someone removed can't read what is said after, and can't say anything.
 
 private const val TAG = "Live"
 
@@ -191,6 +197,36 @@ internal object LiveHost {
 
     /** A signed note from my mailbox: true if it was someone watching my live (not typing). */
     fun onWatchNote(seal: String, from: String): Boolean = current.value?.onWatchNote(seal, from) == true
+
+    /** A chat note ("lc") from my mailbox, for my live if I'm streaming. */
+    fun onCommentNote(note: JSONObject) {
+        current.value?.onCommentNote(note)
+    }
+}
+
+/** One chat message on a live, as this phone shows it. */
+internal data class LiveChat(
+    /** The message's signature: the same on every phone. */
+    val id: String,
+    val from: String,
+    val name: String,
+    val text: String,
+    val mine: Boolean = false,
+    /** Said by the streamer. */
+    val host: Boolean = false,
+    val state: Int = SENT,
+    val at: Long = SystemClock.elapsedRealtime(),
+) {
+    companion object {
+        const val SENT = 0
+        /** Mine, not yet back in the stream. */
+        const val SENDING = 1
+        /** Mine, and the stream never carried it. */
+        const val FAILED = 2
+        const val KEEP = 60
+        /** The longest message the box takes (the note must stay under the relay's 1 KB). */
+        const val MAX_CHARS = 150
+    }
 }
 
 internal class LiveSummary(val seconds: Long, val segments: Long, val fingerprint: String, val audience: List<LiveFriend>)
@@ -213,6 +249,10 @@ internal class LiveSession(ctx: Context, audience: List<LiveFriend>, val title: 
     val sent = MutableStateFlow(0L)
     val backlog = MutableStateFlow(0)
     val error = MutableStateFlow<String?>(null)
+    /** The live's chat, oldest first (the last [LiveChat.KEEP]). */
+    val chat = MutableStateFlow<List<LiveChat>>(emptyList())
+    private val notesSeen: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val chatIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     private val dir = File(ctx.cacheDir, "live-out").apply { mkdirs() }
     private val queue = LinkedBlockingDeque<ByteArray>()
@@ -352,6 +392,52 @@ internal class LiveSession(ctx: Context, audience: List<LiveFriend>, val title: 
         }
     }
 
+    private fun keysJson(): String = JSONObject().apply { for ((e, k) in keys) put(e.toString(), k) }.toString()
+
+    private fun addChat(m: LiveChat) {
+        chat.update { (it + m).takeLast(LiveChat.KEEP) }
+    }
+
+    /** A viewer's message: checked, then into the stream for everyone (and on my screen). */
+    fun onCommentNote(note: JSONObject) {
+        val boxed = note.optString("b")
+        if (boxed.isEmpty() || !notesSeen.add(boxed)) return // the relay hands a note out for 15 s
+        if (notesSeen.size > 512) notesSeen.clear()
+        val o = runCatching { JSONObject(SealCore.liveOpenComment(stream, keysJson(), note.toString())) }.getOrNull() ?: return
+        if (!o.optBoolean("ok")) {
+            if (o.optString("reason") != "another live") Log.w(TAG, "message refused: ${o.optString("reason")}")
+            return
+        }
+        val from = o.optString("from")
+        val friend = audience.value.firstOrNull { it.identityPub == from }
+        if (friend == null || from in removed.value) {
+            Log.i(TAG, "message from someone not in the squad: dropped")
+            return
+        }
+        if (kotlin.math.abs(System.currentTimeMillis() / 1000 - o.optLong("ts")) > 120) return // an old one, replayed
+        val comment = o.getJSONObject("comment")
+        val id = comment.optString("sig")
+        if (!chatIds.add(id)) return
+        encoder.addChat(comment.toString())
+        addChat(LiveChat(id, from, friend.name, o.optString("text")))
+        Log.i(TAG, "message from ${friend.name}: into the stream")
+    }
+
+    /** My own message: straight into the stream. Null, or why it can't go. */
+    fun say(text: String): String? {
+        val ep = epoch
+        val key = keys[ep] ?: return "Couldn't send"
+        val r = runCatching { JSONObject(SealCore.liveComment(LiveMe.identitySeed, stream, ep, key, LiveMe.name, text)) }.getOrNull()
+            ?: return "Couldn't send"
+        if (!r.optBoolean("ok")) return if (r.optString("reason") == "too long") "Too long" else "Couldn't send"
+        val comment = r.getJSONObject("comment")
+        val id = comment.optString("sig")
+        chatIds.add(id)
+        encoder.addChat(comment.toString())
+        addChat(LiveChat(id, LiveMe.identityPub, "You", comment.optString("t"), mine = true, host = true))
+        return null
+    }
+
     fun onWatchNote(seal: String, from: String): Boolean {
         if (seal != watchId) return false
         if (from in removed.value || audience.value.none { it.identityPub == from }) return true
@@ -422,6 +508,12 @@ internal class LiveWatch(ctx: Context, val inv: LiveInvite) {
     val verified = MutableStateFlow(true)
     val delayMs = MutableStateFlow(-1L)
     val size = MutableStateFlow<Pair<Int, Int>?>(null)
+    /** The live's chat since I joined, oldest first. */
+    val chat = MutableStateFlow<List<LiveChat>>(emptyList())
+    /** The streamer's mailbox, where my messages go. */
+    private val streamerTag: String by lazy {
+        runCatching { JSONObject(SealCore.mailboxTag(inv.fromDevicePub)).optString("mailbox_tag") }.getOrDefault("")
+    }
 
     private val dir = File(ctx.cacheDir, "live-in").apply { mkdirs() }
     private val running = AtomicBoolean(true)
@@ -429,7 +521,59 @@ internal class LiveWatch(ctx: Context, val inv: LiveInvite) {
     private val watchId = liveIds(inv.stream, 0).getString("watch_id")
 
     fun attach(p: LivePlayer) {
+        p.onChat = { onChatFrame(it) }
         player = p
+    }
+
+    private fun nameOf(from: String, given: String): String = when (from) {
+        inv.from -> inv.fromName
+        LiveMe.identityPub -> "You"
+        else -> LiveMe.friends.firstOrNull { it.identityPub == from }?.name ?: given.ifBlank { "Someone" }
+    }
+
+    /** A message the stream carried, at its moment of the picture (player's video thread). */
+    private fun onChatFrame(json: String) {
+        val c = runCatching { JSONObject(SealCore.liveCheckComment(inv.stream, json)) }.getOrNull() ?: return
+        if (!c.optBoolean("ok")) {
+            Log.w(TAG, "message in the stream refused: ${c.optString("reason")}")
+            verified.value = false
+            return
+        }
+        val id = runCatching { JSONObject(json).optString("sig") }.getOrDefault("")
+        val from = c.optString("from")
+        chat.value.firstOrNull { it.id == id && it.state != LiveChat.SENT }?.let {
+            Log.i(TAG, "my message is back in the stream ${SystemClock.elapsedRealtime() - it.at} ms after Send")
+        }
+        chat.update { list ->
+            val i = list.indexOfFirst { it.id == id }
+            if (i >= 0) {
+                // one of mine, now in the stream: everyone has it
+                list.toMutableList().also { it[i] = it[i].copy(state = LiveChat.SENT) }
+            } else {
+                val m = LiveChat(id, from, nameOf(from, c.optString("name")), c.optString("text"),
+                    mine = from == LiveMe.identityPub, host = from == inv.from)
+                (list + m).takeLast(LiveChat.KEEP)
+            }
+        }
+    }
+
+    /** Say something on this live. Null, or why it can't go. */
+    fun say(text: String): String? {
+        if (inv.removed || state.value != WatchState.LIVE) return "Not connected"
+        val ep = inv.keys.keys.maxOrNull() ?: return "Not connected"
+        val key = inv.keys[ep] ?: return "Not connected"
+        val r = runCatching { JSONObject(SealCore.liveComment(LiveMe.identitySeed, inv.stream, ep, key, LiveMe.name, text)) }.getOrNull()
+            ?: return "Couldn't send"
+        if (!r.optBoolean("ok")) return if (r.optString("reason") == "too long") "Too long" else "Couldn't send"
+        val comment = r.getJSONObject("comment")
+        val note = r.getJSONObject("note").toString()
+        val tag = streamerTag
+        if (tag.isEmpty()) return "Couldn't send"
+        chat.update { (it + LiveChat(comment.optString("sig"), LiveMe.identityPub, "You", comment.optString("t"), mine = true, state = LiveChat.SENDING)).takeLast(LiveChat.KEEP) }
+        // Every relay at once: the streamer reads whichever is nearest to them.
+        for (r2 in Server.relays) Thread({ httpPost("$r2/typing/$tag", note) }, "live-say").start()
+        Log.i(TAG, "message sent to ${inv.fromName}")
+        return null
     }
 
     fun stop() {
@@ -528,6 +672,11 @@ internal class LiveWatch(ctx: Context, val inv: LiveInvite) {
             player?.let { p ->
                 delayMs.value = p.delayMs()
                 if (size.value == null) p.size?.let { size.value = it }
+            }
+            // My messages the stream never carried (the streamer's phone didn't get them): say so.
+            val stale = SystemClock.elapsedRealtime() - 10_000
+            if (chat.value.any { it.state == LiveChat.SENDING && it.at < stale }) {
+                chat.update { l -> l.map { if (it.state == LiveChat.SENDING && it.at < stale) it.copy(state = LiveChat.FAILED) else it } }
             }
             // Segments come every LIVE_SEG_MS: rest until the next one is due, then look often
             // until it is there (a late one: back off). Few requests, little waiting.

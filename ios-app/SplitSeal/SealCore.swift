@@ -225,6 +225,26 @@ enum SealCore {
         deviceSeed.withCString { d in liveJson.withCString { l in copy(ss_live_accept(d, l)) } }
     }
 
+    /// Live chat: a signed message -> {ok, comment, note} (note: to the streamer's mailbox).
+    static func liveComment(_ identitySeed: String, _ stream: String, _ epoch: Int, _ key: String,
+                            _ name: String, _ text: String) -> String {
+        identitySeed.withCString { i in stream.withCString { s in key.withCString { k in
+            name.withCString { n in text.withCString { t in
+                copy(ss_live_comment(i, s, UInt32(max(0, epoch)), k, n, t))
+            } }
+        } } }
+    }
+
+    /// The streamer opens a viewer's note -> {ok, comment, from, name, text, ts, epoch}.
+    static func liveOpenComment(_ stream: String, _ keysJson: String, _ noteJson: String) -> String {
+        stream.withCString { s in keysJson.withCString { k in noteJson.withCString { n in copy(ss_live_open_comment(s, k, n)) } } }
+    }
+
+    /// A viewer checks a message found in the stream -> {ok, from, name, text, ts}.
+    static func liveCheckComment(_ stream: String, _ commentJson: String) -> String {
+        stream.withCString { s in commentJson.withCString { c in copy(ss_live_check_comment(s, c)) } }
+    }
+
     /// Copy a Rust-owned C string into a Swift String and free the original.
     private static func copy(_ ptr: UnsafeMutablePointer<CChar>?) -> String {
         guard let ptr = ptr else { return "{}" }

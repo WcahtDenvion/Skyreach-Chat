@@ -1176,6 +1176,18 @@ private fun App(proto: String) {
     var liveSetup by remember { mutableStateOf<Set<String>?>(null) }
     var watchingLive by remember { mutableStateOf<LiveInvite?>(null) }
     val hosting by LiveHost.current.collectAsState()
+    /** The live (mine or one I watch) fills the screen, or floats small over the app. */
+    var liveFull by remember { mutableStateOf(true) }
+    // One live at a time on this phone: while I stream, Watch does nothing; Go live opens mine.
+    val startWatching: (LiveInvite) -> Unit = { inv ->
+        if (LiveHost.current.value == null) {
+            watchingLive = inv
+            liveFull = true
+        }
+    }
+    val goLive: (Set<String>) -> Unit = { picked ->
+        if (LiveHost.current.value != null) liveFull = true else liveSetup = picked
+    }
 
     // ── Always-on inbox poll (while on the chat list) ──
     // Receive messages even when the specific chat isn't open: fetch → open → auto-create the
@@ -1357,110 +1369,127 @@ private fun App(proto: String) {
     val host = hosting
     val watch = watchingLive
     val setup = liveSetup
-    when {
-        host != null -> LiveHostScreen(host) { summary ->
-            LiveHost.current.value = null
-            // The fingerprint goes out as an ordinary sealed message: the chain records it.
-            scope.launch(Dispatchers.IO) { sendLiveSummary(store, identity, summary) }
+    // Under a full-screen live the app keeps its state but isn't drawn: each video frame
+    // would otherwise redraw the whole screen beneath it.
+    val liveCovers = liveFull && (host != null || watch != null)
+    Box(Modifier.fillMaxSize()) {
+        Box(Modifier.fillMaxSize().graphicsLayer { alpha = if (liveCovers) 0f else 1f }) {
+            when {
+                setup != null -> LiveSetupScreen(
+                    friends = LiveMe.friends,
+                    preselected = setup,
+                    onCancel = { liveSetup = null },
+                ) { squad, title ->
+                    liveSetup = null
+                    watchingLive = null
+                    liveFull = true
+                    LiveHost.current.value = LiveSession(ctx, squad, title)
+                }
+                chat != null -> ConversationScreen(
+                    chat,
+                    myDeviceSeed = identity.optString("device_seed"),
+                    myDevicePub = identity.optString("device_pub"),
+                    myIdentitySeed = identity.optString("identity_seed"),
+                    myCard = identity.optString("card"),
+                    store = store,
+                    onGoLive = { goLive(setOf(chat.identityPub)) },
+                    onWatchLive = startWatching,
+                ) { openChat = null }
+                showNew -> NewContactScreen(
+                    scanned = scanned,
+                    onScan = { launchScan() },
+                    onLookup = { phone ->
+                        scope.launch {
+                            val card = withContext(Dispatchers.IO) { directoryLookup(phone) }
+                            if (card != null) {
+                                scanned = card
+                                android.widget.Toast.makeText(ctx, "Found ${card.optString("name")} in directory", android.widget.Toast.LENGTH_SHORT).show()
+                            } else {
+                                android.widget.Toast.makeText(ctx, "No directory match for that number", android.widget.Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    },
+                    onPasteCode = { c ->
+                        val res = tryParseCard(c)
+                        if (res != null) {
+                            scanned = res
+                            android.widget.Toast.makeText(ctx, "Found ${res.optString("name", "contact")} — tap ✓ to save", android.widget.Toast.LENGTH_SHORT).show()
+                        } else {
+                            android.widget.Toast.makeText(
+                                ctx,
+                                "That's not a contact code. Copy the full \"denvion:…\" code from the other person's Settings (under \"Share this code\") — not their address.",
+                                android.widget.Toast.LENGTH_LONG,
+                            ).show()
+                        }
+                    },
+                    onCancel = { showNew = false; scanned = null },
+                    onSave = { first, last, phone ->
+                        val nm = listOf(first, last).filter { it.isNotBlank() }.joinToString(" ")
+                            .ifBlank { scanned?.optString("name") ?: "Contact" }
+                        val c = JSONObject().put("name", nm).put("phone", phone)
+                        scanned?.let {
+                            c.put("address", it.optString("address"))
+                                .put("device_pub", it.optString("device_pub"))
+                                .put("identity_pub", it.optString("identity_pub"))
+                        }
+                        store.addContact(c)
+                        contacts = loadContacts(store)
+                        scanned?.optString("device_pub")?.let { if (it.isNotBlank()) sendHello(it) }
+                        showNew = false; scanned = null
+                    },
+                )
+                tab == TAB_SETTINGS -> ProfileScreen(
+                    identity, tab,
+                    currentHost = Server.host,
+                    onTab = { tab = it },
+                    onPublish = { publishPhone(it) },
+                    onSaveName = { newName ->
+                        val nm = newName.trim().ifBlank { "Me" }
+                        val rebuilt = runCatching {
+                            JSONObject(SealCore.cardFor(identity.optString("identity_seed"), identity.optString("device_seed"), nm))
+                        }.getOrNull()
+                        if (rebuilt != null) {
+                            // reassign a fresh object so the card/QR recompose; identity_pub/address stay stable.
+                            val next = JSONObject(identity.toString())
+                                .put("name", nm).put("card", rebuilt.optString("card")).put("address", rebuilt.optString("address"))
+                            store.saveIdentity(next)
+                            identity = next
+                            android.widget.Toast.makeText(ctx, "Name saved — your contact card now shows \"$nm\"", android.widget.Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onSaveHost = { h ->
+                        Server.host = h
+                        store.saveServerHost(h)
+                        android.widget.Toast.makeText(ctx, "Server set to $h", android.widget.Toast.LENGTH_SHORT).show()
+                    },
+                )
+                else -> ChatListScreen(
+                    contacts = contacts,
+                    hidden = hidden,
+                    onOpen = { openChat = it },
+                    onAdd = { showNew = true; scanned = null },
+                    onDelete = { deleteChat(it) },
+                    tab = tab,
+                    onTab = { tab = it },
+                    onGoLive = { goLive(emptySet()) },
+                    onWatchLive = startWatching,
+                )
+            }
         }
-        setup != null -> LiveSetupScreen(
-            friends = LiveMe.friends,
-            preselected = setup,
-            onCancel = { liveSetup = null },
-        ) { squad, title ->
-            liveSetup = null
-            LiveHost.current.value = LiveSession(ctx, squad, title)
+        // The live on top: full screen, or floating while the app is used underneath (chats stay as they were).
+        if (host != null) {
+            LiveHostScreen(host, full = liveFull, onMinimize = { liveFull = false }, onExpand = { liveFull = true }) { summary ->
+                LiveHost.current.value = null
+                liveFull = true
+                // The fingerprint goes out as an ordinary sealed message: the chain records it.
+                scope.launch(Dispatchers.IO) { sendLiveSummary(store, identity, summary) }
+            }
+        } else if (watch != null) {
+            LiveWatchScreen(watch, full = liveFull, onMinimize = { liveFull = false }, onExpand = { liveFull = true }) {
+                watchingLive = null
+                liveFull = true
+            }
         }
-        watch != null -> LiveWatchScreen(watch) { watchingLive = null }
-        chat != null -> ConversationScreen(
-            chat,
-            myDeviceSeed = identity.optString("device_seed"),
-            myDevicePub = identity.optString("device_pub"),
-            myIdentitySeed = identity.optString("identity_seed"),
-            myCard = identity.optString("card"),
-            store = store,
-            onGoLive = { liveSetup = setOf(chat.identityPub) },
-            onWatchLive = { watchingLive = it },
-        ) { openChat = null }
-        showNew -> NewContactScreen(
-            scanned = scanned,
-            onScan = { launchScan() },
-            onLookup = { phone ->
-                scope.launch {
-                    val card = withContext(Dispatchers.IO) { directoryLookup(phone) }
-                    if (card != null) {
-                        scanned = card
-                        android.widget.Toast.makeText(ctx, "Found ${card.optString("name")} in directory", android.widget.Toast.LENGTH_SHORT).show()
-                    } else {
-                        android.widget.Toast.makeText(ctx, "No directory match for that number", android.widget.Toast.LENGTH_SHORT).show()
-                    }
-                }
-            },
-            onPasteCode = { c ->
-                val res = tryParseCard(c)
-                if (res != null) {
-                    scanned = res
-                    android.widget.Toast.makeText(ctx, "Found ${res.optString("name", "contact")} — tap ✓ to save", android.widget.Toast.LENGTH_SHORT).show()
-                } else {
-                    android.widget.Toast.makeText(
-                        ctx,
-                        "That's not a contact code. Copy the full \"denvion:…\" code from the other person's Settings (under \"Share this code\") — not their address.",
-                        android.widget.Toast.LENGTH_LONG,
-                    ).show()
-                }
-            },
-            onCancel = { showNew = false; scanned = null },
-            onSave = { first, last, phone ->
-                val nm = listOf(first, last).filter { it.isNotBlank() }.joinToString(" ")
-                    .ifBlank { scanned?.optString("name") ?: "Contact" }
-                val c = JSONObject().put("name", nm).put("phone", phone)
-                scanned?.let {
-                    c.put("address", it.optString("address"))
-                        .put("device_pub", it.optString("device_pub"))
-                        .put("identity_pub", it.optString("identity_pub"))
-                }
-                store.addContact(c)
-                contacts = loadContacts(store)
-                scanned?.optString("device_pub")?.let { if (it.isNotBlank()) sendHello(it) }
-                showNew = false; scanned = null
-            },
-        )
-        tab == TAB_SETTINGS -> ProfileScreen(
-            identity, tab,
-            currentHost = Server.host,
-            onTab = { tab = it },
-            onPublish = { publishPhone(it) },
-            onSaveName = { newName ->
-                val nm = newName.trim().ifBlank { "Me" }
-                val rebuilt = runCatching {
-                    JSONObject(SealCore.cardFor(identity.optString("identity_seed"), identity.optString("device_seed"), nm))
-                }.getOrNull()
-                if (rebuilt != null) {
-                    // reassign a fresh object so the card/QR recompose; identity_pub/address stay stable.
-                    val next = JSONObject(identity.toString())
-                        .put("name", nm).put("card", rebuilt.optString("card")).put("address", rebuilt.optString("address"))
-                    store.saveIdentity(next)
-                    identity = next
-                    android.widget.Toast.makeText(ctx, "Name saved — your contact card now shows \"$nm\"", android.widget.Toast.LENGTH_SHORT).show()
-                }
-            },
-            onSaveHost = { h ->
-                Server.host = h
-                store.saveServerHost(h)
-                android.widget.Toast.makeText(ctx, "Server set to $h", android.widget.Toast.LENGTH_SHORT).show()
-            },
-        )
-        else -> ChatListScreen(
-            contacts = contacts,
-            hidden = hidden,
-            onOpen = { openChat = it },
-            onAdd = { showNew = true; scanned = null },
-            onDelete = { deleteChat(it) },
-            tab = tab,
-            onTab = { tab = it },
-            onGoLive = { liveSetup = emptySet() },
-            onWatchLive = { watchingLive = it },
-        )
     }
 }
 

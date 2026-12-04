@@ -50,6 +50,9 @@ object SealCore {
     private external fun nativeLiveOpenSegment(stream: String, from: String, keysJson: String, inPath: String, outPath: String): String
     private external fun nativeLiveInvite(identitySeed: String, stream: String, epoch: Int, key: String, devicePub: String, meta: String): String
     private external fun nativeLiveAccept(deviceSeed: String, liveJson: String): String
+    private external fun nativeLiveComment(identitySeed: String, stream: String, epoch: Int, key: String, name: String, text: String): String
+    private external fun nativeLiveOpenComment(stream: String, keysJson: String, noteJson: String): String
+    private external fun nativeLiveCheckComment(stream: String, commentJson: String): String
 
     // ── Squad live (Live.kt; seal-ffi/src/live.rs) ──
 
@@ -77,6 +80,16 @@ object SealCore {
 
     /** Check an invite from my mailbox: `{ok, stream, epoch, from, ts, meta, key}`. */
     fun liveAccept(deviceSeed: String, liveJson: String): String = nativeLiveAccept(deviceSeed, liveJson)
+
+    /** Live chat: a signed message -> {ok, comment, note} (note: to the streamer's mailbox). */
+    fun liveComment(identitySeed: String, stream: String, epoch: Int, key: String, name: String, text: String): String =
+        nativeLiveComment(identitySeed, stream, epoch, key, name, text)
+
+    /** The streamer opens a viewer's note -> {ok, comment, from, name, text, ts, epoch}. */
+    fun liveOpenComment(stream: String, keysJson: String, noteJson: String): String = nativeLiveOpenComment(stream, keysJson, noteJson)
+
+    /** A viewer checks a message found in the stream -> {ok, from, name, text, ts}. */
+    fun liveCheckComment(stream: String, commentJson: String): String = nativeLiveCheckComment(stream, commentJson)
 
     /** `{ "protocol":"DSCP-2", "version":2, "chain_id":7789 }` */
     fun version(): String = nativeVersion()

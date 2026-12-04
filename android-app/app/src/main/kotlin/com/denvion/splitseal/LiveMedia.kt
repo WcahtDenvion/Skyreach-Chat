@@ -25,8 +25,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 //
 //   "DLV1" | i64 wall_at_pts0_us | u16 width | u16 height | u16 sps_len | sps | u16 pps_len | pps
 //          | u32 audio_rate (0 = no audio) | u8 channels | u16 asc_len | asc
-//          | u32 frames | per frame: u8 track (1 video, 2 audio) | u8 flags (1 = key frame)
+//          | u32 frames | per frame: u8 track (1 video, 2 audio, 3 chat) | u8 flags (1 = key frame)
 //                                    | i64 pts_us | u32 len | bytes
+//
+// A chat frame is one signed message (UTF-8 JSON, seal-ffi live.rs "comment") at the moment of
+// the stream it was said, so every viewer shows it with that picture, and the segment's
+// signature and chain cover it. Players that predate chat skip track 3.
 //
 // Little-endian. Every segment repeats the codec setup, so a viewer can start at any segment
 // holding a key frame. Video is H.264 (baseline, no B-frames), audio AAC-LC: both phones
@@ -403,6 +407,11 @@ internal class LiveEncoder(private val onSegment: (ByteArray) -> Unit) {
 
     // ── segments ──
 
+    /** A signed chat message (live.rs comment JSON): into the segment being filled now. */
+    fun addChat(comment: String) {
+        synchronized(lock) { pending += LiveFrame(3, false, nowUs(), comment.toByteArray(Charsets.UTF_8)) }
+    }
+
     private fun add(f: LiveFrame) {
         synchronized(lock) {
             if (f.track == 1) {
@@ -416,14 +425,15 @@ internal class LiveEncoder(private val onSegment: (ByteArray) -> Unit) {
     }
 
     private fun cut() {
+        // no picture yet: keep what is waiting (a chat message, say) for the first segment
+        val s = sps ?: return
+        val p = pps ?: return
         val frames: List<LiveFrame>
         synchronized(lock) {
             if (pending.isEmpty()) return
             frames = pending.sortedBy { it.ptsUs }
             pending.clear()
         }
-        val s = sps ?: return
-        val p = pps ?: return
         val a = asc
         val withAudio = audioOn && a != null
         val cfg = LiveConfig(
@@ -431,7 +441,7 @@ internal class LiveEncoder(private val onSegment: (ByteArray) -> Unit) {
             if (withAudio) AUDIO_RATE else 0, if (withAudio) 1 else 0, if (withAudio) a!! else ByteArray(0),
             System.currentTimeMillis() * 1000L - nowUs(),
         )
-        val kept = if (withAudio) frames else frames.filter { it.track == 1 }
+        val kept = if (withAudio) frames else frames.filter { it.track != 2 }
         if (kept.isNotEmpty()) onSegment(LiveFormat.write(cfg, kept))
         val newest = frames.lastOrNull { it.track == 1 }?.ptsUs
         if (cuts++ % 20 == 0 && newest != null) {
@@ -459,8 +469,13 @@ internal class LivePlayer(private val surface: Surface) {
     private val lock = Object()
     private val vq = ArrayDeque<LiveFrame>()
     private val aq = ArrayDeque<LiveFrame>()
+    /** Chat messages, handed to [onChat] when the picture reaches their moment. */
+    private val cq = ArrayDeque<LiveFrame>()
     private val running = AtomicBoolean(true)
     @Volatile private var cfg: LiveConfig? = null
+
+    /** A chat message (signed JSON) whose moment of the stream is on screen now. Video thread. */
+    @Volatile var onChat: ((String) -> Unit)? = null
     @Volatile private var videoCfg: LiveConfig? = null
     @Volatile private var audioCfg: LiveConfig? = null
     private var vcodec: MediaCodec? = null
@@ -500,7 +515,11 @@ internal class LivePlayer(private val surface: Surface) {
             cfg = c
             size = c.width to c.height
             for (f in frames) {
-                if (f.track == 1) vq.addLast(f) else if (f.track == 2 && c.audioRate > 0) aq.addLast(f)
+                when {
+                    f.track == 1 -> vq.addLast(f)
+                    f.track == 2 && c.audioRate > 0 -> aq.addLast(f)
+                    f.track == 3 -> cq.addLast(f)
+                }
                 if (f.track == 1 && f.ptsUs > newestPts) {
                     newestPts = f.ptsUs
                     newestAt = wallUs()
@@ -581,6 +600,7 @@ internal class LivePlayer(private val surface: Surface) {
                     }
                     if (pts < dropBefore) {
                         codec.releaseOutputBuffer(o, false)
+                        chatUpTo(pts) // said just before I joined: shown at once
                         continue
                     }
                     // A frame that is already late after a stall: restart the clock there.
@@ -593,6 +613,7 @@ internal class LivePlayer(private val surface: Surface) {
                     while (running.get() && clock() < pts && clockPts != Long.MIN_VALUE) Thread.sleep(2)
                     codec.releaseOutputBuffer(o, true)
                     shownPts = pts
+                    chatUpTo(pts)
                 }
             } catch (_: InterruptedException) {
                 break
@@ -603,6 +624,15 @@ internal class LivePlayer(private val surface: Surface) {
             }
         }
         releaseVideo()
+    }
+
+    private fun chatUpTo(pts: Long) {
+        val due = synchronized(lock) {
+            if (cq.isEmpty() || cq.first().ptsUs > pts) return
+            buildList { while (cq.isNotEmpty() && cq.first().ptsUs <= pts) add(cq.removeFirst()) }
+        }
+        val cb = onChat ?: return
+        for (f in due) runCatching { cb(String(f.data, Charsets.UTF_8)) }
     }
 
     private fun releaseVideo() {

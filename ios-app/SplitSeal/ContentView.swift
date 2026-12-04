@@ -925,6 +925,25 @@ struct ContentView: View {
     @State private var liveSetup: Set<String>? = nil
     @State private var watchingLive: LiveInvite? = nil
     @ObservedObject private var liveHost = LiveHost.shared
+    /// The live (mine or one I watch) fills the screen, or floats small over the app.
+    @State private var liveFull = true
+
+    /// One live at a time on this phone: while I stream, Watch does nothing.
+    private func startWatching(_ inv: LiveInvite) {
+        guard liveHost.current == nil else { return }
+        watchingLive = inv
+        liveFull = true
+    }
+
+    /// While I stream, Go live opens my live again instead of starting another.
+    private func goLive(_ picked: Set<String>) {
+        if liveHost.current != nil {
+            liveFull = true
+        } else {
+            syncLiveMe()
+            liveSetup = picked
+        }
+    }
 
     /// Who I am and which contacts can share lives with me, for the live threads.
     private func syncLiveMe() {
@@ -1063,57 +1082,73 @@ struct ContentView: View {
     }
 
     var body: some View {
-        Group {
+        // Under a full-screen live the app keeps its state but isn't drawn.
+        let liveCovers = liveFull && (liveHost.current != nil || watchingLive != nil)
+        ZStack {
+            Group {
+                if let setup = liveSetup {
+                    LiveSetupView(friends: LiveMe.current.friends, preselected: setup, onCancel: { liveSetup = nil }) { squad, title in
+                        liveSetup = nil
+                        watchingLive = nil
+                        liveFull = true
+                        liveHost.current = LiveSession(audience: squad, title: title)
+                    }
+                } else if let c = openChat {
+                    ConversationView(
+                        chat: c,
+                        myDeviceSeed: identity["device_seed"] as? String ?? "",
+                        myDevicePub: identity["device_pub"] as? String ?? "",
+                        myIdentitySeed: identity["identity_seed"] as? String ?? "",
+                        myCard: identity["card"] as? String ?? "",
+                        onBack: { openChat = nil },
+                        onGoLive: { goLive([c.identityPub]) },
+                        onWatchLive: { startWatching($0) }
+                    )
+                } else if showNew {
+                    NewContactView(
+                        scanned: scanned,
+                        onScan: { showScanner = true },
+                        onLookup: { phone in Task { if let card = await directoryLookup(phone) { scanned = card } } },
+                        onPasteCode: { c in
+                            if let d = tryParseCard(c) { scanned = d } else { codeError = true }
+                        },
+                        onCancel: { showNew = false; scanned = nil },
+                        onSave: saveContact
+                    )
+                } else if tab == TAB_SETTINGS {
+                    ProfileView(identity: identity, tab: tab, onTab: { tab = $0 }, onSaveName: { saveName($0) }, onPublish: { phone in
+                        var id = identity
+                        id["phone"] = phone
+                        if let data = try? JSONSerialization.data(withJSONObject: id), let json = String(data: data, encoding: .utf8) {
+                            Store.saveIdentity(json)
+                            identity = id
+                        }
+                        let card = identity["card"] as? String ?? ""
+                        Task { _ = await directoryPublish(phone, card) }
+                    })
+                } else {
+                    ChatListView(contacts: contacts, hidden: hidden, onOpen: { openChat = $0 }, onAdd: { showNew = true; scanned = nil }, onDelete: deleteChat, tab: tab, onTab: { tab = $0 },
+                                 onGoLive: { goLive([]) }, onWatchLive: { startWatching($0) })
+                }
+            }
+            .opacity(liveCovers ? 0 : 1)
+            .accessibilityHidden(liveCovers)
+
+            // The live on top: full screen, or floating while the app is used underneath.
             if let host = liveHost.current {
-                LiveHostView(session: host) { summary in
+                LiveHostView(session: host, full: liveFull, onMinimize: { liveFull = false }, onExpand: { liveFull = true }) { summary in
                     liveHost.current = nil
+                    liveFull = true
                     // The fingerprint goes out as an ordinary sealed message: the chain records it.
                     let id = identity
                     Task.detached { await sendLiveSummary(id, summary) }
                 }
-            } else if let setup = liveSetup {
-                LiveSetupView(friends: LiveMe.current.friends, preselected: setup, onCancel: { liveSetup = nil }) { squad, title in
-                    liveSetup = nil
-                    liveHost.current = LiveSession(audience: squad, title: title)
-                }
             } else if let watch = watchingLive {
-                LiveWatchView(inv: watch) { watchingLive = nil }.id(watch.stream)
-            } else if let c = openChat {
-                ConversationView(
-                    chat: c,
-                    myDeviceSeed: identity["device_seed"] as? String ?? "",
-                    myDevicePub: identity["device_pub"] as? String ?? "",
-                    myIdentitySeed: identity["identity_seed"] as? String ?? "",
-                    myCard: identity["card"] as? String ?? "",
-                    onBack: { openChat = nil },
-                    onGoLive: { syncLiveMe(); liveSetup = [c.identityPub] },
-                    onWatchLive: { watchingLive = $0 }
-                )
-            } else if showNew {
-                NewContactView(
-                    scanned: scanned,
-                    onScan: { showScanner = true },
-                    onLookup: { phone in Task { if let card = await directoryLookup(phone) { scanned = card } } },
-                    onPasteCode: { c in
-                        if let d = tryParseCard(c) { scanned = d } else { codeError = true }
-                    },
-                    onCancel: { showNew = false; scanned = nil },
-                    onSave: saveContact
-                )
-            } else if tab == TAB_SETTINGS {
-                ProfileView(identity: identity, tab: tab, onTab: { tab = $0 }, onSaveName: { saveName($0) }, onPublish: { phone in
-                    var id = identity
-                    id["phone"] = phone
-                    if let data = try? JSONSerialization.data(withJSONObject: id), let json = String(data: data, encoding: .utf8) {
-                        Store.saveIdentity(json)
-                        identity = id
-                    }
-                    let card = identity["card"] as? String ?? ""
-                    Task { _ = await directoryPublish(phone, card) }
-                })
-            } else {
-                ChatListView(contacts: contacts, hidden: hidden, onOpen: { openChat = $0 }, onAdd: { showNew = true; scanned = nil }, onDelete: deleteChat, tab: tab, onTab: { tab = $0 },
-                             onGoLive: { syncLiveMe(); liveSetup = [] }, onWatchLive: { watchingLive = $0 })
+                LiveWatchView(inv: watch, full: liveFull, onMinimize: { liveFull = false }, onExpand: { liveFull = true }) {
+                    watchingLive = nil
+                    liveFull = true
+                }
+                .id(watch.stream)
             }
         }
         .fullScreenCover(isPresented: $showScanner) {

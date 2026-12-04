@@ -298,7 +298,207 @@ pub(crate) fn live_accept_json(device_seed_hex: &str, live_json: &str) -> String
     .to_string()
 }
 
+// ── live chat ───────────────────────────────────────────────────────────────
+//
+// A viewer's message is signed by the viewer (identity key, bound to this stream and a time)
+// and travels to the streamer's phone sealed under the live's key, as a small note in the
+// streamer's mailbox (the relay's 15-second "typing" store, which takes JSON up to 1 KB):
+//
+//   note    = {"lc":1, "w": watch id (16 hex), "e": epoch, "b": base58(nonce[24] | ciphertext)}
+//   comment = {"f": viewer identity, "n": name, "t": text, "ts": unix s, "sig": hex}
+//
+// The streamer's phone opens it and puts the comment itself into the next video segment, so
+// every viewer sees it at the same moment of the stream, and it falls under the streamer's
+// signature and segment chain: the live's fingerprint covers what was said as well as what was
+// shown. Each viewer checks the comment's own signature too, so not even the streamer can put
+// words in someone else's mouth. The relays see neither the text nor who wrote it.
+
+/// Longest message (UTF-8 bytes) and name: together they keep a note under the relay's 1 KB.
+const MAX_COMMENT_TEXT: usize = 300;
+const MAX_COMMENT_NAME: usize = 48;
+
+fn comment_digest(stream: &[u8; 32], ts: u64, name: &str, text: &str) -> [u8; 32] {
+    let mut m = Vec::with_capacity(32 + 8 + 8 + name.len() + text.len());
+    m.extend_from_slice(stream);
+    m.extend_from_slice(&ts.to_le_bytes());
+    for part in [name.as_bytes(), text.as_bytes()] {
+        m.extend_from_slice(&(part.len() as u32).to_le_bytes());
+        m.extend_from_slice(part);
+    }
+    sc::hash("DSCP-2/live-comment", &m)
+}
+
+fn comment_aad(stream: &[u8; 32], epoch: u32) -> Vec<u8> {
+    let mut a = b"DSCP-2/live-note".to_vec();
+    a.extend_from_slice(stream);
+    a.extend_from_slice(&epoch.to_le_bytes());
+    a
+}
+
+/// The longest prefix of `s` that fits in `max` bytes without cutting a character.
+fn clip(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Check a signed comment from this stream: `(from, name, text, ts)` or why not.
+fn check_comment(stream: &[u8; 32], c: &Value) -> Result<(String, String, String, u64), &'static str> {
+    let s = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+    let Some(from) = hex32(&s("f")) else { return Err("bad sender") };
+    let (name, text) = (s("n"), s("t"));
+    let Some(ts) = c.get("ts").and_then(Value::as_u64) else { return Err("no time") };
+    if text.trim().is_empty() || text.len() > MAX_COMMENT_TEXT || name.len() > MAX_COMMENT_NAME {
+        return Err("bad text");
+    }
+    let Ok(sig) = hex::decode(s("sig")) else { return Err("bad signature") };
+    let Ok(sig): Result<[u8; sc::SIG_LEN], _> = sig.try_into() else { return Err("bad signature") };
+    if !sc::verify_sig(&from, &comment_digest(stream, ts, &name, &text), &sig) {
+        return Err("bad signature");
+    }
+    Ok((hex::encode(from), name, text, ts))
+}
+
+/// Write a message to a live: `{ok, comment, note}`. `comment` is the signed message (the
+/// streamer adds its own straight into the stream); `note` goes to the streamer's mailbox.
+pub(crate) fn live_comment_json(identity_seed_hex: &str, stream_hex: &str, epoch: u32, key_hex: &str, name: &str, text: &str) -> String {
+    let (Some(stream), Some(key)) = (hex32(stream_hex), hex32(key_hex)) else {
+        return bad("bad stream id or key");
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        return bad("empty");
+    }
+    if text.len() > MAX_COMMENT_TEXT {
+        return bad("too long");
+    }
+    let name = clip(name.trim(), MAX_COMMENT_NAME);
+    let me = sc::SignId::from_seed(&seed_from_hex(identity_seed_hex));
+    let from = me.public();
+    let ts = now_unix();
+    let sig = me.sign(&comment_digest(&stream, ts, name, text));
+    // compact inside the note: from | ts | sig | name length | name | text
+    let mut plain = Vec::with_capacity(32 + 8 + sc::SIG_LEN + 1 + name.len() + text.len());
+    plain.extend_from_slice(&from);
+    plain.extend_from_slice(&ts.to_le_bytes());
+    plain.extend_from_slice(&sig);
+    plain.push(name.len() as u8);
+    plain.extend_from_slice(name.as_bytes());
+    plain.extend_from_slice(text.as_bytes());
+    let Ok((ct, nonce)) = sc::aead_seal(&key, &comment_aad(&stream, epoch), &plain) else {
+        return bad("seal failed");
+    };
+    let mut boxed = nonce.to_vec();
+    boxed.extend_from_slice(&ct);
+    let watch = sc::hash("DSCP-2/live-watch", &stream);
+    json!({
+        "ok": true,
+        "comment": { "f": hex::encode(from), "n": name, "t": text, "ts": ts, "sig": hex::encode(sig) },
+        "note": { "lc": 1, "w": hex::encode(&watch[..8]), "e": epoch, "b": bs58::encode(boxed).into_string() },
+    })
+    .to_string()
+}
+
+/// The streamer opens a viewer's note: `{ok, comment, from, name, text, ts, epoch}`.
+/// `keys_json` maps epoch -> key hex, as for segments. Whether `from` may still talk (is in
+/// the squad, was not removed) is the app's call.
+pub(crate) fn live_open_comment_json(stream_hex: &str, keys_json: &str, note_json: &str) -> String {
+    let Some(stream) = hex32(stream_hex) else { return bad("bad stream id") };
+    let Ok(note): Result<Value, _> = serde_json::from_str(note_json) else { return bad("bad note") };
+    let watch = sc::hash("DSCP-2/live-watch", &stream);
+    if note.get("w").and_then(Value::as_str) != Some(hex::encode(&watch[..8]).as_str()) {
+        return bad("another live");
+    }
+    let Some(epoch) = note.get("e").and_then(Value::as_u64).and_then(|e| u32::try_from(e).ok()) else {
+        return bad("bad epoch");
+    };
+    let keys: Value = serde_json::from_str(keys_json).unwrap_or(Value::Null);
+    let Some(key) = keys.get(epoch.to_string()).and_then(Value::as_str).and_then(hex32) else {
+        return bad("no key");
+    };
+    let Ok(boxed) = bs58::decode(note.get("b").and_then(Value::as_str).unwrap_or_default()).into_vec() else {
+        return bad("bad note");
+    };
+    if boxed.len() < sc::NONCE_LEN {
+        return bad("bad note");
+    }
+    let (nonce, ct) = boxed.split_at(sc::NONCE_LEN);
+    let nonce: [u8; sc::NONCE_LEN] = nonce.try_into().expect("nonce");
+    let Ok(plain) = sc::aead_open(&key, &nonce, &comment_aad(&stream, epoch), ct) else {
+        return bad("cannot open");
+    };
+    let head = 32 + 8 + sc::SIG_LEN + 1;
+    if plain.len() < head {
+        return bad("bad note");
+    }
+    let name_len = plain[head - 1] as usize;
+    if plain.len() < head + name_len {
+        return bad("bad note");
+    }
+    let (Ok(name), Ok(text)) = (std::str::from_utf8(&plain[head..head + name_len]), std::str::from_utf8(&plain[head + name_len..])) else {
+        return bad("bad text");
+    };
+    let ts = u64::from_le_bytes(plain[32..40].try_into().expect("8 bytes"));
+    let comment = json!({
+        "f": hex::encode(&plain[..32]),
+        "n": name,
+        "t": text,
+        "ts": ts,
+        "sig": hex::encode(&plain[40..40 + sc::SIG_LEN]),
+    });
+    match check_comment(&stream, &comment) {
+        Ok((from, name, text, ts)) => json!({
+            "ok": true, "comment": comment, "from": from, "name": name, "text": text, "ts": ts, "epoch": epoch,
+        })
+        .to_string(),
+        Err(why) => bad(why),
+    }
+}
+
+/// A viewer checks a comment found in the stream: `{ok, from, name, text, ts}`.
+pub(crate) fn live_check_comment_json(stream_hex: &str, comment_json: &str) -> String {
+    let Some(stream) = hex32(stream_hex) else { return bad("bad stream id") };
+    let Ok(c): Result<Value, _> = serde_json::from_str(comment_json) else { return bad("bad comment") };
+    match check_comment(&stream, &c) {
+        Ok((from, name, text, ts)) => json!({ "ok": true, "from": from, "name": name, "text": text, "ts": ts }).to_string(),
+        Err(why) => bad(why),
+    }
+}
+
 // ── C ABI (iOS) ─────────────────────────────────────────────────────────────
+
+/// # Safety
+/// All pointer arguments must be null or valid NUL-terminated C strings.
+#[no_mangle]
+pub unsafe extern "C" fn ss_live_comment(
+    identity_seed: *const c_char,
+    stream: *const c_char,
+    epoch: u32,
+    key: *const c_char,
+    name: *const c_char,
+    text: *const c_char,
+) -> *mut c_char {
+    to_c(live_comment_json(&cstr(identity_seed), &cstr(stream), epoch, &cstr(key), &cstr(name), &cstr(text)))
+}
+
+/// # Safety
+/// All pointer arguments must be null or valid NUL-terminated C strings.
+#[no_mangle]
+pub unsafe extern "C" fn ss_live_open_comment(stream: *const c_char, keys_json: *const c_char, note_json: *const c_char) -> *mut c_char {
+    to_c(live_open_comment_json(&cstr(stream), &cstr(keys_json), &cstr(note_json)))
+}
+
+/// # Safety
+/// All pointer arguments must be null or valid NUL-terminated C strings.
+#[no_mangle]
+pub unsafe extern "C" fn ss_live_check_comment(stream: *const c_char, comment_json: *const c_char) -> *mut c_char {
+    to_c(live_check_comment_json(&cstr(stream), &cstr(comment_json)))
+}
 
 /// # Safety
 /// Takes no arguments; the result must be released with `ss_free`.
@@ -476,6 +676,51 @@ pub extern "system" fn Java_com_denvion_splitseal_SealCore_nativeLiveAccept<'loc
     ret(env, live_accept_json(&ds, &lj))
 }
 
+#[no_mangle]
+pub extern "system" fn Java_com_denvion_splitseal_SealCore_nativeLiveComment<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    identity_seed: JString<'local>,
+    stream: JString<'local>,
+    epoch: jint,
+    key: JString<'local>,
+    name: JString<'local>,
+    text: JString<'local>,
+) -> jstring {
+    let is = jstr(&mut env, &identity_seed);
+    let st = jstr(&mut env, &stream);
+    let k = jstr(&mut env, &key);
+    let nm = jstr(&mut env, &name);
+    let tx = jstr(&mut env, &text);
+    ret(env, live_comment_json(&is, &st, epoch.max(0) as u32, &k, &nm, &tx))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_denvion_splitseal_SealCore_nativeLiveOpenComment<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    stream: JString<'local>,
+    keys_json: JString<'local>,
+    note_json: JString<'local>,
+) -> jstring {
+    let st = jstr(&mut env, &stream);
+    let ks = jstr(&mut env, &keys_json);
+    let nj = jstr(&mut env, &note_json);
+    ret(env, live_open_comment_json(&st, &ks, &nj))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_denvion_splitseal_SealCore_nativeLiveCheckComment<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    stream: JString<'local>,
+    comment_json: JString<'local>,
+) -> jstring {
+    let st = jstr(&mut env, &stream);
+    let cj = jstr(&mut env, &comment_json);
+    ret(env, live_check_comment_json(&st, &cj))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -618,6 +863,59 @@ mod tests {
         assert_eq!(a["ok"], true);
         assert_eq!(a["key"], "");
         assert_eq!(a["meta"], r#"{"ended":true}"#);
+    }
+
+    #[test]
+    fn comments_reach_the_streamer_and_check_out_for_viewers() {
+        let (viewer_is, viewer_ip, _, _) = person();
+        let s = j(&live_new_json());
+        let (stream, key) = (s["stream"].as_str().unwrap(), s["key"].as_str().unwrap());
+        let c = j(&live_comment_json(&viewer_is, stream, 0, key, "Sam", "nice save 🔥"));
+        assert_eq!(c["ok"], true, "{c}");
+        let note = c["note"].to_string();
+        assert!(!note.contains("nice save") && !note.contains(&viewer_ip), "the relay sees neither text nor sender");
+
+        // the streamer opens it with the live's keys
+        let keys = json!({ "0": key }).to_string();
+        let o = j(&live_open_comment_json(stream, &keys, &note));
+        assert_eq!(o["ok"], true, "{o}");
+        assert_eq!(o["from"], viewer_ip.as_str());
+        assert_eq!(o["name"], "Sam");
+        assert_eq!(o["text"], "nice save 🔥");
+        assert_eq!(o["comment"], c["comment"], "the streamer forwards exactly what the viewer signed");
+
+        // every viewer checks the forwarded comment's own signature
+        let fwd = o["comment"].to_string();
+        assert_eq!(j(&live_check_comment_json(stream, &fwd))["ok"], true);
+        // words put in Sam's mouth (by the streamer or anyone) fail
+        let mut forged = o["comment"].clone();
+        forged["t"] = Value::String("something Sam never said".into());
+        assert_eq!(j(&live_check_comment_json(stream, &forged.to_string()))["reason"], "bad signature");
+        // and a comment cannot be carried into another live
+        let other = j(&live_new_json())["stream"].as_str().unwrap().to_string();
+        assert_eq!(j(&live_check_comment_json(&other, &fwd))["reason"], "bad signature");
+    }
+
+    #[test]
+    fn comment_notes_fit_the_relay_and_need_the_key() {
+        let (is, _, _, _) = person();
+        let s = j(&live_new_json());
+        let (stream, key) = (s["stream"].as_str().unwrap(), s["key"].as_str().unwrap());
+        // the longest message and name allowed, all 4-byte characters: still under the relay's 1 KB
+        let text = "🔥".repeat(MAX_COMMENT_TEXT / 4);
+        let c = j(&live_comment_json(&is, stream, 3, key, &"é".repeat(40), &text));
+        assert_eq!(c["ok"], true, "{c}");
+        assert!(c["note"].to_string().len() < 1024, "{}", c["note"].to_string().len());
+        assert_eq!(j(&live_comment_json(&is, stream, 0, key, "x", &"a".repeat(MAX_COMMENT_TEXT + 1)))["reason"], "too long");
+        assert_eq!(j(&live_comment_json(&is, stream, 0, key, "x", "   "))["reason"], "empty");
+
+        let note = c["note"].to_string();
+        // someone without the key (the relay, or a removed viewer after the key changed) can't open it
+        let other_key = j(&live_key_json())["key"].as_str().unwrap().to_string();
+        assert_eq!(j(&live_open_comment_json(stream, &json!({ "3": other_key }).to_string(), &note))["reason"], "cannot open");
+        assert_eq!(j(&live_open_comment_json(stream, &json!({ "0": key }).to_string(), &note))["reason"], "no key");
+        let other = j(&live_new_json())["stream"].as_str().unwrap().to_string();
+        assert_eq!(j(&live_open_comment_json(&other, &json!({ "3": key }).to_string(), &note))["reason"], "another live");
     }
 
     #[test]

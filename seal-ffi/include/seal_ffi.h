@@ -162,6 +162,14 @@ char *ss_live_open_segment(const char *stream, const char *from, const char *key
 char *ss_live_invite(const char *identity_seed, const char *stream, uint32_t epoch,
                      const char *key, const char *device_pub, const char *meta);
 char *ss_live_accept(const char *device_seed, const char *live_json);
+/* Live chat. ss_live_comment -> {ok, comment, note}: `comment` is the signed message (the
+ * streamer puts its own into the stream), `note` goes to the streamer's mailbox (/typing).
+ * ss_live_open_comment: the streamer opens a note -> {ok, comment, from, name, text, ts, epoch}.
+ * ss_live_check_comment: a viewer checks a comment found in the stream -> {ok, from, name, text, ts}. */
+char *ss_live_comment(const char *identity_seed, const char *stream, uint32_t epoch,
+                      const char *key, const char *name, const char *text);
+char *ss_live_open_comment(const char *stream, const char *keys_json, const char *note_json);
+char *ss_live_check_comment(const char *stream, const char *comment_json);
 
 /* Free a string returned by any ss_* function. Safe on NULL. */
 void ss_free(char *ptr);
