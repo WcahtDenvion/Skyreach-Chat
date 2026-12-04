@@ -91,36 +91,36 @@ import java.util.Date
 import java.util.Locale
 
 // ─────────────────────────────── palette ────────────────────────────────────
-private val Blue = Color(0xFF2E9BF6)
-private val ScreenBg = Color(0xFFFFFFFF)
+internal val Blue = Color(0xFF2E9BF6)
+internal val ScreenBg = Color(0xFFFFFFFF)
 private val ConvBg = Color(0xFFE8F1F8)
 private val Incoming = Color(0xFFFFFFFF)
 private val Outgoing = Color(0xFFD3EAFB)
-private val Ink = Color(0xFF101720)
-private val Sub = Color(0xFF8C99A6)
-private val Hair = Color(0xFFECEFF2)
-private val Green = Color(0xFF33C15A)
-private val BarActive = Color(0x1A101720)  // pill behind the selected tab (soft grey on glass)
-private val BarEdge = Color(0x99FFFFFF)    // hairline highlight around the glass
-private val BarShadow = Color(0x26000000)  // soft drop shadow (API 28+ honours the colour)
-private val BadgeRed = Color(0xFFF03D3D)
+internal val Ink = Color(0xFF101720)
+internal val Sub = Color(0xFF8C99A6)
+internal val Hair = Color(0xFFECEFF2)
+internal val Green = Color(0xFF33C15A)
+internal val BarActive = Color(0x1A101720)  // pill behind the selected tab (soft grey on glass)
+internal val BarEdge = Color(0x99FFFFFF)    // hairline highlight around the glass
+internal val BarShadow = Color(0x26000000)  // soft drop shadow (API 28+ honours the colour)
+internal val BadgeRed = Color(0xFFF03D3D)
 
 /**
  * Frosted-glass for the floating bar, matching iOS `.ultraThinMaterial`: whatever scrolls
  * underneath is blurred and tinted white. Real backdrop blur needs API 31+; below that haze
  * falls back to a plain translucent scrim, which still reads as glass.
  */
-private val Glass = HazeStyle(
+internal val Glass = HazeStyle(
     tint = Color.White.copy(alpha = 0.72f),
     blurRadius = 20.dp,
     noiseFactor = 0.03f,
 )
 
 // Bottom-bar tabs, left to right.
-private const val TAB_CONTACTS = 0
-private const val TAB_CALLS = 1
-private const val TAB_CHATS = 2
-private const val TAB_SETTINGS = 3
+internal const val TAB_CONTACTS = 0
+internal const val TAB_CALLS = 1
+internal const val TAB_CHATS = 2
+internal const val TAB_SETTINGS = 3
 private val AvatarColors = listOf(
     Color(0xFF5B8DEF), Color(0xFFEF6F6C), Color(0xFF3FBF8F), Color(0xFFF0A84A),
     Color(0xFF9B7EDE), Color(0xFF48B0C7), Color(0xFFE07AAE),
@@ -141,12 +141,20 @@ private fun relLabel(targetUnixSecs: Long): String {
         else -> "${s / 86400}d"
     }
 }
-private fun avatarColor(name: String) = AvatarColors[(name.hashCode() and 0x7fffffff) % AvatarColors.size]
-private fun initials(name: String) =
+internal fun avatarColor(name: String) = AvatarColors[(name.hashCode() and 0x7fffffff) % AvatarColors.size]
+internal fun initials(name: String) =
     name.trim().split(" ").filter { it.isNotEmpty() }.take(2).joinToString("") { it.first().uppercase() }
 
 // ─────────────────────────────── models ─────────────────────────────────────
-private data class Chat(val name: String, val last: String, val time: String, val unread: Int = 0, val devicePub: String = "", val identityPub: String = "", val isContact: Boolean = false)
+internal data class Chat(
+    val name: String, val last: String, val time: String, val unread: Int = 0,
+    val devicePub: String = "", val identityPub: String = "", val isContact: Boolean = false,
+    /** A group chat's id (Groups.kt); then identityPub is the transcript key "g:<id>". */
+    val group: String = "",
+    /** When the last message was, for the order of the list (0 = never). */
+    val ts: Long = 0L,
+    val fav: Boolean = false,
+)
 
 private enum class Kind { TEXT, IMAGE, VOICE, FILE }
 
@@ -175,7 +183,7 @@ private fun sizeLabel(bytes: Long): String = when {
 }
 
 /** True for anything we cannot render inline and therefore treat as a document. */
-private fun isFileMime(mime: String) =
+internal fun isFileMime(mime: String) =
     !(mime.startsWith("image/") || mime.startsWith("video/"))
 private enum class State {
     PLAIN, SEALING, OPENED,
@@ -212,6 +220,10 @@ private data class Msg(
      *  gradient halo. Not persisted: a timelock opens once, and reopening the chat later should
      *  show an ordinary photo, not a fresh celebration. */
     val justRevealed: Boolean = false,
+    /** Who sent it, in a group chat (shown above the text); "" in a 1:1 chat. */
+    val from: String = "",
+    /** A line about the group itself ("Maya added Tef"), shown as a small centred note. */
+    val sys: Boolean = false,
 )
 
 /** Give up opening a seal after this many *permanent* failures (see `openFailures`). Generous
@@ -251,7 +263,7 @@ private fun seedThread(): List<Msg> = listOf(
 )
 
 // ─────────────────────── identity + contacts (persisted) ────────────────────
-private data class Contact(val name: String, val address: String, val devicePub: String, val identityPub: String, val phone: String)
+internal data class Contact(val name: String, val address: String, val devicePub: String, val identityPub: String, val phone: String)
 
 private class Store(ctx: Context) {
     private val p = ctx.getSharedPreferences("denvion", Context.MODE_PRIVATE)
@@ -369,17 +381,72 @@ private class Store(ctx: Context) {
         // Sent AS a document. Not derivable from the mime: a photo sent deliberately as a file
         // has an image mime but must still come back as a file bubble after a restart.
         asFile: Boolean = false,
-    ): Boolean {
+        // In a group chat: who sent it (identity pub) and the name to show above it.
+        from: String = "",
+        fromName: String = "",
+        // A line about the group itself rather than a message.
+        sys: Boolean = false,
+    ): Boolean { synchronized(this) {
         if (peer.isBlank()) return false
         val a = thread(peer)
         for (i in 0 until a.length()) if (a.getJSONObject(i).optString("id") == id) return false
-        a.put(
-            JSONObject().put("id", id).put("text", text).put("incoming", incoming)
-                .put("ts", System.currentTimeMillis()).put("media", media).put("mime", mime)
-                .put("destroy_at", destroyAt).put("read", false).put("file", asFile)
-        )
+        val o = JSONObject().put("id", id).put("text", text).put("incoming", incoming)
+            .put("ts", System.currentTimeMillis()).put("media", media).put("mime", mime)
+            .put("destroy_at", destroyAt).put("read", false).put("file", asFile)
+            // "seen" is MY reading of an incoming message (the unread count); "read" is the
+            // other person's receipt for one of mine.
+            .put("seen", !incoming)
+        if (from.isNotBlank()) o.put("from", from).put("from_name", fromName)
+        if (sys) o.put("sys", true)
+        a.put(o)
         p.edit().putString("thread_$peer", a.toString()).apply()
         return true
+    } }
+
+    /** The newest entry of a conversation and how many incoming ones I haven't seen. */
+    fun threadSummary(peer: String): Pair<JSONObject?, Int> {
+        val a = thread(peer)
+        if (a.length() == 0) return null to 0
+        // Messages from before unread counts existed count as seen, or every old chat would
+        // light up the first time this version opens.
+        val since = unreadSince()
+        var unread = 0
+        for (i in 0 until a.length()) {
+            val o = a.getJSONObject(i)
+            if (o.optBoolean("incoming") && !o.optBoolean("seen", true) && o.optLong("ts") >= since && !o.optBoolean("sys")) unread++
+        }
+        return a.getJSONObject(a.length() - 1) to unread
+    }
+
+    /** I opened the chat: everything in it is seen. */
+    fun markThreadSeen(peer: String) { synchronized(this) {
+        if (peer.isBlank()) return
+        val a = thread(peer)
+        var changed = false
+        for (i in 0 until a.length()) {
+            val o = a.getJSONObject(i)
+            if (o.optBoolean("incoming") && !o.optBoolean("seen", true)) {
+                o.put("seen", true)
+                changed = true
+            }
+        }
+        if (changed) p.edit().putString("thread_$peer", a.toString()).apply()
+    } }
+
+    fun unreadSince(): Long {
+        val t = p.getLong("unread_since", 0L)
+        if (t > 0L) return t
+        val now = System.currentTimeMillis()
+        p.edit().putLong("unread_since", now).apply()
+        return now
+    }
+
+    /** Chats starred as favourites (transcript keys). */
+    fun favourites(): Set<String> = p.getStringSet("favourites", emptySet()) ?: emptySet()
+    fun setFavourite(key: String, on: Boolean) {
+        val s = favourites().toMutableSet()
+        if (on) s.add(key) else s.remove(key)
+        p.edit().putStringSet("favourites", s).apply()
     }
 
     /**
@@ -419,7 +486,7 @@ private class Store(ctx: Context) {
      * than a local counter: the receipt travels with the seal id and nothing else identifies the
      * message on both devices.
      */
-    fun markThreadRead(peer: String, sealId: String): Boolean {
+    fun markThreadRead(peer: String, sealId: String): Boolean { synchronized(this) {
         if (peer.isBlank() || sealId.isBlank()) return false
         val a = thread(peer)
         for (i in 0 until a.length()) {
@@ -431,7 +498,7 @@ private class Store(ctx: Context) {
             }
         }
         return false
-    }
+    } }
     fun clearThread(peer: String) { if (peer.isNotBlank()) p.edit().remove("thread_$peer").apply() }
 
     /** Drop a self-destructed item from the durable transcript so it never comes back on reopen. */
@@ -474,6 +541,100 @@ private fun loadContacts(store: Store): List<Contact> {
         val o = a.getJSONObject(it)
         Contact(o.optString("name"), o.optString("address"), o.optString("device_pub"), o.optString("identity_pub"), o.optString("phone"))
     }
+}
+
+/** Where an opened message belongs (see [routeIncoming]). */
+private data class Routed(
+    /** Transcript key: the sender's identity pub, or "g:<id>" for a group. */
+    val key: String,
+    /** What to show: a group message without its envelope, a group change as a sentence. */
+    val text: String,
+    /** In a group: who sent it, and the name to show above it. */
+    val from: String = "",
+    val fromName: String = "",
+    val sys: Boolean = false,
+    val group: Group? = null,
+)
+
+/** The name I know someone by: my contact name, else [fallback]. */
+private fun knownName(store: Store, identityPub: String, fallback: String): String {
+    val a = store.contacts()
+    for (i in 0 until a.length()) {
+        val o = a.getJSONObject(i)
+        if (o.optString("identity_pub") == identityPub) return o.optString("name").ifBlank { fallback }
+    }
+    return fallback
+}
+
+/**
+ * Route an opened message. A 1:1 message stays with its sender. A group message (Groups.kt)
+ * brings the group up to date and goes to the group's transcript. null = a group message this
+ * phone must drop (not from a member).
+ */
+private fun routeIncoming(groups: GroupStore, store: Store, me: String, sender: String, cardName: String, text: String): Routed? {
+    val env = GroupEnvelope.parse(text) ?: return Routed(sender, text)
+    val name = knownName(store, sender, env.group.member(sender)?.name ?: cardName.ifBlank { "Someone" })
+    val up = applyGroupEnvelope(groups, env, sender, name, me) ?: run {
+        android.util.Log.w("Groups", "dropped a message for group ${env.group.id.take(8)} from ${sender.take(12)}")
+        return null
+    }
+    return Routed(up.group.key, up.line, sender, name, up.system, up.group)
+}
+
+/** The name in a seal's sender card ("" if none). */
+private fun cardNameOf(bundle: JSONObject): String {
+    val card = bundle.optString("sender_card")
+    if (card.isBlank()) return ""
+    val parsed = runCatching { JSONObject(SealCore.parseCard(card)) }.getOrNull() ?: return ""
+    return if (parsed.optBoolean("ok")) parsed.optString("name") else ""
+}
+
+/** "1 person", "3 people". */
+private fun people(n: Int) = if (n == 1) "1 person" else "$n people"
+
+/** The line under a chat's name: its newest message. */
+private fun previewOf(o: JSONObject, group: Boolean): String {
+    if (o.optBoolean("sys")) return o.optString("text")
+    val mime = o.optString("mime")
+    val text = o.optString("text")
+    val body = when {
+        mime.isBlank() && o.optString("media").isBlank() -> text
+        o.optBoolean("file") || isFileMime(mime) -> "📄 $text"
+        mime.startsWith("video") -> "🎥 " + text.ifBlank { "Video" }
+        else -> "📷 " + text.ifBlank { "Photo" }
+    }.lineSequence().firstOrNull().orEmpty()
+    val who = when {
+        !o.optBoolean("incoming") -> "You: "
+        group -> o.optString("from_name").ifBlank { "Someone" } + ": "
+        else -> ""
+    }
+    return who + body
+}
+
+/** The Chats tab: every conversation that has messages, and every group, newest first. */
+private fun buildChatRows(store: Store, contacts: List<Contact>, groups: List<Group>): List<Chat> {
+    val favs = store.favourites()
+    val rows = ArrayList<Chat>()
+    for (c in contacts.distinctBy { it.identityPub }) {
+        if (c.identityPub.isBlank()) continue
+        val (last, unread) = store.threadSummary(c.identityPub)
+        // Someone never talked to is under New chat and Contacts, not here.
+        if (last == null) continue
+        val ts = last.optLong("ts")
+        rows += Chat(
+            c.name, previewOf(last, false), chatTime(ts), unread, c.devicePub, c.identityPub,
+            isContact = true, ts = ts, fav = c.identityPub in favs,
+        )
+    }
+    for (g in groups) {
+        val (last, unread) = store.threadSummary(g.key)
+        val ts = last?.optLong("ts") ?: g.version
+        rows += Chat(
+            g.name, last?.let { previewOf(it, true) } ?: "", chatTime(ts), unread,
+            identityPub = g.key, group = g.id, ts = ts, fav = g.key in favs,
+        )
+    }
+    return rows.sortedByDescending { it.ts }
 }
 
 // ── Configurable backend: relay + 3 gateways + directory all live on ONE host. ──
@@ -1169,7 +1330,7 @@ private fun notifyMessage(ctx: Context, title: String, text: String) {
 }
 
 @Composable
-private fun SystemBars(color: Color, darkIcons: Boolean) {
+internal fun SystemBars(color: Color, darkIcons: Boolean) {
     val view = LocalView.current
     if (!view.isInEditMode) {
         SideEffect {
@@ -1188,6 +1349,10 @@ private fun App(proto: String) {
     var identity by remember { mutableStateOf(loadOrCreateIdentity(store)) }
     var contacts by remember { mutableStateOf(loadContacts(store)) }
     var hidden by remember { mutableStateOf(store.hiddenChats()) }
+    val groupStore = remember { GroupStore(ctx) }
+    /** Bumped whenever a message or a group changes, so the chat list reads the store again. */
+    var listTick by remember { mutableStateOf(0) }
+    val myIdentityPub = identity.optString("identity_pub")
     // My own inbox tag — every seal addressed to me lands here; also purged when I delete a chat.
     val myTag = remember {
         val dp = identity.optString("device_pub")
@@ -1269,7 +1434,7 @@ private fun App(proto: String) {
                     val readSeal = rc.optString("read_seal")
                     val by = rc.optString("by")
                     if (readSeal.isNotBlank() && by.isNotBlank() && store.markThreadRead(by, readSeal)) {
-                        contacts = loadContacts(store) // refresh so the list reflects it
+                        listTick++ // refresh so the list reflects it
                     }
                 }
                 if (item.has("receipt")) continue
@@ -1311,12 +1476,23 @@ private fun App(proto: String) {
                 val sender = bundle.optString("sender_id_pub")
                 var senderName = "New message"
                 val senderCard = bundle.optString("sender_card")
+                var senderParsed: JSONObject? = null
                 if (senderCard.isNotBlank()) {
                     val parsed = runCatching { JSONObject(SealCore.parseCard(senderCard)) }.getOrNull()
                     if (parsed != null && parsed.optBoolean("ok")) {
                         senderName = parsed.optString("name").ifBlank { senderName }
-                        if (store.addContactFromCard(parsed)) contacts = loadContacts(store)
+                        senderParsed = parsed
                     }
+                }
+                // Someone who messages me becomes a contact I can reply to; everyone in a group
+                // I'm in does not.
+                fun keepSender(r: Routed) {
+                    if (r.group != null) return
+                    senderParsed?.let { if (store.addContactFromCard(it)) contacts = loadContacts(store) }
+                }
+                fun notify(r: Routed, text: String) {
+                    if (r.group == null) notifyMessage(ctx, senderName, text)
+                    else notifyMessage(ctx, r.group.name, if (r.sys) text else "${r.fromName}: $text")
                 }
 
                 // Media must use the manifest/chunk path. The text opener deliberately refuses
@@ -1327,17 +1503,25 @@ private fun App(proto: String) {
                     }
                     if (got != null) {
                         seenGlobal.add(sealId)
+                        val r = routeIncoming(groupStore, store, myIdentityPub, sender, senderName, got.caption)
+                        if (r == null) {
+                            runCatching { java.io.File(got.path).delete() }
+                            continue
+                        }
+                        keepSender(r)
                         val asFile = got.kind == "file" || isFileMime(got.mime)
-                        val label = if (asFile) splitFileCaption(got.caption).first
-                        else got.caption.ifBlank { if (got.mime.startsWith("video")) "Video" else "Photo" }
-                        if (store.addInbox(myTag, sealId, label, sender)) {
+                        val label = if (asFile) splitFileCaption(r.text).first
+                        else r.text.ifBlank { if (got.mime.startsWith("video")) "Video" else "Photo" }
+                        if (store.addInbox(myTag, sealId, label, r.key)) {
                             store.addThreadMsg(
-                                sender, sealId, label, true,
+                                r.key, sealId, label, true,
                                 media = got.path, mime = got.mime,
                                 destroyAt = bundle.optLong("destroy_at"), asFile = asFile,
+                                from = r.from, fromName = r.fromName,
                             )
-                            notifyMessage(ctx, senderName, label)
+                            notify(r, label)
                         }
+                        listTick++
                     }
                     continue
                 }
@@ -1348,13 +1532,20 @@ private fun App(proto: String) {
                 if (opened != null && opened.optBoolean("ok")) {
                     seenGlobal.add(sealId)
                     android.util.Log.i("SealPoll", "chat list opened ${sealId.take(12)}")
-                    val text = opened.optString("plaintext")
-                    if (store.addInbox(myTag, sealId, text, sender)) {
+                    val r = routeIncoming(groupStore, store, myIdentityPub, sender, senderName, opened.optString("plaintext"))
+                        ?: continue
+                    keepSender(r)
+                    val text = r.text
+                    if (store.addInbox(myTag, sealId, text, r.key)) {
                         // Carry the destroy deadline, or a self-destructing text received while
                         // the chat is closed is persisted with destroyAt = 0 and never burns.
-                        store.addThreadMsg(sender, sealId, text, true, destroyAt = bundle.optLong("destroy_at"))
-                        notifyMessage(ctx, senderName, text)
+                        store.addThreadMsg(
+                            r.key, sealId, text, true, destroyAt = bundle.optLong("destroy_at"),
+                            from = r.from, fromName = r.fromName, sys = r.sys,
+                        )
+                        notify(r, text)
                     }
+                    listTick++
                 }
             }
             delay(CHAT_LIST_POLL_MILLIS)
@@ -1382,7 +1573,8 @@ private fun App(proto: String) {
         )
     }
 
-    fun deleteChat(c: Chat) {
+    /** Contacts tab (or a demo chat): the person and the conversation go. */
+    fun deleteContact(c: Chat) {
         if (c.isContact) {
             store.removeContact(c.identityPub, c.name)
             store.clearInboxFrom(myTag, c.identityPub)
@@ -1392,7 +1584,100 @@ private fun App(proto: String) {
             store.hideChat(c.name)
             hidden = store.hiddenChats()
         }
+        listTick++
     }
+
+    // ── Groups (Groups.kt) ──
+    /** The device key to seal to: my own saved contact's (checked from their card) if I have one. */
+    fun groupKeyFor(m: GroupMember): String =
+        contacts.firstOrNull { it.identityPub == m.identityPub && it.devicePub.isNotBlank() }?.devicePub ?: m.devicePub
+    fun memberName(m: GroupMember) = knownName(store, m.identityPub, m.name)
+    fun groupNote(g: Group, line: String) {
+        store.addThreadMsg(g.key, "sys-${System.nanoTime()}", line, false, sys = true)
+    }
+    /** Tell everyone in [g] (and [extra]) about a change. */
+    fun groupShout(g: Group, event: String, body: String, extra: List<GroupMember> = emptyList()) {
+        val seed = identity.optString("identity_seed")
+        val card = identity.optString("card")
+        scope.launch {
+            val ids = withContext(Dispatchers.IO) {
+                groupSendText(g, myIdentityPub, seed, card, event, body, keyFor = ::groupKeyFor, extra = extra)
+            }
+            val wanted = (groupRecipients(g, myIdentityPub) + extra).isNotEmpty()
+            if (wanted && ids.isEmpty()) {
+                android.widget.Toast.makeText(ctx, "Couldn't reach the server: the group wasn't told", android.widget.Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+    fun createGroup(name: String, picked: List<Contact>) {
+        val me = GroupMember(identity.optString("name").ifBlank { "Me" }, myIdentityPub, identity.optString("device_pub"))
+        val members = listOf(me) + picked.filter { it.identityPub != myIdentityPub }
+            .distinctBy { it.identityPub }.map { GroupMember(it.name, it.identityPub, it.devicePub) }
+        val g = Group(newGroupId(), cleanGroupText(name, 60).ifBlank { "Group" }, myIdentityPub, nextGroupVersion(0), members)
+        groupStore.save(g)
+        groupNote(g, "You created the group “${g.name}”")
+        groupShout(g, "new", "")
+        listTick++
+        openChat = Chat(g.name, "", "", identityPub = g.key, group = g.id)
+    }
+    fun addMembers(g: Group, picked: List<Contact>) {
+        val added = picked.filter { !g.has(it.identityPub) }.distinctBy { it.identityPub }
+            .map { GroupMember(it.name, it.identityPub, it.devicePub) }
+        if (added.isEmpty()) return
+        val next = g.copy(members = (g.members + added).take(GROUP_MAX_MEMBERS), version = nextGroupVersion(g.version))
+        groupStore.save(next)
+        val names = added.joinToString(", ") { it.name }
+        groupNote(next, "You added $names")
+        groupShout(next, "upd", "added $names")
+        listTick++
+    }
+    fun removeMember(g: Group, m: GroupMember) {
+        val next = g.copy(members = g.members.filter { it.identityPub != m.identityPub }, version = nextGroupVersion(g.version))
+        groupStore.save(next)
+        groupNote(next, "You removed ${memberName(m)}")
+        // They get it too, so their phone knows they are out.
+        groupShout(next, "upd", "removed ${m.name}", extra = listOf(m))
+        listTick++
+    }
+    fun renameGroup(g: Group, name: String) {
+        val next = g.copy(name = cleanGroupText(name, 60).ifBlank { g.name }, version = nextGroupVersion(g.version))
+        groupStore.save(next)
+        groupNote(next, "You named the group “${next.name}”")
+        groupShout(next, "upd", "named the group “${next.name}”")
+        listTick++
+    }
+    fun leaveGroup(g: Group) {
+        if (g.gone) return
+        groupShout(g, "left", "") // with the group as it was: everyone takes me out of their list
+        groupStore.save(withoutMember(g, myIdentityPub).copy(gone = true))
+        groupNote(g, "You left")
+        listTick++
+    }
+
+    /** Chats tab: the conversation goes; the contact stays. A group is left first. */
+    fun deleteChat(c: Chat) {
+        if (c.group.isNotBlank()) {
+            groupStore.get(c.group)?.let { leaveGroup(it) }
+            groupStore.remove(c.group)
+            store.clearThread(c.identityPub)
+            store.setFavourite(c.identityPub, false)
+        } else if (c.isContact) {
+            store.clearInboxFrom(myTag, c.identityPub)
+            store.clearThread(c.identityPub)
+        } else {
+            deleteContact(c)
+        }
+        listTick++
+    }
+    /** The open chat is gone: the list shows what changed in it. */
+    LaunchedEffect(openChat) { if (openChat == null) listTick++ }
+    val chatRows = remember(contacts, listTick) { buildChatRows(store, contacts, groupStore.all()) }
+    var showNewChat by remember { mutableStateOf(false) }
+    /** Picking people: "new" for a new group, else the id of the group they join. */
+    var pickingFor by remember { mutableStateOf<String?>(null) }
+    /** People picked for a new group, while it is being named. */
+    var naming by remember { mutableStateOf<List<Contact>?>(null) }
+    var groupInfo by remember { mutableStateOf<String?>(null) }
 
     // Tell a freshly-added contact they were added: ship a small hello so THEIR device gets a real
     // inbound event → the chat + a notification appear on their side ("X added you").
@@ -1444,6 +1729,53 @@ private fun App(proto: String) {
                     LiveHost.current.value = LiveSession(ctx, squad, title, mode, sharing = screen)
                 }
                 showLiveNow -> LiveNowScreen(onWatch = startWatching, onClose = { showLiveNow = false })
+                naming != null -> {
+                    val picked = naming.orEmpty()
+                    NameGroupScreen(
+                        identity.optString("name"), picked,
+                        onBack = { naming = null; pickingFor = "new" },
+                        onCreate = { name -> naming = null; createGroup(name, picked) },
+                    )
+                }
+                pickingFor != null -> {
+                    val target = pickingFor
+                    val g = if (target == "new") null else target?.let { groupStore.get(it) }
+                    PickMembersScreen(
+                        title = if (g == null) "Add members" else "Add to ${g.name}",
+                        contacts = contacts,
+                        exclude = g?.members?.map { it.identityPub }?.toSet() ?: setOf(myIdentityPub),
+                        max = GROUP_MAX_MEMBERS - (g?.members?.size ?: 1),
+                        done = if (g == null) "Next" else "Add",
+                        onBack = { pickingFor = null },
+                    ) { picked ->
+                        pickingFor = null
+                        if (g == null) naming = picked else addMembers(g, picked)
+                    }
+                }
+                groupInfo != null -> {
+                    val g = remember(groupInfo, listTick) { groupInfo?.let { groupStore.get(it) } }
+                    if (g == null) {
+                        LaunchedEffect(Unit) { groupInfo = null }
+                    } else {
+                        GroupInfoScreen(
+                            g, myIdentityPub, ::memberName,
+                            onBack = { groupInfo = null },
+                            onAddMembers = { pickingFor = g.id },
+                            onRemove = { m -> removeMember(g, m) },
+                            onRename = { n -> renameGroup(g, n) },
+                            onLeave = { leaveGroup(g) },
+                            onDelete = {
+                                deleteChat(Chat(g.name, "", "", identityPub = g.key, group = g.id))
+                                groupInfo = null
+                                openChat = null
+                            },
+                            onGoLive = {
+                                groupInfo = null
+                                goLive(g.members.map { it.identityPub }.filter { it != myIdentityPub }.toSet())
+                            },
+                        )
+                    }
+                }
                 chat != null -> ConversationScreen(
                     chat,
                     myDeviceSeed = identity.optString("device_seed"),
@@ -1451,7 +1783,13 @@ private fun App(proto: String) {
                     myIdentitySeed = identity.optString("identity_seed"),
                     myCard = identity.optString("card"),
                     store = store,
-                    onGoLive = { goLive(setOf(chat.identityPub)) },
+                    groups = groupStore,
+                    keyFor = ::groupKeyFor,
+                    onGroupInfo = { groupInfo = chat.group },
+                    onGoLive = {
+                        if (chat.group.isBlank()) goLive(setOf(chat.identityPub))
+                        else goLive(groupStore.get(chat.group)?.members?.map { it.identityPub }?.filter { it != myIdentityPub }?.toSet() ?: emptySet())
+                    },
                     onWatchLive = startWatching,
                 ) { openChat = null }
                 showNew -> NewContactScreen(
@@ -1494,7 +1832,24 @@ private fun App(proto: String) {
                         store.addContact(c)
                         contacts = loadContacts(store)
                         scanned?.optString("device_pub")?.let { if (it.isNotBlank()) sendHello(it) }
+                        // Straight into the chat with them, as "New contact" does elsewhere.
+                        val dp = scanned?.optString("device_pub").orEmpty()
+                        val idp = scanned?.optString("identity_pub").orEmpty()
+                        if (dp.isNotBlank() && idp.isNotBlank()) {
+                            openChat = Chat(nm, "", "", devicePub = dp, identityPub = idp, isContact = true)
+                        }
                         showNew = false; scanned = null
+                    },
+                )
+                showNewChat -> NewChatScreen(
+                    contacts = contacts,
+                    onClose = { showNewChat = false },
+                    onNewGroup = { showNewChat = false; pickingFor = "new" },
+                    onNewContact = { showNewChat = false; scanned = null; showNew = true },
+                    onScan = { showNewChat = false; scanned = null; showNew = true; launchScan() },
+                    onOpen = { c ->
+                        showNewChat = false
+                        openChat = Chat(c.name, "", "", devicePub = c.devicePub, identityPub = c.identityPub, isContact = true)
                     },
                 )
                 tab == TAB_SETTINGS -> ProfileScreen(
@@ -1523,13 +1878,18 @@ private fun App(proto: String) {
                     },
                 )
                 else -> ChatListScreen(
+                    chats = chatRows,
                     contacts = contacts,
-                    hidden = hidden,
-                    onOpen = { openChat = it },
-                    onAdd = { showNew = true; scanned = null },
-                    onDelete = { deleteChat(it) },
+                    demo = CHATS.filter { it.name !in hidden },
                     tab = tab,
                     onTab = { tab = it },
+                    onOpen = { openChat = it },
+                    onNewChat = { showNewChat = true },
+                    onNewGroup = { pickingFor = "new" },
+                    onDeleteChat = { deleteChat(it) },
+                    onDeleteContact = { deleteContact(it) },
+                    onFavourite = { c, on -> store.setFavourite(c.identityPub, on); listTick++ },
+                    onReadAll = { chatRows.forEach { store.markThreadSeen(it.identityPub) }; listTick++ },
                     onGoLive = { goLive(emptySet()) },
                     onWatchLive = startWatching,
                     onLiveNow = { showLiveNow = true },
@@ -1573,189 +1933,18 @@ private suspend fun sendLiveSummary(store: Store, identity: JSONObject, s: LiveS
     }
 }
 
-// ─────────────────────────────── chat list ──────────────────────────────────
-@Composable
-private fun ChatListScreen(
-    contacts: List<Contact>,
-    hidden: Set<String>,
-    onOpen: (Chat) -> Unit,
-    onAdd: () -> Unit,
-    onDelete: (Chat) -> Unit,
-    tab: Int,
-    onTab: (Int) -> Unit,
-    onGoLive: () -> Unit = {},
-    onWatchLive: (LiveInvite) -> Unit = {},
-    onLiveNow: () -> Unit = {},
-) {
-    SystemBars(Blue, darkIcons = false)
-    var pendingDelete by remember { mutableStateOf<Chat?>(null) }
-    val lives by LiveInvites.active.collectAsState()
-    var searching by remember { mutableStateOf(false) }
-    var query by remember { mutableStateOf("") }
-    // real contacts first (address / phone as subtitle), then the demo threads (minus hidden ones)
-    val contactRows = contacts.map {
-        val sub = when {
-            it.address.isNotBlank() -> it.address.take(14) + "… · tap to seal"
-            it.phone.isNotBlank() -> "+855 " + it.phone
-            else -> "tap to seal"
-        }
-        Chat(it.name, sub, "", devicePub = it.devicePub, identityPub = it.identityPub, isContact = true)
-    }
-    // The Contacts tab lists only people you've actually saved; Chats/Calls also show the threads.
-    val all = if (tab == TAB_CONTACTS) contactRows else contactRows + CHATS.filter { it.name !in hidden }
-    val rows = if (query.isBlank()) all else all.filter { it.name.contains(query, ignoreCase = true) }
-    val title = when (tab) {
-        TAB_CONTACTS -> "Contacts"
-        TAB_CALLS -> "Calls"
-        else -> "Denvion"
-    }
-    val hazeState = remember { HazeState() }
-    // The bar is a sibling of the hazed content, never a child of it — haze blurs a node's own
-    // subtree, so nesting the bar inside would feed the bar back into its own backdrop.
-    Box(Modifier.fillMaxSize()) {
-    // The background belongs INSIDE the hazed node — haze blurs that node's own drawing, so a
-    // backdrop painted by the parent would leave the glass sampling transparent pixels.
-    Column(Modifier.fillMaxSize().background(ScreenBg).haze(state = hazeState, style = Glass)) {
-        Row(
-            Modifier.fillMaxWidth().background(Blue).padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(Icons.Filled.Shield, null, tint = Color.White, modifier = Modifier.size(24.dp))
-            Spacer(Modifier.width(8.dp))
-            Text(title, color = Color.White, fontSize = 21.sp, fontWeight = FontWeight.Bold)
-            Spacer(Modifier.weight(1f))
-            // Squad live: stream to the friends you pick (LiveScreens.kt)
-            Row(
-                Modifier.clip(RoundedCornerShape(16.dp)).background(Color(0x33FFFFFF)).clickable(onClick = onGoLive)
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(Icons.Filled.Videocam, null, tint = Color.White, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("Go live", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-            }
-        }
-        // friends live right now, and you're invited
-        for (inv in LiveInvites.current(lives)) LiveBanner(inv) { onWatchLive(inv) }
-        // public lives anyone can watch, mine excepted
-        LiveInvites.publicNow(lives).size.let { n -> if (n > 0) LiveNowRow(n, onLiveNow) }
-        if (searching) {
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Row(
-                    Modifier.weight(1f).clip(RoundedCornerShape(22.dp)).background(Hair)
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(Icons.Filled.Search, null, tint = Sub, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Box(Modifier.weight(1f)) {
-                        if (query.isEmpty()) Text("Search", color = Sub, fontSize = 15.sp)
-                        BasicTextField(
-                            value = query,
-                            onValueChange = { query = it },
-                            singleLine = true,
-                            textStyle = TextStyle(color = Ink, fontSize = 15.sp),
-                            cursorBrush = Brush.verticalGradient(listOf(Blue, Blue)),
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-                }
-                Spacer(Modifier.width(10.dp))
-                Text(
-                    "Cancel", color = Blue, fontSize = 15.sp,
-                    modifier = Modifier.clickable { searching = false; query = "" },
-                )
-            }
-        }
-        LazyColumn(
-            Modifier.weight(1f),
-            // clear the floating bar + its shadow so the last row stays tappable
-            contentPadding = PaddingValues(bottom = 96.dp),
-        ) {
-            items(rows) { c ->
-                ChatRow(c, onClick = { onOpen(c) }, onLongClick = { pendingDelete = c })
-                Box(Modifier.padding(start = 84.dp).fillMaxWidth().height(1.dp).background(Hair))
-            }
-        }
-    }
-        FloatingActionButton(
-            onClick = onAdd,
-            containerColor = Blue,
-            contentColor = Color.White,
-            modifier = Modifier.align(Alignment.BottomEnd).padding(end = 20.dp, bottom = 104.dp),
-        ) { Icon(Icons.Filled.PersonAdd, "Add contact") }
-        Box(Modifier.align(Alignment.BottomCenter)) {
-            BottomBar(
-                hazeState, tab, onTab,
-                chatBadge = all.sumOf { it.unread },
-                onSearch = { searching = !searching; if (!searching) query = "" },
-            )
-        }
-    }
-
-    pendingDelete?.let { target ->
-        AlertDialog(
-            onDismissRequest = { pendingDelete = null },
-            title = { Text("Delete chat") },
-            text = { Text("Delete your conversation with ${target.name}? This removes it from this device.") },
-            confirmButton = {
-                TextButton(onClick = { onDelete(target); pendingDelete = null }) {
-                    Text("Delete", color = Color(0xFFE0403A), fontWeight = FontWeight.SemiBold)
-                }
-            },
-            dismissButton = { TextButton(onClick = { pendingDelete = null }) { Text("Cancel", color = Sub) } },
-        )
-    }
-}
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun ChatRow(c: Chat, onClick: () -> Unit, onLongClick: () -> Unit) {
-    Row(
-        Modifier.fillMaxWidth()
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Avatar(c.name, 52.dp)
-        Spacer(Modifier.width(14.dp))
-        Column(Modifier.weight(1f)) {
-            Text(c.name, color = Ink, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-            Spacer(Modifier.height(3.dp))
-            Text(c.last, color = Sub, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
-        Spacer(Modifier.width(10.dp))
-        Column(horizontalAlignment = Alignment.End) {
-            Text(c.time, color = if (c.unread > 0) Blue else Sub, fontSize = 12.sp)
-            Spacer(Modifier.height(6.dp))
-            if (c.unread > 0) {
-                Box(
-                    Modifier.size(20.dp).background(Blue, CircleShape),
-                    contentAlignment = Alignment.Center,
-                ) { Text("${c.unread}", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
-            } else {
-                Spacer(Modifier.size(20.dp))
-            }
-        }
-    }
-}
-
 /**
- * Floating bottom bar: a white capsule holding the four tabs, plus a detached round
- * search button. It overlays the content (the lists pad their bottom for it) instead
+ * Floating bottom bar: a white capsule holding the four tabs (search is at the top of the
+ * chat list). It overlays the content (the lists pad their bottom for it) instead
  * of docking to the window edge.
  */
 @Composable
-private fun BottomBar(
+internal fun BottomBar(
     hazeState: HazeState,
     tab: Int,
     onTab: (Int) -> Unit,
     chatBadge: Int = 0,
     settingsAlert: Boolean = false,
-    onSearch: () -> Unit = {},
 ) {
     Row(
         Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 14.dp),
@@ -1778,17 +1967,6 @@ private fun BottomBar(
             NavItem(Icons.Filled.ChatBubble, "Chats", tab == TAB_CHATS, badge = chatBadge) { onTab(TAB_CHATS) }
             NavItem(Icons.Filled.Settings, "Settings", tab == TAB_SETTINGS, dot = settingsAlert) { onTab(TAB_SETTINGS) }
         }
-        Box(
-            Modifier.size(58.dp)
-                // Keep this faint: the surface is translucent, so the shadow shows THROUGH the
-                // glass and a normal-strength one greys the whole bar out.
-                .shadow(6.dp, CircleShape, clip = false, ambientColor = BarShadow, spotColor = BarShadow)
-                .hazeChild(state = hazeState, shape = CircleShape, style = Glass)
-                .border(1.dp, BarEdge, CircleShape)
-                .clip(CircleShape)
-                .clickable(onClick = onSearch),
-            contentAlignment = Alignment.Center,
-        ) { Icon(Icons.Filled.Search, "Search", tint = Ink, modifier = Modifier.size(26.dp)) }
     }
 }
 
@@ -2244,6 +2422,10 @@ private fun ConversationScreen(
     myIdentitySeed: String,
     myCard: String,
     store: Store,
+    groups: GroupStore,
+    /** The device key a group member's copy is sealed to. */
+    keyFor: (GroupMember) -> String = { it.devicePub },
+    onGroupInfo: () -> Unit = {},
     onGoLive: () -> Unit = {},
     onWatchLive: (LiveInvite) -> Unit = {},
     onBack: () -> Unit,
@@ -2251,8 +2433,11 @@ private fun ConversationScreen(
     SystemBars(Color.White, darkIcons = true)
     BackHandler(onBack = onBack)
 
-    // A "real" conversation is linked to a contact's device key (vs. the demo threads).
-    val real = chat.devicePub.isNotBlank()
+    // A group chat (Groups.kt): `chat.identityPub` is its transcript key "g:<id>".
+    val isGroup = chat.group.isNotBlank()
+    var group by remember { mutableStateOf(if (isGroup) groups.get(chat.group) else null) }
+    // A "real" conversation is linked to a contact's device key or is a group (vs. the demo threads).
+    val real = chat.devicePub.isNotBlank() || isGroup
     // My own inbox tag: every message sealed TO me lands here, and I poll it to receive.
     val myTag = remember(myDevicePub) {
         if (myDevicePub.isBlank()) ""
@@ -2308,6 +2493,8 @@ private fun ConversationScreen(
                             // reopen, and a receipt arriving later can still find the message
                             read = o.optBoolean("read"),
                             sealId = o.optString("id"),
+                            from = if (o.has("from")) o.optString("from_name").ifBlank { "Someone" } else "",
+                            sys = o.optBoolean("sys"),
                         )
                     )
                 }
@@ -2333,6 +2520,11 @@ private fun ConversationScreen(
     var pendingOriginal by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) { if (messages.isNotEmpty()) listState.scrollToItem(messages.lastIndex) }
+    // Open = seen: the chat list's unread count for this chat goes to zero.
+    DisposableEffect(chat.identityPub) {
+        if (real) store.markThreadSeen(chat.identityPub)
+        onDispose { if (real) store.markThreadSeen(chat.identityPub) }
+    }
 
     // Opening the chat acknowledges everything in it — WhatsApp's semantics, and the fix for
     // "the tick never turns blue if the app was closed when the message arrived".
@@ -2472,33 +2664,44 @@ private fun ConversationScreen(
                     }
                     if (got != null) {
                         seen.add(sealId)
+                        val sender = bundle.optString("sender_id_pub")
+                        // A group's photo carries the group in front of its caption (Groups.kt).
+                        val r = routeIncoming(groups, store, myIdentityPub, sender, cardNameOf(bundle), got.caption)
+                        if (r == null) {
+                            runCatching { java.io.File(got.path).delete() }
+                            continue
+                        }
                         // A photo we have opened and are about to show counts as read too — the
                         // text path already reported back, media did not, so a photo's R never
-                        // turned blue however long the recipient looked at it.
-                        if (!store.hasReceipted(sealId)) {
+                        // turned blue however long the recipient looked at it. Only to the person
+                        // whose chat this is: a receipt names a seal only they sent.
+                        if (r.group == null && sender == chat.identityPub && !store.hasReceipted(sealId)) {
                             withContext(Dispatchers.IO) {
                                 sendReadReceipts(chat.devicePub, listOf(sealId), myIdentityPub)
                             }
                             store.markReceipted(listOf(sealId))
                         }
-                        val sender = bundle.optString("sender_id_pub")
                         // A document bubble shows the sender's filename, which travels packed in
                         // front of the caption. Decided by the sender's declared kind, so a photo
                         // sent deliberately as a document stays a document here.
                         val asFile = got.kind == "file" || isFileMime(got.mime)
                         val label =
-                            if (asFile) splitFileCaption(got.caption).first
-                            else got.caption.ifBlank { if (got.mime.startsWith("video")) "Video" else "Photo" }
+                            if (asFile) splitFileCaption(r.text).first
+                            else r.text.ifBlank { if (got.mime.startsWith("video")) "Video" else "Photo" }
                         // carry the destroy deadline across: the recipient's copy must burn too,
                         // otherwise a "self-destruct" only ever removed the sender's side.
                         val dz = bundle.optLong("destroy_at")
                         // persist once …
-                        if (store.addInbox(myTag, sealId, label, sender)) {
-                            store.addThreadMsg(sender, sealId, label, true, media = got.path, mime = got.mime, destroyAt = dz, asFile = asFile)
+                        if (store.addInbox(myTag, sealId, label, r.key)) {
+                            store.addThreadMsg(
+                                r.key, sealId, label, true, media = got.path, mime = got.mime, destroyAt = dz, asFile = asFile,
+                                from = r.from, fromName = r.fromName,
+                            )
                         }
                         // … and append to the open conversation independently of that dedup, or a
                         // photo that the chat-list poll persisted first never shows up live.
-                        if (sender == chat.identityPub && messages.none { it.sealId == sealId }) {
+                        if (r.key == chat.identityPub && messages.none { it.sealId == sealId }) {
+                            r.group?.let { group = it }
                             messages.add(
                                 Msg(
                                     System.nanoTime(), label, true, now(),
@@ -2506,8 +2709,10 @@ private fun ConversationScreen(
                                     state = State.OPENED, mediaPath = got.path, mediaMime = got.mime,
                                     mediaSize = java.io.File(got.path).length(),
                                     destroyAt = dz, sealId = sealId, justRevealed = cameOutOfLock,
+                                    from = if (r.group != null) r.fromName else "",
                                 )
                             )
+                            store.markThreadSeen(chat.identityPub)
                             listState.animateScrollToItem(messages.lastIndex)
                         }
                     }
@@ -2548,8 +2753,11 @@ private fun ConversationScreen(
                 }.getOrNull()
                 if (opened != null && opened.optBoolean("ok")) {
                     seen.add(sealId)
-                    val text = opened.optString("plaintext")
                     val sender = bundle.optString("sender_id_pub") // sender's stable identity_pub
+                    // A group message goes to the group's transcript, without its envelope.
+                    val r = routeIncoming(groups, store, myIdentityPub, sender, cardNameOf(bundle), opened.optString("plaintext"))
+                        ?: continue
+                    val text = r.text
                     InboxSync.stopTyping(sender) // their message is here: no longer "typing…"
                     // Carry the destroy deadline across, exactly as the media path above does.
                     // Without this the recipient's copy of a self-destructing TEXT message lands
@@ -2558,8 +2766,8 @@ private fun ConversationScreen(
                     val dz = bundle.optLong("destroy_at")
                     // dedup on the opened seal, persist to the sender's transcript, show if it's THIS chat.
                     // Persist once (addInbox is a one-shot dedup) …
-                    if (store.addInbox(myTag, sealId, text, sender)) {
-                        store.addThreadMsg(sender, sealId, text, true, destroyAt = dz)
+                    if (store.addInbox(myTag, sealId, text, r.key)) {
+                        store.addThreadMsg(r.key, sealId, text, true, destroyAt = dz, from = r.from, fromName = r.fromName, sys = r.sys)
                     }
                     // … but decide the on-screen append SEPARATELY. The chat-list poll and this
                     // conversation poll both run, and if the list one persists the message first
@@ -2572,7 +2780,8 @@ private fun ConversationScreen(
                     // We have opened and are about to display it — tell the sender (blue ticks).
                     // Only from the conversation poll: this is the path that runs while the chat
                     // is on screen, so a receipt means "seen", not merely "reached the device".
-                    if (!store.hasReceipted(sealId)) {
+                    // Only for THIS chat's person: anyone else's is sent when their chat opens.
+                    if (r.group == null && sender == chat.identityPub && !store.hasReceipted(sealId)) {
                         withContext(Dispatchers.IO) {
                             sendReadReceipts(chat.devicePub, listOf(sealId), myIdentityPub)
                         }
@@ -2581,8 +2790,15 @@ private fun ConversationScreen(
                     // a timelocked text put a sealed placeholder on screen — swap it for the real
                     // message now the window has opened, rather than leaving both.
                     messages.indexOfFirst { it.lockedSealId == sealId }.takeIf { it >= 0 }?.let { messages.removeAt(it) }
-                    if (sender == chat.identityPub && messages.none { it.sealId == sealId }) {
-                        messages.add(Msg(System.nanoTime(), text, true, now(), state = State.OPENED, destroyAt = dz, sealId = sealId))
+                    if (r.key == chat.identityPub && messages.none { it.sealId == sealId }) {
+                        r.group?.let { group = it }
+                        messages.add(
+                            Msg(
+                                System.nanoTime(), text, true, now(), state = State.OPENED, destroyAt = dz, sealId = sealId,
+                                from = if (r.group != null && !r.sys) r.fromName else "", sys = r.sys,
+                            ),
+                        )
+                        store.markThreadSeen(chat.identityPub)
                         listState.animateScrollToItem(messages.lastIndex)
                         android.util.Log.i("SealPoll", "APPENDED to open conversation")
                     }
@@ -2684,7 +2900,8 @@ private fun ConversationScreen(
         pendingPre = null
         pending = uri
         stagedOriginal = pendingOriginal
-        if (!real) return
+        // A group's item is sent to each member at Send (groupShip), not ahead.
+        if (!real || isGroup) return
         val mime = ctx.contentResolver.getType(uri).orEmpty()
         val pre = newPreSend()
         if (!pre.ok) return
@@ -2765,6 +2982,93 @@ private fun ConversationScreen(
      * and nothing useful to caption. Its pieces upload several at a time, and the recipient's
      * phone starts pulling them down while the rest are still going up.
      */
+    /**
+     * A photo, video or file to everyone in the group. [feed] fills the first member's send (the
+     * photo resizer, the video shrinker, or the file as it is); every other member's send then
+     * takes the finished file. [retry] feeds it again from the untouched original when
+     * shrinking a video failed.
+     */
+    fun groupShip(
+        label: String,
+        bubble: Kind,
+        sealKind: String,
+        caption: String,
+        ext: String,
+        asFile: Boolean,
+        withPreview: Boolean,
+        retry: ((PreSend) -> Unit)? = null,
+        feed: (PreSend) -> Unit,
+    ) {
+        val g = group
+        val to = g?.let { groupRecipients(it, myIdentityPub) }.orEmpty()
+        if (g == null || g.gone || to.isEmpty()) {
+            android.widget.Toast.makeText(
+                ctx, if (g == null || g.gone) "You're no longer in this group" else "No one else is in this group yet",
+                android.widget.Toast.LENGTH_SHORT,
+            ).show()
+            return
+        }
+        val fast = fastMode
+        val rv = revealAt; val dz = destroyAt
+        messages.add(
+            Msg(
+                System.nanoTime(), label, false, now(), kind = bubble, state = State.SEALING,
+                mode = if (fast) "FAST" else "STRICT", revealAt = rv, destroyAt = dz,
+            )
+        )
+        val idx = messages.lastIndex
+        revealAt = 0L; destroyAt = 0L
+        val first = to.first()
+        scope.launch {
+            listState.animateScrollToItem(messages.lastIndex)
+            var pre = PreSend(ctx, keyFor(first), myIdentitySeed).start()
+            feed(pre)
+            var sent: Pair<java.io.File?, List<String>> = null to emptyList()
+            for (attempt in 0..1) {
+                val current = pre
+                sent = withContext(Dispatchers.IO) {
+                    val slot = if (rv > 0) finalizedSlot() else 0L // only needed for a reveal floor
+                    groupSendMedia(
+                        ctx, g, myIdentityPub, myIdentitySeed, myCard, first to current, sealKind, caption,
+                        makePreview = { f -> if (withPreview) buildPreview(ctx, f, sealKind == "video")?.path.orEmpty() else "" },
+                        fast = fast, revealAt = rv, destroyAt = dz, slot = slot, keyFor = keyFor,
+                    )
+                }
+                if (sent.first != null || current.failure != "shrink" || retry == null) break
+                pre = PreSend(ctx, keyFor(first), myIdentitySeed).start() // shrinking failed: the original
+                retry(pre)
+            }
+            val (src, ids) = sent
+            val mime = pre.mime
+            val size = src?.length() ?: 0L
+            val mine = withContext(Dispatchers.IO) {
+                // keep OUR readable copy so the sent bubble can open it
+                var path = ""
+                if (src != null && ids.isNotEmpty()) {
+                    val f = java.io.File(java.io.File(ctx.filesDir, "media").apply { mkdirs() }, "sent-${ids.first()}$ext")
+                    if (runCatching { src.copyTo(f, overwrite = true) }.isSuccess) path = f.path
+                }
+                src?.delete()
+                path
+            }
+            if (ids.isNotEmpty()) {
+                messages[idx] = messages[idx].copy(
+                    state = State.OPENED, sealedFor = people(ids.size), mediaPath = mine, mediaMime = mime,
+                    mediaSize = size, sealId = ids.first(), read = false,
+                )
+                store.addThreadMsg(chat.identityPub, ids.first(), label, false, media = mine, mime = mime, destroyAt = dz, asFile = asFile)
+                if (ids.size < to.size) {
+                    android.widget.Toast.makeText(ctx, "$label went to ${ids.size} of ${to.size} people", android.widget.Toast.LENGTH_LONG).show()
+                }
+            } else {
+                messages.removeAt(idx)
+                val why = if (pre.failure == "too_big") "$label is over the 512 MB limit for one item"
+                else "Couldn't send $label — check the server"
+                android.widget.Toast.makeText(ctx, why, android.widget.Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
     fun sendFile(uri: android.net.Uri) {
         if (!real) {
             android.widget.Toast.makeText(ctx, "Add this person as a contact first", android.widget.Toast.LENGTH_SHORT).show()
@@ -2772,6 +3076,20 @@ private fun ConversationScreen(
         }
         val mime = ctx.contentResolver.getType(uri) ?: "application/octet-stream"
         val name = displayName(ctx, uri)
+        val feedFile: (PreSend) -> Unit = { p ->
+            scope.launch(Dispatchers.IO) {
+                val src = cacheFromUri(ctx, uri, "doc-${System.nanoTime()}")
+                when {
+                    src == null -> p.sourceFailed("unreadable")
+                    src.length() > MAX_STREAM_BYTES -> { src.delete(); p.sourceFailed("too_big") }
+                    else -> { p.attach(src, mime); p.sourceReady() }
+                }
+            }
+        }
+        if (isGroup) {
+            groupShip(name, Kind.FILE, "file", fileCaption(name, ""), "-$name", asFile = true, withPreview = false, feed = feedFile)
+            return
+        }
         val pre = newPreSend()
         scope.launch(Dispatchers.IO) {
             val src = cacheFromUri(ctx, uri, "doc-${System.nanoTime()}")
@@ -2800,6 +3118,15 @@ private fun ConversationScreen(
         val mime = ctx.contentResolver.getType(uri) ?: "image/jpeg"
         val isVideo = mime.startsWith("video")
         val label = caption.ifBlank { if (isVideo) "Video" else "Photo" }
+        if (isGroup) {
+            staged?.cancel()
+            groupShip(
+                label, Kind.IMAGE, if (isVideo) "video" else "image", caption,
+                if (isVideo) ".mp4" else ".jpg", asFile = false, withPreview = true,
+                retry = if (isVideo) ({ p -> VideoShrinker.sendAsIs(ctx, uri, p, mime) }) else null,
+            ) { p -> if (isVideo) VideoShrinker.feed(ctx, uri, p, original) else feedPhoto(p, uri, mime, original) }
+            return
+        }
         val pre = staged ?: newPreSend().also { p ->
             if (isVideo) VideoShrinker.feed(ctx, uri, p, original) else feedPhoto(p, uri, mime, original)
         }
@@ -2853,7 +3180,8 @@ private fun ConversationScreen(
     val typingNoteAt = remember { longArrayOf(0L) }
     LaunchedEffect(draft) {
         val text = draft.trim()
-        if (!real || text.isEmpty()) return@LaunchedEffect
+        // No typing notes or sealing ahead in a group: each member gets their own copy at Send.
+        if (!real || isGroup || text.isEmpty()) return@LaunchedEffect
         val now = android.os.SystemClock.elapsedRealtime()
         if (now - typingNoteAt[0] > TYPING_NOTE_EVERY_MS) {
             typingNoteAt[0] = now
@@ -2885,6 +3213,40 @@ private fun ConversationScreen(
         }
         val text = draft.trim()
         if (text.isEmpty()) return
+        if (isGroup) {
+            val g = group
+            val to = g?.let { groupRecipients(it, myIdentityPub) }.orEmpty()
+            if (g == null || g.gone || to.isEmpty()) {
+                android.widget.Toast.makeText(
+                    ctx, if (g == null || g.gone) "You're no longer in this group" else "No one else is in this group yet",
+                    android.widget.Toast.LENGTH_SHORT,
+                ).show()
+                return
+            }
+            val fast = fastMode
+            val rv = revealAt; val dz = destroyAt
+            messages.add(Msg(System.nanoTime(), text, false, now(), state = State.SEALING, mode = if (fast) "FAST" else "STRICT", revealAt = rv, destroyAt = dz))
+            val idx = messages.lastIndex
+            draft = ""; revealAt = 0L; destroyAt = 0L
+            scope.launch {
+                listState.animateScrollToItem(messages.lastIndex)
+                // One sealed copy for each member, each chain-anchored on its own.
+                val ids = withContext(Dispatchers.IO) {
+                    val slot = if (rv > 0) finalizedSlot() else 0L // only needed for a reveal floor
+                    groupSendText(g, myIdentityPub, myIdentitySeed, myCard, "msg", text, fast, rv, dz, slot, keyFor)
+                }
+                if (ids.isNotEmpty()) store.addThreadMsg(chat.identityPub, ids.first(), text, false, destroyAt = dz)
+                messages[idx] = messages[idx].copy(
+                    state = if (ids.isNotEmpty()) State.OPENED else State.SEALING,
+                    sealedFor = people(ids.size), sealId = ids.firstOrNull().orEmpty(), read = false,
+                )
+                when {
+                    ids.isEmpty() -> android.widget.Toast.makeText(ctx, "Couldn't reach the server — message not sent", android.widget.Toast.LENGTH_SHORT).show()
+                    ids.size < to.size -> android.widget.Toast.makeText(ctx, "Sent to ${ids.size} of ${to.size} people", android.widget.Toast.LENGTH_LONG).show()
+                }
+            }
+            return
+        }
         val fast = fastMode
         val rv = revealAt; val dz = destroyAt // capture the one-shot timelock for THIS message
         // Sealed during a pause in typing? Then its chain record is already being made.
@@ -2960,6 +3322,31 @@ private fun ConversationScreen(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             IconButton(onClick = onBack) { Icon(Icons.Filled.ArrowBackIosNew, "Back", tint = Blue, modifier = Modifier.size(22.dp)) }
+            if (isGroup) {
+                // A group: its name and who is in it; tap for group info.
+                val g = group
+                Row(
+                    Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).clickable(onClick = onGroupInfo),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    GroupAvatar(g?.name ?: chat.name, 40.dp)
+                    Spacer(Modifier.width(10.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            g?.name ?: chat.name, color = Ink, fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            when {
+                                g == null || g.gone -> "You're no longer in this group"
+                                else -> (listOf("You") + g.members.filter { it.identityPub != myIdentityPub }
+                                    .map { knownName(store, it.identityPub, it.name) }).joinToString(", ")
+                            },
+                            color = Sub, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            } else {
             Avatar(chat.name, 40.dp)
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
@@ -2976,6 +3363,7 @@ private fun ConversationScreen(
                     color = Green, fontSize = 12.sp,
                 )
             }
+            }
             // subtle seal-mode toggle
             IconButton(onClick = { fastMode = !fastMode }) {
                 Icon(
@@ -2986,7 +3374,7 @@ private fun ConversationScreen(
             }
             // Squad live: start one with this friend already picked (LiveScreens.kt)
             if (real) IconButton(onClick = onGoLive) { Icon(Icons.Filled.Videocam, "Go live", tint = Blue, modifier = Modifier.size(24.dp)) }
-            IconButton(onClick = {}) { Icon(Icons.Filled.Call, "Call", tint = Blue, modifier = Modifier.size(22.dp)) }
+            if (!isGroup) IconButton(onClick = {}) { Icon(Icons.Filled.Call, "Call", tint = Blue, modifier = Modifier.size(22.dp)) }
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(Hair))
         // they're live right now, and I'm invited
@@ -3001,6 +3389,11 @@ private fun ConversationScreen(
         ) {
             item { DateChip("Today") }
             items(messages, key = { it.id }) { m ->
+                // "Maya added Tef": a note about the group, not a message
+                if (m.sys) {
+                    DateChip(m.text)
+                    return@items
+                }
                 Bubble(m, nowSecs) {
                     // burn finished — drop it from the transcript for good
                     messages.remove(m)
@@ -3045,7 +3438,7 @@ private fun ConversationScreen(
             },
             onVideoStarted = { f ->
                 recordingPre?.cancel()
-                recordingPre = if (real) newPreSend().takeIf { it.ok }?.also {
+                recordingPre = if (real && !isGroup) newPreSend().takeIf { it.ok }?.also {
                     it.attach(f, "video/mp4")
                     it.status.value = "Sending ahead while you record…"
                 } else null
@@ -3694,6 +4087,14 @@ private fun Bubble(m: Msg, now: Long = 0L, onDestroyed: () -> Unit = {}) {
     Column(Modifier.fillMaxWidth().padding(vertical = 3.dp), horizontalAlignment = align) {
         val body: @Composable () -> Unit = {
             Box(Modifier.widthIn(max = 300.dp).clip(shape).background(bg).padding(10.dp)) {
+              Column {
+                // In a group: who sent it, in their own colour.
+                if (m.incoming && m.from.isNotBlank()) {
+                    Text(
+                        m.from, color = avatarColor(m.from), fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(bottom = 3.dp),
+                    )
+                }
                 when {
                     m.state == State.SEALING -> SealingContent(m)
                     m.state == State.LOCKED -> LockedContent(m, now)
@@ -3705,6 +4106,7 @@ private fun Bubble(m: Msg, now: Long = 0L, onDestroyed: () -> Unit = {}) {
                     m.kind == Kind.VOICE -> VoiceContent(m)
                     else -> TextContent(m)
                 }
+              }
             }
         }
         if (destroying) SmokeDestroy(onFinished = onDestroyed, content = body) else body()
@@ -4161,7 +4563,7 @@ private fun Composer(
 
 // ─────────────────────────────── avatar ─────────────────────────────────────
 @Composable
-private fun Avatar(name: String, size: androidx.compose.ui.unit.Dp) {
+internal fun Avatar(name: String, size: androidx.compose.ui.unit.Dp) {
     Box(
         Modifier.size(size).background(avatarColor(name), CircleShape),
         contentAlignment = Alignment.Center,
