@@ -1681,11 +1681,15 @@ struct ChatListView: View {
                             }
                         }
                         // friends live right now, and you're invited; then public lives anyone can watch
-                        ForEach(lives.current) { inv in LiveBanner(inv: inv) { onWatchLive(inv) } }
+                        // Many friends live at once: one row of pictures, not a banner each (owner 2026-12-05).
+                        LiveStrip(lives: lives.current) { inv in hideKeyboard(); onWatchLive(inv) }
                         if !lives.publicNow.isEmpty { LiveNowRow(count: lives.publicNow.count, onOpen: onLiveNow) }
                         ForEach(rows.indices, id: \.self) { i in
                             let c = rows[i]
-                            ChatListRow(c).contentShape(Rectangle())
+                            // Someone on the list who is live right now shows it on their row (owner 2026-12-05).
+                            let live = c.group.isEmpty && !c.identityPub.isEmpty ? lives.liveFrom(c.identityPub) : nil
+                            ChatListRow(c, live: live, onWatchLive: { inv in hideKeyboard(); onWatchLive(inv) })
+                                .contentShape(Rectangle())
                                 .onTapGesture { hideKeyboard(); onOpen(c) }
                                 .contextMenu {
                                     if tab == TAB_CHATS && (c.isContact || !c.group.isEmpty) {
@@ -1749,20 +1753,35 @@ struct ChatListView: View {
 
 private struct ChatListRow: View {
     let c: Chat
-    init(_ c: Chat) { self.c = c }
+    /// Their live right now (a person, not a group): ring on the picture, LIVE by the name, Watch.
+    let live: LiveInvite?
+    let onWatchLive: (LiveInvite) -> Void
+    init(_ c: Chat, live: LiveInvite? = nil, onWatchLive: @escaping (LiveInvite) -> Void = { _ in }) {
+        self.c = c; self.live = live; self.onWatchLive = onWatchLive
+    }
     var body: some View {
         HStack(alignment: .top, spacing: 14) {
-            if c.group.isEmpty { Avatar(c.name, 56) } else { GroupAvatar(c.name, 56) }
+            if !c.group.isEmpty {
+                GroupAvatar(c.name, 56)
+            } else if let live {
+                // tapping the ringed picture watches; the rest of the row still opens the chat
+                Button(action: { onWatchLive(live) }) { LiveAvatar(name: c.name, size: 56, live: true, tag: false) }
+                    .buttonStyle(.plain)
+            } else {
+                Avatar(c.name, 56)
+            }
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 4) {
                     Text(c.name).font(.system(size: 17, weight: .semibold)).foregroundColor(.dvInk).lineLimit(1)
                     if c.fav { Image(systemName: "star.fill").font(.system(size: 12)).foregroundColor(Color(hex: 0xF5B400)) }
+                    if live != nil { LiveTag().padding(.leading, 2) }
                     Spacer(minLength: 8)
                     Text(c.time).font(.system(size: 13)).foregroundColor(c.unread > 0 ? .dvBlue : .dvSub)
                 }
                 HStack(alignment: .top, spacing: 8) {
                     Text(c.last).font(.system(size: 15)).foregroundColor(.dvSub).lineLimit(2)
                     Spacer(minLength: 0)
+                    if let live { LiveWatchPill { onWatchLive(live) } }
                     if c.unread > 0 {
                         Text("\(c.unread)").font(.system(size: 12, weight: .bold)).foregroundColor(.white)
                             .padding(.horizontal, 6).frame(minWidth: 22, minHeight: 22)

@@ -50,6 +50,100 @@ struct LiveBanner: View {
     }
 }
 
+/// Friends live right now, as one row of round pictures (newest first) that scrolls sideways. With
+/// several friends live at once, a banner each pushed the chats off the screen (owner 2026-12-05);
+/// the row stays one line high however many there are. Tap a picture to watch.
+struct LiveStrip: View {
+    let lives: [LiveInvite]
+    let onWatch: (LiveInvite) -> Void
+    var body: some View {
+        if !lives.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 7) {
+                    Circle().fill(liveRed).frame(width: 8, height: 8)
+                    Text("Live now").font(.system(size: 15, weight: .semibold)).foregroundColor(.dvInk)
+                    Text("\(lives.count)").font(.system(size: 14)).foregroundColor(.dvSub)
+                }
+                .padding(.horizontal, 16)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        ForEach(lives) { inv in
+                            Button(action: { onWatch(inv) }) {
+                                VStack(spacing: 13) {
+                                    LiveAvatar(name: inv.fromName, size: 62, live: true)
+                                    Text(inv.fromName).font(.system(size: 12)).foregroundColor(.dvInk)
+                                        .lineLimit(1).frame(width: 70)
+                                }
+                                .frame(width: 78).padding(.top, 4).padding(.bottom, 6)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                }
+                Rectangle().fill(Color(red: 0.93, green: 0.945, blue: 0.957)).frame(height: 1)
+                    .padding(.horizontal, 16).padding(.top, 4)
+            }
+            .padding(.top, 10)
+        }
+    }
+}
+
+/// A person's round picture: while they're live, inside a softly pulsing red ring, with a LIVE tag
+/// on its lower edge in the live row (`tag`); the Chats / Contacts rows put the tag by the name.
+struct LiveAvatar: View {
+    let name: String
+    let size: CGFloat
+    let live: Bool
+    var tag: Bool = true
+    @State private var dim = false
+    var body: some View {
+        if !live {
+            Avatar(name, size)
+        } else {
+            ZStack(alignment: .bottom) {
+                Avatar(name, size - 8)
+                    .frame(width: size, height: size)
+                    .overlay(Circle().strokeBorder(liveRed.opacity(dim ? 0.45 : 1), lineWidth: 2.5))
+                if tag {
+                    // centred on the ring's lower edge, so the initials stay clear
+                    Text("LIVE").font(.system(size: size < 50 ? 8 : 9, weight: .bold)).foregroundColor(.white)
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(liveRed).clipShape(RoundedRectangle(cornerRadius: 3))
+                        .padding(1.5).background(Color.white).clipShape(RoundedRectangle(cornerRadius: 4))
+                        .offset(y: 9)
+                }
+            }
+            .onAppear {
+                withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) { dim = true }
+            }
+        }
+    }
+}
+
+/// A small red LIVE tag, next to a name on the Chats and Contacts lists.
+struct LiveTag: View {
+    var body: some View {
+        Text("LIVE").font(.system(size: 10, weight: .bold)).foregroundColor(.white)
+            .padding(.horizontal, 5).padding(.vertical, 1)
+            .background(liveRed).clipShape(RoundedRectangle(cornerRadius: 4))
+    }
+}
+
+/// "Watch" on the row of someone who is live (Chats and Contacts lists).
+struct LiveWatchPill: View {
+    let onWatch: () -> Void
+    var body: some View {
+        Button(action: onWatch) {
+            Text("Watch").font(.system(size: 13, weight: .semibold)).foregroundColor(.white)
+                .padding(.horizontal, 12).padding(.vertical, 4)
+                .background(liveRed).clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
 /// One "who can watch" choice on the Go live screen.
 private struct LiveModeRow: View {
     let title: String

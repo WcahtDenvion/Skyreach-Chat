@@ -459,6 +459,23 @@ phone everything, even if the "created the group" message is still on its way.
   30 s 1080p video from a member (about 36 s from Send to shown); remove, add back and leave on
   both sides; a file from the admin. iOS not compiled yet.
 
+### Friends live: one row, and LIVE on their rows (2026-12-05; Android tested, iOS not compiled)
+The owner: with several friends live at once, a full-width "X is live" banner each stacked on top of the
+Chats / Contacts list and pushed it off the screen. Now:
+- **Live now row:** under the search (and the filter chips on Chats), one row of round pictures, newest first,
+  that scrolls sideways (`LiveStrip`): a softly pulsing red ring, a LIVE tag on the ring's lower edge, the name
+  underneath, and "Live now  N" above. It stays one line high however many friends are live. Tap = watch.
+- **On the person's own row** (Chats, Contacts and Calls lists; people, not groups): the picture gets the red ring,
+  a red LIVE tag sits next to the name, and a red **Watch** button sits on the right. The picture and Watch open
+  the live; the rest of the row still opens the chat. Same rule as the row: `LiveInvites.liveFrom(identityPub)`.
+- Public lives of people who aren't contacts stay behind the "Live now · N public lives" row, as before; inside a
+  chat the single "X is live" banner stays.
+- Code: Android `LiveStrip` / `LiveAvatar` / `LiveTag` in LiveScreens.kt, `ChatListRow(live, onWatchLive)` in
+  ChatScreens.kt; iOS the same names in LiveScreens.swift (+ `LiveWatchPill`) and ContentView.swift.
+- Tested on D (Android): Tef live -> Live now row + Tef's row on Chats and Contacts; tapping the picture opened
+  "Joining Tef's live…". Tef's iPhone (old build) sent no picture to D, so after 20 s the viewer called that live
+  over and it left the lists (the existing rule for a live with no new piece for 20 s).
+
 ### A folder in every chat (2026-12-05; Android 3b484bb tested, iOS not compiled)
 
 - A folder button in each chat's header (one-to-one and groups) opens "Media and files" with two
