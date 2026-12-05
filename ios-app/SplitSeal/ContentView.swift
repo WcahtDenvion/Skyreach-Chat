@@ -2453,6 +2453,9 @@ struct ConversationView: View {
     @State private var pickedItem: PhotosPickerItem?
     // The message box's + (Attach.swift): its sheet, the Document sheet behind it, and what that opens.
     @State private var showAttach = false
+    /// The message box has the keyboard. Opening the + panel puts the keyboard away, and typing
+    /// puts the panel away.
+    @FocusState private var typing: Bool
     @State private var showDocSheet = false
     @State private var pickingFile = false
     @State private var pickingDocMedia = false
@@ -2726,13 +2729,7 @@ struct ConversationView: View {
         .onDisappear {
             if real { for f in Store.dropBurnt(chat.identityPub) { try? FileManager.default.removeItem(atPath: f) } }
         }
-        // The message box's + (Attach.swift), and what its Document sheet opens.
-        .sheet(isPresented: $showAttach) {
-            AttachSheet(pickedItem: $pickedItem, fullSize: $fullSize,
-                        onCamera: { showAttach = false; afterSheet { discardRecording = false; showRecorder = true } },
-                        onDocument: { showAttach = false; afterSheet { showDocSheet = true } },
-                        onPickRecent: { url, mime in showAttach = false; stageMedia(url, mime) })
-        }
+        // The + panel's Document sheet (Attach.swift), and what it opens.
         .sheet(isPresented: $showDocSheet) {
             DocumentSheet(onFiles: { showDocSheet = false; afterSheet { pickingFile = true } },
                           onPhotoVideo: { showDocSheet = false; afterSheet { pickingDocMedia = true } },
@@ -2853,7 +2850,12 @@ struct ConversationView: View {
                 }.padding(.horizontal, 14).padding(.top, 8)
             }
             HStack(spacing: 8) {
-                Button(action: { withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) { timerOpen.toggle() } }) {
+                Button(action: {
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                        timerOpen.toggle()
+                        if timerOpen { showAttach = false }
+                    }
+                }) {
                     Image(systemName: "clock").font(.system(size: 21))
                         .foregroundColor(timed.armed || timerOpen ? .dvBlue : .dvSub)
                         // a dot while the next message is set to open later or self-destruct
@@ -2866,11 +2868,25 @@ struct ConversationView: View {
                         }
                 }
                 .accessibilityLabel("Timed message")
-                // + opens everything that can be attached (Attach.swift), as on Android.
-                Button(action: { showAttach = true }) {
-                    Image(systemName: "plus").font(.system(size: 23)).foregroundColor(.dvSub)
+                // + opens everything that can be attached (Attach.swift) in the keyboard's place, as
+                // WhatsApp and Android do, so the message box stays; while it is open the + is a
+                // keyboard: back to typing.
+                Button(action: {
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
+                        if showAttach {
+                            showAttach = false
+                            typing = true
+                        } else {
+                            typing = false
+                            timerOpen = false
+                            showAttach = true
+                        }
+                    }
+                }) {
+                    Image(systemName: showAttach ? "keyboard" : "plus")
+                        .font(.system(size: showAttach ? 20 : 23)).foregroundColor(showAttach ? .dvBlue : .dvSub)
                 }
-                .accessibilityLabel("Attach")
+                .accessibilityLabel(showAttach ? "Keyboard" : "Attach")
                 // In-app camera: tap for a photo; record a video and it uploads while you film.
                 Button(action: { discardRecording = false; showRecorder = true }) {
                     Image(systemName: "camera.fill").font(.system(size: 20)).foregroundColor(.dvSub)
@@ -2919,6 +2935,7 @@ struct ConversationView: View {
                     Image(systemName: "face.smiling").foregroundColor(.dvSub).font(.system(size: 20))
                     TextField(pending == nil ? "Message" : "Add a caption…", text: $draft, axis: .vertical)
                         .lineLimit(1...4).font(.system(size: 15)).foregroundColor(.dvInk)
+                        .focused($typing)
                 }
                 .padding(.horizontal, 12).padding(.vertical, 10)
                 .background(Color(hex: 0xF1F4F7)).clipShape(RoundedRectangle(cornerRadius: 22))
@@ -2930,6 +2947,18 @@ struct ConversationView: View {
                 }.disabled(!active)
             }
             .padding(.horizontal, 10).padding(.vertical, 8)
+            if showAttach {
+                AttachPanel(pickedItem: $pickedItem, fullSize: $fullSize,
+                            onCamera: { showAttach = false; discardRecording = false; showRecorder = true },
+                            onDocument: { showAttach = false; showDocSheet = true },
+                            onPickRecent: { url, mime in showAttach = false; stageMedia(url, mime) },
+                            onClose: { withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) { showAttach = false } })
+                    .transition(.move(edge: .bottom))
+            }
+        }
+        // Tapping the message box while the + panel is open brings the keyboard instead.
+        .onChange(of: typing) { _, focused in
+            if focused && showAttach { withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) { showAttach = false } }
         }
         .background(
             UnevenRoundedRectangle(topLeadingRadius: timerOpen ? 22 : 0, topTrailingRadius: timerOpen ? 22 : 0)

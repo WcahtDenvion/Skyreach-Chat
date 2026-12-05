@@ -8,7 +8,8 @@ import VisionKit
 
 // ───────────────────── attach: the message box's + (photos, camera, documents) ─────────────────────
 //
-// Mirror of Android's AttachSheet / DocumentSheet (MainActivity.kt). The + opens a sheet: Photos,
+// Mirror of Android's AttachPanel / DocumentSheet (MainActivity.kt). The + opens a panel in the
+// keyboard's place, under the message box (WhatsApp's way): Photos,
 // Camera, Location, Contact, Document, Poll, Event, AI images (Location, Contact, Poll, Event and
 // AI images aren't built yet, on Android either), "Send photos at full size", then the newest
 // photos and videos, one tap to put one in the message box. Document opens a second sheet: a file
@@ -138,14 +139,17 @@ final class RecentPhotos: ObservableObject {
     }
 }
 
-/// The + sheet. `pickedItem` is the message box's own photo picker: what is picked there goes
-/// straight into the message box.
-struct AttachSheet: View {
+/// The panel behind the message box's +. It opens in the keyboard's place, under the message box,
+/// which stays on screen (WhatsApp's way, and Android's). `pickedItem` is the message box's own
+/// photo picker: what is picked there goes straight into the message box.
+struct AttachPanel: View {
     @Binding var pickedItem: PhotosPickerItem?
     @Binding var fullSize: Bool
     let onCamera: () -> Void
     let onDocument: () -> Void
     let onPickRecent: (URL, String) -> Void
+    /// Pull the handle down to put the panel away.
+    let onClose: () -> Void
     @StateObject private var roll = RecentPhotos()
     @State private var notice: String?
     @State private var loading: String?
@@ -153,6 +157,12 @@ struct AttachSheet: View {
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: 4)
 
     var body: some View {
+        VStack(spacing: 0) {
+            Capsule().fill(Color(hex: 0xCFD5DC)).frame(width: 40, height: 4)
+                .frame(maxWidth: .infinity).padding(.top, 10).padding(.bottom, 12)
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 8).onEnded { if $0.translation.height > 56 { onClose() } })
+        // The tiles, the full-size switch and the recent photos scroll as one.
         ScrollView {
             VStack(spacing: 16) {
                 LazyVGrid(columns: columns, spacing: 14) {
@@ -190,11 +200,16 @@ struct AttachSheet: View {
 
                 recent
             }
-            .padding(.top, 22)
+            .padding(.top, 4)
         }
-        .background(Color(hex: 0xF6F7F9))
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
+        }
+        // about a keyboard's height, so the message box stays where typing left it
+        .frame(height: 330)
+        .background(
+            UnevenRoundedRectangle(topLeadingRadius: 24, topTrailingRadius: 24)
+                .fill(Color(hex: 0xF2F3F5))
+                .ignoresSafeArea(edges: .bottom)
+        )
         .animation(.easeInOut(duration: 0.2), value: notice)
     }
 
