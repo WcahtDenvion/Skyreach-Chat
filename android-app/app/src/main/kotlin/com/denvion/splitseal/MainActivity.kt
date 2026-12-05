@@ -2633,6 +2633,10 @@ private fun ConversationScreen(
     var timerOpen by remember { mutableStateOf(false) }
     /** The chat's folder: every photo, video and file in it (ChatFiles.kt). */
     var showFiles by remember { mutableStateOf(false) }
+    /** A photo from the folder, full screen over everything. */
+    var viewingFile by remember { mutableStateOf<ChatFile?>(null) }
+    val keyboard = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val polling = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
@@ -3536,7 +3540,17 @@ private fun ConversationScreen(
             }
             }
             // The chat's folder: every photo, video and file in it (ChatFiles.kt)
-            if (real) IconButton(onClick = { showFiles = true }) {
+            // The folder opens in the keyboard's place under the message box, as the + panel does.
+            if (real) IconButton(onClick = {
+                if (showFiles) showFiles = false
+                else {
+                    keyboard?.hide()
+                    focusManager.clearFocus()
+                    showAttach = false
+                    timerOpen = false
+                    showFiles = true
+                }
+            }) {
                 Icon(Icons.Filled.Folder, "Media and files", tint = Blue, modifier = Modifier.size(22.dp))
             }
             // subtle seal-mode toggle
@@ -3589,13 +3603,24 @@ private fun ConversationScreen(
                 modifier = Modifier.fillMaxWidth().background(Color.White).padding(horizontal = 28.dp, vertical = 18.dp),
             )
         } else Composer(
-            draft, { draft = it }, timerLabel, { timerOpen = !timerOpen; if (timerOpen) showAttach = false }, { timed = timed.cleared() },
+            draft, { draft = it }, timerLabel, { timerOpen = !timerOpen; if (timerOpen) { showAttach = false; showFiles = false } }, { timed = timed.cleared() },
             timerOpen = timerOpen,
             timerPanel = {
                 TimedPanel(timed, { timed = it }, nowSecs)
             },
-            onPlus = { timerOpen = false; showAttach = true },
-            onCloseAttach = { showAttach = false },
+            onPlus = { timerOpen = false; showFiles = false; showAttach = true },
+            onCloseAttach = { showAttach = false; showFiles = false },
+            filesOpen = showFiles,
+            filesPanel = {
+                // Read again whenever a message comes or goes, so something arriving shows up too.
+                val files = remember(messages.size) { chatFiles(store.thread(chat.identityPub), chat.name) }
+                ChatFilesPanel(
+                    group?.name ?: chat.name, files,
+                    onClose = { showFiles = false },
+                    onView = { viewingFile = it },
+                    onOpen = { f -> openExternally(ctx, f.path, f.mime) },
+                )
+            },
             attachOpen = showAttach,
             attachPanel = {
                 AttachPanel(
@@ -3715,14 +3740,10 @@ private fun ConversationScreen(
     // Back puts the clock's panel away before it leaves the chat.
     BackHandler(enabled = timerOpen) { timerOpen = false }
 
-    // The folder, drawn over the chat so the chat's poll keeps running underneath. Read again
-    // whenever a message comes or goes, so something arriving shows up in it too.
-    if (showFiles) {
-        val files = remember(messages.size) { chatFiles(store.thread(chat.identityPub), chat.name) }
-        ChatFilesScreen(group?.name ?: chat.name, files, onBack = { showFiles = false }) { f ->
-            openExternally(ctx, f.path, f.mime)
-        }
-    }
+    // Back puts the folder away before it leaves the chat.
+    BackHandler(enabled = showFiles) { showFiles = false }
+    // A photo from the folder: full screen, over everything (its own Back closes it first).
+    viewingFile?.let { f -> ChatFilePhotoView(f, onClose = { viewingFile = null }, onOpen = { openExternally(ctx, f.path, f.mime) }) }
 }
 
 /** Photo/video picker. `PickVisualMedia` needs no storage permission. */
@@ -4532,7 +4553,11 @@ private fun Composer(
     /** The + panel is open in place of the keyboard, what is in it (AttachPanel), and how it closes. */
     attachOpen: Boolean = false,
     attachPanel: @Composable () -> Unit = {},
+    /** Puts the + panel or the folder away (whichever is open). */
     onCloseAttach: () -> Unit = {},
+    /** The chat's folder, open in the same place (ChatFilesPanel). */
+    filesOpen: Boolean = false,
+    filesPanel: @Composable () -> Unit = {},
 ) {
   val ctx = LocalContext.current
   val keyboard = LocalSoftwareKeyboardController.current
@@ -4682,7 +4707,7 @@ private fun Composer(
             ),
             // Tapping the message box while the + panel is open brings the keyboard instead.
             modifier = Modifier.weight(1f).focusRequester(field)
-                .onFocusChanged { if (it.isFocused && attachOpen) onCloseAttach() },
+                .onFocusChanged { if (it.isFocused && (attachOpen || filesOpen)) onCloseAttach() },
         )
         Spacer(Modifier.width(8.dp))
         val active = value.isNotBlank() || attachment != null
@@ -4698,6 +4723,11 @@ private fun Composer(
         enter = expandVertically(spring(dampingRatio = 0.9f, stiffness = 500f), expandFrom = Alignment.Top) + fadeIn(),
         exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut(),
     ) { attachPanel() }
+    AnimatedVisibility(
+        visible = filesOpen,
+        enter = expandVertically(spring(dampingRatio = 0.9f, stiffness = 500f), expandFrom = Alignment.Top) + fadeIn(),
+        exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut(),
+    ) { filesPanel() }
   }
 }
 

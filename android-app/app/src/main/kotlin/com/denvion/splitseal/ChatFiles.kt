@@ -1,6 +1,10 @@
 package com.denvion.splitseal
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -103,38 +107,57 @@ private fun byMonth(files: List<ChatFile>): List<Pair<String, List<ChatFile>>> =
     files.groupBy { monthOf(it.ts) }.toList()
 
 /**
- * The folder for one chat. [onOpen] hands a video or a file to the phone's own viewer; a photo
- * opens full screen here.
+ * The chat's folder: every photo, video and file in this chat, in the keyboard's place under the
+ * message box, as the + panel is (the owner wants it there, not over the chat). A photo opens full
+ * screen ([onView]: the chat draws it over everything); a video or a document opens in the phone's
+ * own app ([onOpen]).
  */
 @Composable
-internal fun ChatFilesScreen(
+internal fun ChatFilesPanel(
     chatName: String,
     files: List<ChatFile>,
-    onBack: () -> Unit,
+    onClose: () -> Unit,
+    onView: (ChatFile) -> Unit,
     onOpen: (ChatFile) -> Unit,
 ) {
-    SystemBars(Color.White, darkIcons = true)
-    BackHandler(onBack = onBack)
     val media = remember(files) { files.filter { it.isMedia } }
     val docs = remember(files) { files.filter { !it.isMedia } }
     // Open on whichever tab has something in it.
     var tab by remember { mutableStateOf(if (media.isEmpty() && docs.isNotEmpty()) 1 else 0) }
-    var viewing by remember { mutableStateOf<ChatFile?>(null) }
+    // Pull the handle (or the title) down to put the panel away.
+    val closeAfter = with(LocalDensity.current) { 56.dp.toPx() }
+    var pulled by remember { mutableFloatStateOf(0f) }
+    val pull = Modifier.draggable(
+        rememberDraggableState { d -> pulled = (pulled + d).coerceAtLeast(0f) },
+        Orientation.Vertical,
+        onDragStopped = { if (pulled > closeAfter) onClose(); pulled = 0f },
+    )
 
-    // Drawn over the chat: a tap on an empty part must not reach a message underneath.
-    Column(Modifier.fillMaxSize().background(Color.White).pointerInput(Unit) { detectTapGestures { } }) {
-        Row(Modifier.fillMaxWidth().padding(4.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onBack) {
-                Icon(Icons.Filled.ArrowBackIosNew, "Back", tint = Blue, modifier = Modifier.size(22.dp))
-            }
+    Column(
+        Modifier.fillMaxWidth().height(FOLDER_PANEL_HEIGHT)
+            .clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)).background(Color(0xFFF2F3F5)),
+    ) {
+        Box(Modifier.fillMaxWidth().then(pull).padding(top = 10.dp, bottom = 2.dp), contentAlignment = Alignment.Center) {
+            Box(Modifier.size(width = 40.dp, height = 4.dp).clip(CircleShape).background(Color(0xFFCFD5DC)))
+        }
+        Row(
+            Modifier.fillMaxWidth().then(pull).padding(start = 18.dp, end = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Column(Modifier.weight(1f)) {
-                Text("Media and files", color = Ink, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                Text("Media and files", color = Ink, fontSize = 17.sp, fontWeight = FontWeight.Bold)
                 Text(chatName, color = Sub, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            IconButton(onClick = onClose) {
+                Box(
+                    Modifier.size(30.dp).clip(CircleShape).background(Color.White),
+                    contentAlignment = Alignment.Center,
+                ) { Icon(Icons.Filled.Close, "Close", tint = Ink, modifier = Modifier.size(17.dp)) }
             }
         }
         Row(
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)
-                .clip(RoundedCornerShape(12.dp)).background(Color(0xFFF1F3F5)).padding(3.dp),
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
+                .clip(RoundedCornerShape(12.dp)).background(Color(0xFFE4E7EB)).padding(3.dp),
         ) {
             TabPill("Media · ${media.size}", tab == 0, Modifier.weight(1f)) { tab = 0 }
             TabPill("Files · ${docs.size}", tab == 1, Modifier.weight(1f)) { tab = 1 }
@@ -144,9 +167,9 @@ internal fun ChatFilesScreen(
                 FolderEmpty(Icons.Filled.PhotoLibrary, "No photos or videos yet", "Photos and videos sent in this chat show up here.")
             } else {
                 LazyVerticalGrid(
-                    GridCells.Fixed(3),
+                    GridCells.Fixed(4),
                     Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 2.dp, end = 2.dp, bottom = 24.dp),
+                    contentPadding = PaddingValues(start = 2.dp, end = 2.dp, bottom = 12.dp),
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
@@ -154,7 +177,7 @@ internal fun ChatFilesScreen(
                         item(key = "m-$month", span = { GridItemSpan(maxLineSpan) }) { MonthLabel(month) }
                         items(items, key = { it.id }) { f ->
                             Thumb(f, Modifier.fillMaxWidth().aspectRatio(1f).clickable {
-                                if (f.isVideo) onOpen(f) else viewing = f
+                                if (f.isVideo) onOpen(f) else onView(f)
                             })
                         }
                     }
@@ -164,7 +187,7 @@ internal fun ChatFilesScreen(
             if (docs.isEmpty()) {
                 FolderEmpty(Icons.Filled.FolderOpen, "No files yet", "Documents sent in this chat show up here.")
             } else {
-                LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
+                LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 12.dp)) {
                     for ((month, items) in byMonth(docs)) {
                         item(key = "m-$month") { MonthLabel(month) }
                         items(items, key = { it.id }) { f -> FileLine(f) { onOpen(f) } }
@@ -173,8 +196,10 @@ internal fun ChatFilesScreen(
             }
         }
     }
-    viewing?.let { f -> PhotoView(f, onClose = { viewing = null }, onOpen = { onOpen(f) }) }
 }
+
+/** The folder panel's height: a little more than a keyboard's; the message box stays above it. */
+private val FOLDER_PANEL_HEIGHT = 400.dp
 
 @Composable
 private fun TabPill(label: String, on: Boolean, modifier: Modifier, onClick: () -> Unit) {
@@ -266,7 +291,7 @@ private fun FileLine(f: ChatFile, onClick: () -> Unit) {
 
 /** A photo full screen, with who sent it and when; "Open" hands it to the phone's viewer. */
 @Composable
-private fun PhotoView(f: ChatFile, onClose: () -> Unit, onOpen: () -> Unit) {
+internal fun ChatFilePhotoView(f: ChatFile, onClose: () -> Unit, onOpen: () -> Unit) {
     BackHandler(onBack = onClose)
     // Black bars while the photo is up, and back to what they were when it closes (the screen
     // underneath does not set them again on its own).
