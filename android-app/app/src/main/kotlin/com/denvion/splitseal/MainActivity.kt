@@ -3616,7 +3616,8 @@ private fun ConversationScreen(
                     onFullSize = { pendingOriginal = it },
                 )
             },
-            onAttach = { pickMedia.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) },
+            // the camera button opens the in-app camera (photo, or hold to film), as iOS does
+            onAttach = { showAttach = false; discardRecording = false; showCamera = true },
             onSend = ::send,
             attachment = pending,
             onClearAttachment = { pendingPre?.cancel(); pendingPre = null; pending = null; pendingOriginal = false },
@@ -4643,7 +4644,7 @@ private fun Composer(
         }
         // `+` opens everything that can be attached, in the keyboard's place (as WhatsApp does), so
         // the message box stays where it is. While it is open the + is a keyboard: back to typing.
-        // The camera stays as the one-tap shortcut to the picker, which is what it already did.
+        // The camera opens the camera; the gallery is under + (Photos).
         IconButton(onClick = {
             if (attachOpen) {
                 onCloseAttach()
@@ -4659,7 +4660,7 @@ private fun Composer(
             else Icon(Icons.Filled.Add, "Attach", tint = Sub, modifier = Modifier.size(26.dp))
         }
         IconButton(onClick = onAttach) {
-            Icon(Icons.Filled.PhotoCamera, "Send photo or video", tint = Sub, modifier = Modifier.size(23.dp))
+            Icon(Icons.Filled.PhotoCamera, "Camera", tint = Sub, modifier = Modifier.size(23.dp))
         }
         OutlinedTextField(
             value = value,
