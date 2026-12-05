@@ -3583,7 +3583,7 @@ private fun ConversationScreen(
             draft, { draft = it }, timerLabel, { timerOpen = !timerOpen }, { timed = timed.cleared() },
             timerOpen = timerOpen,
             timerPanel = {
-                TimedPanel(timed, { timed = it }, if (isGroup) null else chat.name, nowSecs, onClose = { timerOpen = false })
+                TimedPanel(timed, { timed = it }, nowSecs)
             },
             onPlus = { showAttach = true },
             onAttach = { pickMedia.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) },

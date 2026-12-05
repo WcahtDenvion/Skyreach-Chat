@@ -124,96 +124,78 @@ struct TimedState: Equatable {
 }
 
 private let laterBlue = Color(hex: 0x0D4F8B)
-private let laterTint = Color(hex: 0xE4EEF9)
-private let burnOrange = Color(hex: 0xC2410C)
-private let burnTint = Color(hex: 0xFCEBE2)
-private let chipPicked = Color(hex: 0x111827)
-private let chipEdge = Color(hex: 0xDCE1E7)
-private let bodyInk = Color(hex: 0x334155)
+private let burnAmber = Color(hex: 0xF5A623)
+private let modeOff = Color(hex: 0xA3ADB8)
+private let strip = Color(hex: 0xEEF1F5)
+private let pickedFill = Color(hex: 0x111827)
 
-/// The clock's panel, above the message box: the two tabs and a close button, then ONE row of
-/// times that scrolls sideways, then a line saying what the choice does. A choice is kept for the
-/// next message (the clock shows a dot) until it is sent, or taken back by tapping it again.
-/// `who` is the other person's name, nil in a group.
+/// The clock's panel, above the message box: ONE line. The two kinds first (a clock with a lock:
+/// opens later; a sun: self-destruct), the one in use lit and the other greyed out, then that
+/// kind's times, which scroll sideways. A time is kept for the next message (the clock shows a
+/// dot) until it is sent, or taken back by tapping it again.
 struct TimedPanel: View {
     @Binding var state: TimedState
-    let who: String?
     let now: Int64
-    let onClose: () -> Void
     @State private var pickingDate = false
     @State private var pickDate = Date().addingTimeInterval(3600)
 
     private var sd: Bool { state.selfDestruct }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
-                tabs
-                Button(action: onClose) {
-                    Image(systemName: "xmark").font(.system(size: 16, weight: .semibold)).foregroundColor(.dvInk)
-                        .frame(width: 36, height: 36)
-                }
-                .accessibilityLabel("Close")
-            }
-            .padding(.leading, 14).padding(.trailing, 6)
-
-            // Each tab has a row of its own, so switching tabs starts the row from the left.
+        HStack(spacing: 2) {
+            modeIcon(later: true)
+            modeIcon(later: false)
+            Rectangle().fill(Color(hex: 0xD5DAE1)).frame(width: 1, height: 26).padding(.leading, 6)
+            // Each kind has a row of its own, so switching starts the row from the left.
             Group { if sd { burnRow } else { laterRow } }
                 .id(sd)
                 .transition(.opacity)
-
-            if state.armed {
-                note.padding(.horizontal, 14)
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
-            }
         }
-        .padding(.top, 12).padding(.bottom, 2)
-        .animation(.spring(response: 0.32, dampingFraction: 0.82), value: state)
+        .padding(.leading, 5)
+        .frame(height: 54)
+        .background(strip)
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .padding(.horizontal, 12).padding(.top, 10)
+        .animation(.spring(response: 0.3, dampingFraction: 0.85), value: state)
         .sheet(isPresented: $pickingDate) { dateSheet }
     }
 
-    /// The two tabs: the coloured half slides across to the one picked.
-    private var tabs: some View {
-        GeometryReader { g in
-            let half = (g.size.width - 6) / 2
-            ZStack(alignment: .leading) {
-                RoundedRectangle(cornerRadius: 10).fill(sd ? burnOrange : laterBlue)
-                    .frame(width: half).offset(x: sd ? half : 0)
-                HStack(spacing: 0) {
-                    tab("Opens later", "lock", on: !sd) { state.selfDestruct = false }
-                    tab("Self-destruct", "sun.max", on: sd) { state.selfDestruct = true }
+    /// One of the two kinds: lit on a white tile when in use, greyed out when not.
+    private func modeIcon(later: Bool) -> some View {
+        let on = later ? !sd : sd
+        let tint = on ? (later ? laterBlue : burnAmber) : modeOff
+        return Button(action: { state.selfDestruct = !later }) {
+            Group {
+                if later {
+                    // a clock with a lock on it
+                    ZStack(alignment: .bottomTrailing) {
+                        Image(systemName: "clock").font(.system(size: 22, weight: .medium))
+                        Image(systemName: "lock.fill").font(.system(size: 10, weight: .bold))
+                            .padding(2).background(Circle().fill(on ? Color.white : strip))
+                            .offset(x: 4, y: 4)
+                    }
+                } else {
+                    Image(systemName: "sun.max.fill").font(.system(size: 23, weight: .medium))
                 }
             }
-            .frame(width: g.size.width - 6, height: g.size.height - 6)
-            .padding(3)
-        }
-        .frame(height: 42)
-        .background(Color(hex: 0xF3F5F8))
-        .clipShape(RoundedRectangle(cornerRadius: 13))
-        .overlay(RoundedRectangle(cornerRadius: 13).stroke(Color(hex: 0xE4E8ED), lineWidth: 1))
-    }
-
-    private func tab(_ label: String, _ icon: String, on: Bool, _ action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 7) {
-                Image(systemName: icon).font(.system(size: 15, weight: .semibold))
-                Text(label).font(.system(size: 14, weight: on ? .bold : .semibold)).lineLimit(1)
-            }
-            .foregroundColor(on ? .white : .dvSub)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .foregroundColor(tint)
+            .frame(width: 44, height: 44)
+            .background(RoundedRectangle(cornerRadius: 12).fill(on ? Color.white : Color.clear)
+                .shadow(color: .black.opacity(on ? 0.10 : 0), radius: 3, y: 1))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(later ? "Opens later" : "Self-destruct")
     }
 
-    /// One row of times, scrolled sideways. A choice further along than the screen shows (7 days,
-    /// a picked date) is brought into view.
+    /// The times of one kind, in a line that scrolls sideways. A choice further along than the
+    /// screen shows (7 days, a picked date) is brought into view.
     private func row<Content: View>(picked: Int?, @ViewBuilder _ content: () -> Content) -> some View {
         let inner = content() // built here: ScrollViewReader keeps its closure
         return ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) { inner }
-                    .padding(.horizontal, 14)
+                HStack(spacing: 2) { inner }
+                    .padding(.leading, 4).padding(.trailing, 10)
             }
             .onAppear {
                 if let picked, picked >= 4 { proxy.scrollTo(picked, anchor: .trailing) }
@@ -221,21 +203,21 @@ struct TimedPanel: View {
         }
     }
 
-    /// Opens later: seven presets and "Pick date".
+    /// Opens later: seven times and "Pick date".
     private var laterRow: some View {
         let picked: Int? = state.laterAt > 0 ? laterPresets.count : laterPresets.firstIndex(where: { $0.1 == state.laterSecs })
         return row(picked: picked) {
             ForEach(Array(laterPresets.enumerated()), id: \.offset) { i, p in
                 let on = state.laterAt == 0 && state.laterSecs == p.1
-                chip(p.0, on: on) {
+                word(p.0, on: on) {
                     state.laterSecs = on ? 0 : p.1
                     state.laterAt = 0
                 }
                 .id(i)
             }
             let at = state.laterAt
-            chip(at > 0 ? dayMonth(at) : "Pick date", on: at > 0, icon: "calendar") {
-                // A picked date is taken back like a preset; otherwise pick one.
+            word(at > 0 ? pickedLabel(at) : "Pick date", on: at > 0, icon: "calendar") {
+                // A picked date is taken back like a time; otherwise pick one.
                 if at > now {
                     state.laterAt = 0
                 } else {
@@ -252,7 +234,7 @@ struct TimedPanel: View {
         row(picked: burnPresets.firstIndex(of: state.burnAfter)) {
             ForEach(Array(burnPresets.enumerated()), id: \.offset) { i, secs in
                 let on = state.burnAfter == secs
-                chip(secs == 86_400 ? "24 hours" : burnShort(secs), on: on) {
+                word(secs == 86_400 ? "24 hours" : burnShort(secs), on: on) {
                     state.burnAfter = on ? 0 : secs
                 }
                 .id(i)
@@ -260,47 +242,25 @@ struct TimedPanel: View {
         }
     }
 
-    private func chip(_ label: String, on: Bool, icon: String? = nil, _ action: @escaping () -> Void) -> some View {
+    /// A time: plain bold text, dark and filled when chosen.
+    private func word(_ label: String, on: Bool, icon: String? = nil, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 5) {
-                if let icon { Image(systemName: icon).font(.system(size: 13, weight: .semibold)) }
-                Text(label).font(.system(size: 14, weight: on ? .bold : .semibold)).lineLimit(1).fixedSize()
+                if let icon { Image(systemName: icon).font(.system(size: 14, weight: .bold)) }
+                Text(label).font(.system(size: 16, weight: .bold)).lineLimit(1).fixedSize()
             }
             .foregroundColor(on ? .white : .dvInk)
-            .padding(.horizontal, 14)
-            .frame(height: 38)
-            .background(on ? chipPicked : Color.white)
-            .clipShape(RoundedRectangle(cornerRadius: 11))
-            .overlay(RoundedRectangle(cornerRadius: 11).stroke(on ? chipPicked : chipEdge, lineWidth: 1))
+            .padding(.horizontal, 11).padding(.vertical, 8)
+            .background(RoundedRectangle(cornerRadius: 10).fill(on ? pickedFill : Color.clear))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
 
-    /// What the choice does, in one line: when it opens, or when it goes.
-    private var note: some View {
-        let text: (String, String) = {
-            if !sd { return ("Opens \(opensLabel(state.revealAt(now), now))", " — locked for \(who ?? "everyone") until then.") }
-            if state.burnAfter == BURN_VIEW_ONCE { return ("View once", " — gone when \(who ?? "each person") leaves the chat.") }
-            return ("Gone \(burnShort(state.burnAfter)) after \(who ?? "each person") opens it", " — not from sending.")
-        }()
-        return HStack(spacing: 10) {
-            Image(systemName: sd ? "sun.max" : "lock").font(.system(size: 13, weight: .semibold)).foregroundColor(.white)
-                .frame(width: 26, height: 26).background(sd ? burnOrange : laterBlue)
-                .clipShape(RoundedRectangle(cornerRadius: 7))
-            (Text(text.0).font(.system(size: 13, weight: .bold)).foregroundColor(.dvInk)
-                + Text(text.1).font(.system(size: 13)).foregroundColor(bodyInk))
-                .lineLimit(2)
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 10).padding(.vertical, 8)
-        .background(sd ? burnTint : laterTint)
-        .clipShape(RoundedRectangle(cornerRadius: 12))
-    }
-
-    private func dayMonth(_ at: Int64) -> String {
+    /// "6 Dec, 8:00 AM": a picked date, with its time (there is no other line to show it).
+    private func pickedLabel(_ at: Int64) -> String {
         let f = DateFormatter()
-        f.dateFormat = "d MMM"
+        f.dateFormat = "d MMM, h:mm a"
         return f.string(from: Date(timeIntervalSince1970: TimeInterval(at)))
     }
 
