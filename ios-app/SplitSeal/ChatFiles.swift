@@ -122,18 +122,25 @@ struct ChatFilesView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            // In the keyboard's place under the message box, like the + panel (pull the handle down,
+            // or the ✕, to put it away), as on Android.
+            Capsule().fill(Color(hex: 0xCFD5DC)).frame(width: 40, height: 4)
+                .frame(maxWidth: .infinity).padding(.top, 10)
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 8).onEnded { if $0.translation.height > 56 { onBack() } })
             HStack(spacing: 6) {
-                Button(action: onBack) {
-                    Image(systemName: "chevron.left").font(.system(size: 20, weight: .semibold)).foregroundColor(.dvBlue)
-                        .frame(width: 44, height: 44)
-                }
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("Media and files").font(.system(size: 17, weight: .semibold)).foregroundColor(.dvInk)
+                    Text("Media and files").font(.system(size: 18, weight: .bold)).foregroundColor(.dvInk)
                     Text(chatName).font(.system(size: 12)).foregroundColor(.dvSub).lineLimit(1)
                 }
                 Spacer()
+                Button(action: onBack) {
+                    Image(systemName: "xmark").font(.system(size: 14, weight: .semibold)).foregroundColor(.dvInk)
+                        .frame(width: 30, height: 30).background(Circle().fill(Color.white))
+                }
+                .accessibilityLabel("Close")
             }
-            .padding(.horizontal, 8).padding(.vertical, 4)
+            .padding(.leading, 18).padding(.trailing, 12).padding(.top, 6).padding(.bottom, 2)
             Picker("", selection: $tab) {
                 Text("Media · \(media.count)").tag(0)
                 Text("Files · \(docs.count)").tag(1)
@@ -142,7 +149,13 @@ struct ChatFilesView: View {
             .padding(.horizontal, 16).padding(.vertical, 6)
             if tab == 0 { mediaGrid } else { fileList }
         }
-        .background(Color.white)
+        // a little more than a keyboard's height; the message box stays above it
+        .frame(height: 400)
+        .background(
+            UnevenRoundedRectangle(topLeadingRadius: 24, topTrailingRadius: 24)
+                .fill(Color(hex: 0xF2F3F5))
+                .ignoresSafeArea(edges: .bottom)
+        )
         .fullScreenCover(item: $viewing) { f in FolderPhotoView(file: f) { viewing = nil } }
     }
 
@@ -153,7 +166,7 @@ struct ChatFilesView: View {
                             sub: "Photos and videos sent in this chat show up here.")
             } else {
                 ScrollView {
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 2), count: 3), spacing: 2) {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 2), count: 4), spacing: 2) {
                         ForEach(folderByMonth(media), id: \.0) { sec in
                             Section(header: FolderMonthLabel(text: sec.0)) {
                                 ForEach(sec.1) { f in

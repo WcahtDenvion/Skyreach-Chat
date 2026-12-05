@@ -2540,8 +2540,20 @@ struct ConversationView: View {
                 }
                 Spacer()
                 // The chat's folder: every photo, video and file in it (ChatFiles.swift)
+                // It opens in the keyboard's place under the message box, as the + panel does.
                 if real {
-                    Button(action: { showFiles = true }) {
+                    Button(action: {
+                        withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
+                            if showFiles {
+                                showFiles = false
+                            } else {
+                                typing = false
+                                showAttach = false
+                                timerOpen = false
+                                showFiles = true
+                            }
+                        }
+                    }) {
                         Image(systemName: "folder.fill").font(.system(size: 19)).foregroundColor(.dvBlue)
                     }
                     .padding(.trailing, 4)
@@ -2780,12 +2792,6 @@ struct ConversationView: View {
             }
             .ignoresSafeArea()
         }
-        // The folder covers the chat; the chat (and its poll) stays alive underneath.
-        .fullScreenCover(isPresented: $showFiles) {
-            ChatFilesView(chatName: group?.name ?? chat.name,
-                          files: chatFiles(Store.thread(chat.identityPub), otherName: chat.name),
-                          onBack: { showFiles = false })
-        }
     }
 
     private var composer: some View {
@@ -2853,7 +2859,7 @@ struct ConversationView: View {
                 Button(action: {
                     withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
                         timerOpen.toggle()
-                        if timerOpen { showAttach = false }
+                        if timerOpen { showAttach = false; showFiles = false }
                     }
                 }) {
                     Image(systemName: "clock").font(.system(size: 21))
@@ -2879,6 +2885,7 @@ struct ConversationView: View {
                         } else {
                             typing = false
                             timerOpen = false
+                            showFiles = false
                             showAttach = true
                         }
                     }
@@ -2955,10 +2962,17 @@ struct ConversationView: View {
                             onClose: { withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) { showAttach = false } })
                     .transition(.move(edge: .bottom))
             }
+            // The chat's folder (ChatFiles.swift), in the same place.
+            if showFiles {
+                ChatFilesView(chatName: group?.name ?? chat.name,
+                              files: chatFiles(Store.thread(chat.identityPub), otherName: chat.name),
+                              onBack: { withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) { showFiles = false } })
+                    .transition(.move(edge: .bottom))
+            }
         }
-        // Tapping the message box while the + panel is open brings the keyboard instead.
+        // Tapping the message box while the + panel or the folder is open brings the keyboard instead.
         .onChange(of: typing) { _, focused in
-            if focused && showAttach { withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) { showAttach = false } }
+            if focused && (showAttach || showFiles) { withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) { showAttach = false; showFiles = false } }
         }
         .background(
             UnevenRoundedRectangle(topLeadingRadius: timerOpen ? 22 : 0, topTrailingRadius: timerOpen ? 22 : 0)
