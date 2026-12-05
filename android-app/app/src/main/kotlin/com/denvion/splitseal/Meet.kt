@@ -2,6 +2,7 @@ package com.denvion.splitseal
 
 import android.content.Context
 import android.media.AudioManager
+import android.os.Build
 import android.os.SystemClock
 import android.util.Base64
 import android.util.Log
@@ -29,6 +30,7 @@ import org.webrtc.RtpSender
 import org.webrtc.RtpTransceiver
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
+import org.webrtc.SoftwareVideoDecoderFactory
 import org.webrtc.SurfaceTextureHelper
 import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
@@ -274,6 +276,12 @@ internal object MeetRtc {
     /** The GL context every renderer and the camera share. Lives as long as the app. */
     val egl: EglBase by lazy { EglBase.create() }
 
+    /** Android Studio's emulator (used for testing), not a real phone. */
+    val onEmulator: Boolean by lazy {
+        Build.FINGERPRINT.startsWith("generic") || Build.HARDWARE.contains("goldfish") ||
+            Build.HARDWARE.contains("ranchu") || Build.PRODUCT.startsWith("sdk_gphone")
+    }
+
     fun init(ctx: Context) = synchronized(this) {
         if (initialized) return@synchronized
         PeerConnectionFactory.initialize(
@@ -414,7 +422,8 @@ internal class MeetSession(
         val f = PeerConnectionFactory.builder()
             .setAudioDeviceModule(adm)
             .setVideoEncoderFactory(DefaultVideoEncoderFactory(eglCtx, true, true))
-            .setVideoDecoderFactory(DefaultVideoDecoderFactory(eglCtx))
+            // An emulator's "hardware" decoder can take 20 s to start; libvpx in software starts at once.
+            .setVideoDecoderFactory(if (MeetRtc.onEmulator) SoftwareVideoDecoderFactory() else DefaultVideoDecoderFactory(eglCtx))
             .createPeerConnectionFactory()
         adm.release() // the factory holds its own reference
         factory = f
@@ -568,8 +577,70 @@ internal class MeetSession(
             override fun onSetFailure(e: String?) {}
         }
         if (offer) p.createOffer(obs, MediaConstraints()) else p.createAnswer(obs, MediaConstraints())
-        if (!done.await(5, TimeUnit.SECONDS)) throw IllegalStateException("timed out making the ${if (offer) "offer" else "answer"}")
+        if (!done.await(15, TimeUnit.SECONDS)) throw IllegalStateException("timed out making the ${if (offer) "offer" else "answer"}")
         return out ?: throw IllegalStateException(err ?: "no session description")
+    }
+
+    /**
+     * Answer an offer from the node without waiting on WebRTC. Taking in a new person's video can take
+     * seconds on a slow phone (starting a video decoder); that is not a lost connection, so there is no
+     * time limit here: only a real refusal starts the meeting connection over. Each step runs on the
+     * meeting's thread and stops if this connection has been replaced meanwhile.
+     */
+    private fun answerOffer(p: PeerConnection, gen: Int, sdp: String) {
+        fun current() = gen == generation.get() && pc === p && !over.get()
+        fun failed(why: String?) = onWorker {
+            if (current()) {
+                Log.w(TAG, "renegotiation failed: ${why ?: "unknown"}")
+                retry("renegotiation failed")
+            }
+        }
+        if (sdp.isBlank()) return
+        val t0 = SystemClock.elapsedRealtime()
+        Log.i(TAG, "node offer: ${sdpSummary(sdp)}")
+
+        fun sendAnswer(answer: SessionDescription) = onWorker {
+            if (!current()) return@onWorker
+            val sent = send(JSONObject().put("type", "answer").put("sdp", answer.description))
+            Log.i(TAG, "answer ${if (sent) "sent" else "NOT SENT (channel closed)"} after ${SystemClock.elapsedRealtime() - t0} ms: ${sdpSummary(answer.description)}")
+        }
+
+        fun setAnswer(answer: SessionDescription) = onWorker {
+            if (!current()) return@onWorker
+            p.setLocalDescription(object : SdpObserver {
+                override fun onCreateSuccess(d: SessionDescription?) {}
+                override fun onCreateFailure(e: String?) {}
+                override fun onSetFailure(e: String?) = failed(e)
+                override fun onSetSuccess() = sendAnswer(answer)
+            }, answer)
+        }
+
+        fun makeAnswer() = onWorker {
+            if (!current()) return@onWorker
+            p.createAnswer(object : SdpObserver {
+                override fun onSetSuccess() {}
+                override fun onSetFailure(e: String?) {}
+                override fun onCreateFailure(e: String?) = failed(e)
+                override fun onCreateSuccess(answer: SessionDescription?) {
+                    if (answer == null) failed("no answer") else setAnswer(answer)
+                }
+            }, MediaConstraints())
+        }
+
+        p.setRemoteDescription(object : SdpObserver {
+            override fun onCreateSuccess(d: SessionDescription?) {}
+            override fun onCreateFailure(e: String?) {}
+            override fun onSetFailure(e: String?) = failed(e)
+            override fun onSetSuccess() = makeAnswer()
+        }, SessionDescription(SessionDescription.Type.OFFER, sdp))
+    }
+
+    /** "audio 111 recvonly | video 96,97 recvonly": enough to see a refused or one-way media line in the log. */
+    private fun sdpSummary(sdp: String): String = sdp.split("\nm=").drop(1).joinToString(" | ") { sec ->
+        val head = sec.lineSequence().first().trim().split(" ")
+        val dir = sec.lineSequence().map { it.trim() }
+            .firstOrNull { it in setOf("a=sendrecv", "a=sendonly", "a=recvonly", "a=inactive") }?.removePrefix("a=") ?: "?"
+        "${head.getOrNull(0)} port ${head.getOrNull(1)} ${head.drop(3).joinToString(",")} $dir"
     }
 
     private fun applySdp(p: PeerConnection, local: Boolean, d: SessionDescription) {
@@ -582,7 +653,7 @@ internal class MeetSession(
             override fun onSetFailure(e: String?) { err = e ?: "failed"; done.countDown() }
         }
         if (local) p.setLocalDescription(obs, d) else p.setRemoteDescription(obs, d)
-        if (!done.await(5, TimeUnit.SECONDS)) throw IllegalStateException("timed out setting the session")
+        if (!done.await(15, TimeUnit.SECONDS)) throw IllegalStateException("timed out setting the session")
         err?.let { throw IllegalStateException(it) }
     }
 
@@ -712,15 +783,7 @@ internal class MeetSession(
             "offer" -> {
                 // Someone's camera or microphone came or went: the node offers the change, I answer.
                 val p = pc ?: return
-                runCatching {
-                    applySdp(p, local = false, d = SessionDescription(SessionDescription.Type.OFFER, v.getString("sdp")))
-                    val answer = makeSdp(p, offer = false)
-                    applySdp(p, local = true, d = answer)
-                    send(JSONObject().put("type", "answer").put("sdp", answer.description))
-                }.onFailure {
-                    Log.w(TAG, "renegotiation failed: ${it.message}")
-                    retry("renegotiation failed")
-                }
+                answerOffer(p, generation.get(), v.optString("sdp"))
                 return
             }
         }

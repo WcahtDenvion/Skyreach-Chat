@@ -640,7 +640,7 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
         }
         let c = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
         if offer { p.offer(for: c, completionHandler: handler) } else { p.answer(for: c, completionHandler: handler) }
-        if done.wait(timeout: .now() + 5) == .timedOut { throw MeetError("timed out making the \(offer ? "offer" : "answer")") }
+        if done.wait(timeout: .now() + 15) == .timedOut { throw MeetError("timed out making the \(offer ? "offer" : "answer")") }
         guard let d = out.v.0 else { throw MeetError(out.v.1 ?? "no session description") }
         return d
     }
@@ -653,7 +653,7 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
             done.signal()
         }
         if local { p.setLocalDescription(d, completionHandler: handler) } else { p.setRemoteDescription(d, completionHandler: handler) }
-        if done.wait(timeout: .now() + 5) == .timedOut { throw MeetError("timed out setting the session") }
+        if done.wait(timeout: .now() + 15) == .timedOut { throw MeetError("timed out setting the session") }
         if let e = err.v { throw MeetError(e) }
     }
 
@@ -740,6 +740,59 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
         send(["t": "state", "mic": micOn, "cam": camOn, "hand": handUp])
     }
 
+    /// The node offers a change (someone's camera or microphone came or went); I answer it.
+    /// Each step runs when WebRTC finishes the one before, with no time limit: a slow phone
+    /// can take many seconds to set up a new decoder, and giving up then would only drop the
+    /// call and start it all again. Only a real refusal from WebRTC restarts the connection.
+    private func answerOffer(_ p: RTCPeerConnection, _ g: Int, _ sdp: String) {
+        if sdp.isEmpty { return }
+        let t0 = DispatchTime.now()
+        func current() -> Bool { g == generation && pc === p && !isOver }
+        func ms() -> Int { Int((DispatchTime.now().uptimeNanoseconds - t0.uptimeNanoseconds) / 1_000_000) }
+        func failed(_ why: String?) {
+            onWorker { [self] in
+                guard current() else { return }
+                print("Meet: renegotiation failed: \(why ?? "unknown")")
+                retry("renegotiation failed")
+            }
+        }
+        print("Meet: node offer: \(sdpSummary(sdp))")
+        p.setRemoteDescription(RTCSessionDescription(type: .offer, sdp: sdp)) { [self] e in
+            if let e { failed(e.localizedDescription); return }
+            onWorker { [self] in
+                guard current() else { return }
+                let c = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
+                p.answer(for: c) { [self] answer, e in
+                    guard let answer else { failed(e?.localizedDescription ?? "no answer"); return }
+                    onWorker { [self] in
+                        guard current() else { return }
+                        p.setLocalDescription(answer) { [self] e in
+                            if let e { failed(e.localizedDescription); return }
+                            onWorker { [self] in
+                                guard current() else { return }
+                                let sent = send(["type": "answer", "sdp": answer.sdp])
+                                print("Meet: answer \(sent ? "sent" : "NOT SENT (channel closed)") after \(ms()) ms: \(sdpSummary(answer.sdp))")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// "audio 111 recvonly | video 96,97 recvonly": enough to see a refused or one-way media line in the log.
+    private func sdpSummary(_ sdp: String) -> String {
+        sdp.components(separatedBy: "\nm=").dropFirst().map { sec -> String in
+            let lines = sec.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            let head = (lines.first ?? "").split(separator: " ").map(String.init)
+            let dir = lines.first { ["a=sendrecv", "a=sendonly", "a=recvonly", "a=inactive"].contains($0) }
+                .map { String($0.dropFirst(2)) } ?? "?"
+            let kind = head.first ?? "?"
+            let port = head.count > 1 ? head[1] : "?"
+            return "\(kind) port \(port) \(head.dropFirst(3).joined(separator: ",")) \(dir)"
+        }.joined(separator: " | ")
+    }
+
     /// A contact's name as I saved it; otherwise the name in their pass.
     private func nameOf(_ id: String, _ given: String = "") -> String {
         if id == myId { return "You" }
@@ -753,15 +806,7 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
         if (v["type"] as? String) == "offer" {
             // Someone's camera or microphone came or went: the node offers the change, I answer.
             guard let p = pc, let sdp = v["sdp"] as? String else { return }
-            do {
-                try applySdp(p, local: false, RTCSessionDescription(type: .offer, sdp: sdp))
-                let answer = try makeSdp(p, offer: false)
-                try applySdp(p, local: true, answer)
-                send(["type": "answer", "sdp": answer.sdp])
-            } catch {
-                print("Meet: renegotiation failed: \(error)")
-                retry("renegotiation failed")
-            }
+            answerOffer(p, generation, sdp)
             return
         }
         let from = v["from"] as? String ?? ""
