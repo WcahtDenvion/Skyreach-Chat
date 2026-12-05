@@ -53,6 +53,8 @@ private let CAPTURE_W: Int32 = 960
 private let CAPTURE_H: Int32 = 540
 private let CAPTURE_FPS = 24
 private let VIDEO_MAX_BPS = 700_000
+/// What the host presents: one track, so it can have more than a camera.
+private let SHARE_MAX_BPS = 1_500_000
 private let MAX_ATTEMPTS = 8
 
 /// Meeting nodes. RPC2 (London) only so far (owner OK 2026-12-05); more regions, linked, later.
@@ -342,6 +344,8 @@ struct MeetPerson: Identifiable, Equatable {
     var cam: Bool
     var hand: Bool
     let me: Bool
+    /// What they present ("photo", "video", "doc", "screen"; only the host can), else "".
+    var share = ""
 }
 
 struct MeetChat: Identifiable, Equatable {
@@ -459,6 +463,12 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
     /// My own camera, for my tile.
     @Published private(set) var localVideo: RTCVideoTrack?
     @Published private(set) var frontCamera = true
+    /// What I present (the host only), or nil.
+    @Published private(set) var presenting: MeetPresenting?
+    /// What I present, for the stage on my own screen.
+    @Published private(set) var localShare: RTCVideoTrack?
+    /// id -> what they present, while the node forwards it (the roster says when it's on).
+    @Published private(set) var shares: [String: RTCVideoTrack] = [:]
 
     private let q = DispatchQueue(label: "meet", qos: .userInitiated)
     private let lock = NSLock()
@@ -469,9 +479,11 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
     private var gen = 0
     /// Friends invited to this meeting from this phone (they get the end notice when I end it).
     private var invited: [LiveFriend] = []
-    /// Frame cryptors by sender / receiver id; receiver id -> (whose, track id).
+    /// Frame cryptors by sender / receiver id; receiver id -> (whose, track id, what they present?).
     private var cryptors: [String: RTCFrameCryptor] = [:]
-    private var receivers: [String: (who: String, track: String)] = [:]
+    private var receivers: [String: (who: String, track: String, share: Bool)] = [:]
+    /// mid -> the node's name for the track there ("share-2cd9aa3d26"), from its latest offer.
+    private var trackNames: [String: String] = [:]
 
     // on `q` only
     private var attempts = 0
@@ -488,6 +500,13 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
     private var cameraDevice: AVCaptureDevice?
     /// On the Simulator, in place of the camera: see MeetTestPicture.swift.
     private var testPicture: MeetTestPicture?
+    // What the host presents: its own track, made at the start so presenting needs no renegotiation.
+    private var shareSource: RTCVideoSource?
+    private var shareTrack: RTCVideoTrack?
+    private var stills: MeetStillFrames?
+    private var shareVideo: MeetVideoFile?
+    private var doc: MeetDoc?
+    private var presentingNow: MeetPresenting?
     private var pc: RTCPeerConnection?
     private var dc: RTCDataChannel?
     private var pcEvents: MeetPcEvents?
@@ -555,6 +574,12 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
         // The Simulator's test picture needs no camera permission (it has no camera to permit).
         if camOk || MeetRtc.onSimulator { startCamera(f) }
         if videoTrack == nil { camOn = false }
+        if isHost {
+            // a screencast source: kept sharp (fewer pictures a second rather than a blurred page)
+            let src = f.videoSource(forScreenCast: true)
+            shareSource = src
+            shareTrack = f.videoTrack(with: src, trackId: "share")
+        }
         let (m, c) = (micOn, camOn)
         ui { self.mic = m; self.cam = c }
 
@@ -659,6 +684,16 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
                 encrypt(tr.sender)
             }
         }
+        // after the camera: a node that doesn't pass track names on still sees it second
+        if let t = shareTrack {
+            let ti = RTCRtpTransceiverInit()
+            ti.direction = .sendOnly
+            ti.streamIds = [me]
+            if let tr = p.addTransceiver(with: t, init: ti) {
+                limitShare(tr.sender)
+                encrypt(tr.sender)
+            }
+        }
         let dcc = RTCDataChannelConfiguration()
         dcc.isOrdered = true
         guard let ch = p.dataChannel(forLabel: "meet", configuration: dcc) else { throw MeetError("no data channel") }
@@ -712,6 +747,17 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
         for e in params.encodings {
             e.maxBitrateBps = NSNumber(value: VIDEO_MAX_BPS)
             e.maxFramerate = NSNumber(value: CAPTURE_FPS)
+        }
+        sender.parameters = params
+    }
+
+    /// What I present: sharp before smooth, and more of it than a camera (one at a time).
+    private func limitShare(_ sender: RTCRtpSender) {
+        let params = sender.parameters
+        params.degradationPreference = NSNumber(value: RTCDegradationPreference.maintainResolution.rawValue)
+        for e in params.encodings {
+            e.maxBitrateBps = NSNumber(value: SHARE_MAX_BPS)
+            e.maxFramerate = NSNumber(value: SHARE_VIDEO_FPS)
         }
         sender.parameters = params
     }
@@ -811,26 +857,47 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
         }
     }
 
-    fileprivate func onAddTrack(_ g: Int, _ receiver: RTCRtpReceiver, _ streams: [RTCMediaStream]) {
+    fileprivate func onAddTrack(_ g: Int, _ p: RTCPeerConnection, _ receiver: RTCRtpReceiver, _ streams: [RTCMediaStream]) {
         guard g == generation, !isOver else { return }
         // The node names each track's stream after its owner's identity.
         guard let who = streams.first?.streamId, !who.isEmpty else { return }
         decrypt(receiver, who)
         if let track = receiver.track as? RTCVideoTrack {
             let tid = track.trackId
-            lock.withLock { receivers[receiver.receiverId] = (who, tid) }
-            ui { self.videos[who] = track }
+            // ...and the track itself "<their name for it>-<their id>" ("camera-…", "share-…"), by mid in its offer
+            let mid = p.transceivers.first { $0.receiver.receiverId == receiver.receiverId }?.mid ?? ""
+            let share = lock.withLock { () -> Bool in
+                let name = trackNames[mid] ?? ""
+                let s: Bool
+                if name.hasPrefix("share-") {
+                    s = true
+                } else if name.hasPrefix("camera-") {
+                    s = false
+                } else {
+                    // a node that doesn't name them: a second picture from one person is what they present
+                    s = receivers.values.contains { $0.who == who && !$0.share }
+                }
+                receivers[receiver.receiverId] = (who, tid, s)
+                return s
+            }
+            ui { if share { self.shares[who] = track } else { self.videos[who] = track } }
         }
     }
 
     fileprivate func onRemoveTrack(_ g: Int, _ receiver: RTCRtpReceiver) {
         guard g == generation, !isOver else { return }
-        let gone = lock.withLock { () -> (who: String, track: String)? in
+        let gone = lock.withLock { () -> (who: String, track: String, share: Bool)? in
             cryptors.removeValue(forKey: receiver.receiverId)?.enabled = false
             return receivers.removeValue(forKey: receiver.receiverId)
         }
         guard let gone else { return }
-        ui { if self.videos[gone.who]?.trackId == gone.track { self.videos[gone.who] = nil } }
+        ui {
+            if gone.share {
+                if self.shares[gone.who]?.trackId == gone.track { self.shares[gone.who] = nil }
+            } else if self.videos[gone.who]?.trackId == gone.track {
+                self.videos[gone.who] = nil
+            }
+        }
     }
 
     fileprivate func onChannelOpen(_ g: Int) {
@@ -851,7 +918,7 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
     }
 
     private func sendState() {
-        send(["t": "state", "mic": micOn, "cam": camOn, "hand": handUp])
+        send(["t": "state", "mic": micOn, "cam": camOn, "hand": handUp, "share": presentingNow?.kind.rawValue ?? ""])
     }
 
     /// The node offers a change (someone's camera or microphone came or went); I answer it.
@@ -871,6 +938,8 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
             }
         }
         print("Meet: node offer: \(sdpSummary(sdp))")
+        let names = msidNames(sdp)
+        lock.withLock { trackNames.merge(names) { _, new in new } }
         p.setRemoteDescription(RTCSessionDescription(type: .offer, sdp: sdp)) { [self] e in
             if let e { failed(e.localizedDescription); return }
             onWorker { [self] in
@@ -907,6 +976,26 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
         }.joined(separator: " | ")
     }
 
+    /// mid -> track name, from each media section's "a=msid:<stream> <track>".
+    private func msidNames(_ sdp: String) -> [String: String] {
+        var out: [String: String] = [:]
+        for sec in sdp.components(separatedBy: "\nm=").dropFirst() {
+            var mid: String?
+            var name: String?
+            for raw in sec.components(separatedBy: "\n") {
+                let l = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if l.hasPrefix("a=mid:") {
+                    mid = String(l.dropFirst(6))
+                } else if l.hasPrefix("a=msid:") {
+                    let parts = l.dropFirst(7).split(separator: " ")
+                    if parts.count > 1 { name = String(parts[1]) }
+                }
+            }
+            if let mid, let name { out[mid] = name }
+        }
+        return out
+    }
+
     /// A contact's name as I saved it; otherwise the name in their pass.
     private func nameOf(_ id: String, _ given: String = "") -> String {
         if id == myId { return "You" }
@@ -937,7 +1026,8 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
                 return MeetPerson(id: id,
                                   name: friends.first { $0.identityPub == id }?.name ?? (given.isEmpty ? String(id.prefix(8)) : given),
                                   host: (o["host"] as? Bool) == true, mic: (o["mic"] as? Bool) ?? true,
-                                  cam: (o["cam"] as? Bool) ?? true, hand: (o["hand"] as? Bool) == true, me: id == me)
+                                  cam: (o["cam"] as? Bool) ?? true, hand: (o["hand"] as? Bool) == true, me: id == me,
+                                  share: MeetShareKind(rawValue: o["share"] as? String ?? "") != nil ? (o["share"] as? String ?? "") : "")
             }
             ui {
                 self.people = list
@@ -1088,6 +1178,111 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
 
     func clearNotice() { notice = nil }
 
+    // ── presenting (the host): a photo, a video or a document, to everyone ──
+
+    /// Present a photo (its bytes, from the photo picker).
+    func presentPhoto(_ data: Data, name: String) {
+        onWorker { [self] in
+            guard isHost, !isOver, let src = shareSource else { return }
+            guard let pb = meetPhotoPicture(data) else {
+                ui { self.notice = "That photo couldn't be opened" }
+                return
+            }
+            stopShare()
+            let st = MeetStillFrames(source: src)
+            st.show(pb)
+            st.start()
+            stills = st
+            setPresenting(MeetPresenting(kind: .photo, name: name))
+        }
+    }
+
+    /// Present a document (a PDF file), from its first page.
+    func presentDoc(_ url: URL, name: String) {
+        onWorker { [self] in
+            guard isHost, !isOver, let src = shareSource else { return }
+            guard let d = MeetDoc(url: url), let first = d.render(0) else {
+                ui { self.notice = "That document couldn't be opened" }
+                return
+            }
+            stopShare()
+            let st = MeetStillFrames(source: src)
+            st.show(first)
+            st.start()
+            stills = st
+            doc = d
+            setPresenting(MeetPresenting(kind: .doc, name: name, page: 0, pages: d.pages))
+        }
+    }
+
+    /// A document: the next page (+1) or the one before (-1).
+    func turnPage(_ by: Int) {
+        onWorker { [self] in
+            guard let d = doc, let st = stills, var now = presentingNow else { return }
+            let to = max(0, min(d.pages - 1, now.page + by))
+            guard to != now.page, let pb = d.render(to) else { return }
+            st.show(pb)
+            now.page = to
+            presentingNow = now
+            ui { self.presenting = now }
+        }
+    }
+
+    /// Present a video file (it plays here; its pictures go to everyone).
+    func presentVideo(_ url: URL, name: String) {
+        Task.detached { [self] in
+            let rotation = await meetVideoRotation(url)
+            onWorker { [self] in
+                guard isHost, !isOver, let src = shareSource else { return }
+                stopShare()
+                let v = MeetVideoFile(source: src, url: url, rotation: rotation)
+                v.start()
+                shareVideo = v
+                setPresenting(MeetPresenting(kind: .video, name: name))
+            }
+        }
+    }
+
+    /// A video: pause it or play on.
+    func playVideo(_ on: Bool) {
+        onWorker { [self] in
+            guard let v = shareVideo, var now = presentingNow else { return }
+            v.setPlaying(on)
+            now.playing = on
+            presentingNow = now
+            ui { self.presenting = now }
+        }
+    }
+
+    /// Stop presenting: the stage goes from everyone's screen.
+    func stopPresenting() {
+        onWorker { [self] in
+            stopShare()
+            setPresenting(nil)
+        }
+    }
+
+    /// On `q`: stop whatever I present (the track stays, sending nothing).
+    private func stopShare() {
+        stills?.stop()
+        stills = nil
+        shareVideo?.stop()
+        shareVideo = nil
+        doc = nil
+    }
+
+    /// On `q`.
+    private func setPresenting(_ p: MeetPresenting?) {
+        presentingNow = p
+        let t = p != nil ? shareTrack : nil
+        ui {
+            self.presenting = p
+            self.localShare = t
+        }
+        print("Meet: \(p.map { "presenting \($0.kind.rawValue)" } ?? "not presenting")")
+        sendState()
+    }
+
     /// Invite more people (anyone in the meeting may: they hold the key).
     func invite(_ friends: [LiveFriend]) {
         let fresh = lock.withLock { () -> [LiveFriend] in
@@ -1150,11 +1345,15 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
     }
 
     private func dropConnection() {
-        ui { self.videos = [:] }
+        ui {
+            self.videos = [:]
+            self.shares = [:]
+        }
         let old = lock.withLock { () -> [RTCFrameCryptor] in
             let all = Array(cryptors.values)
             cryptors.removeAll()
             receivers.removeAll()
+            trackNames.removeAll()
             return all
         }
         for c in old { c.enabled = false }
@@ -1177,7 +1376,15 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
         cameraDevice = nil
         testPicture?.stop()
         testPicture = nil
-        ui { self.localVideo = nil }
+        stopShare()
+        presentingNow = nil
+        shareTrack = nil
+        shareSource = nil
+        ui {
+            self.localVideo = nil
+            self.presenting = nil
+            self.localShare = nil
+        }
         videoTrack = nil
         videoSource = nil
         audioTrack = nil
@@ -1220,7 +1427,7 @@ private final class MeetPcEvents: NSObject, RTCPeerConnectionDelegate {
     }
 
     func peerConnection(_ peerConnection: RTCPeerConnection, didAdd rtpReceiver: RTCRtpReceiver, streams mediaStreams: [RTCMediaStream]) {
-        s?.onAddTrack(gen, rtpReceiver, mediaStreams)
+        s?.onAddTrack(gen, peerConnection, rtpReceiver, mediaStreams)
     }
 
     func peerConnection(_ peerConnection: RTCPeerConnection, didRemove rtpReceiver: RTCRtpReceiver) {

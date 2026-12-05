@@ -1,6 +1,8 @@
 import AVFoundation
+import PhotosUI
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 import WebRTC
 
 // Denvion Meet screens (mirror android-app/.../MeetScreens.kt): starting a meeting (the Meeting
@@ -301,6 +303,12 @@ private struct MeetFullView: View {
     @State private var reacting = false
     @State private var confirmLeave = false
     @State private var removing: MeetPerson?
+    // The host's Present: the sheet of what to show, then the system's pickers.
+    @State private var presentOpen = false
+    @State private var picking = false
+    @State private var pickVideo = false
+    @State private var picked: PhotosPickerItem?
+    @State private var pickingDoc = false
     private let tick = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
 
     var body: some View {
@@ -309,29 +317,37 @@ private struct MeetFullView: View {
         let me = people.first { $0.me } ?? MeetPerson(id: session.myId, name: "You", host: session.isHost, mic: session.mic,
                                                        cam: session.cam, hand: session.hand, me: true)
         let others = people.filter { !$0.me }
+        // Who presents (the host; me, if I do): the top three quarters show it, everyone else underneath.
+        let presenter: MeetPerson? = session.presenting != nil ? me : others.first(where: { !$0.share.isEmpty })
         VStack(spacing: 0) {
             header(people)
-            ZStack(alignment: .bottomTrailing) {
-                if others.isEmpty {
-                    tile(me, others)
-                    waiting.frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if others.count == 1 {
-                    tile(others[0], others)
-                    tile(me, others, overlay: true).frame(width: 104, height: 156).padding(10)
-                } else if people.count <= 6 {
-                    let cols = people.count <= 2 ? 1 : 2
-                    let all = others + [me]
-                    VStack(spacing: 6) {
-                        ForEach(Array(stride(from: 0, to: all.count, by: cols)), id: \.self) { start in
-                            HStack(spacing: 6) {
-                                ForEach(all[start..<min(start + cols, all.count)]) { p in tile(p, others) }
-                            }
-                        }
-                    }
+            Group {
+                if let presenter {
+                    stage(presenter, me, others)
                 } else {
-                    ScrollView {
-                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], spacing: 6) {
-                            ForEach(others + [me]) { p in tile(p, others).frame(height: 210) }
+                    ZStack(alignment: .bottomTrailing) {
+                        if others.isEmpty {
+                            tile(me, others)
+                            waiting.frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else if others.count == 1 {
+                            tile(others[0], others)
+                            tile(me, others, overlay: true).frame(width: 104, height: 156).padding(10)
+                        } else if people.count <= 6 {
+                            let cols = people.count <= 2 ? 1 : 2
+                            let all = others + [me]
+                            VStack(spacing: 6) {
+                                ForEach(Array(stride(from: 0, to: all.count, by: cols)), id: \.self) { start in
+                                    HStack(spacing: 6) {
+                                        ForEach(all[start..<min(start + cols, all.count)]) { p in tile(p, others) }
+                                    }
+                                }
+                            }
+                        } else {
+                            ScrollView {
+                                LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], spacing: 6) {
+                                    ForEach(others + [me]) { p in tile(p, others).frame(height: 210) }
+                                }
+                            }
                         }
                     }
                 }
@@ -352,6 +368,59 @@ private struct MeetFullView: View {
             controls(others)
         }
         .background(meetBg.ignoresSafeArea())
+        // the host's Present: slides up from the bottom
+        .overlay(alignment: .bottom) {
+            ZStack(alignment: .bottom) {
+                if presentOpen {
+                    Color.black.opacity(0.6).ignoresSafeArea()
+                        .onTapGesture { presentOpen = false }
+                        .transition(.opacity)
+                    MeetPresentSheet(presenting: session.presenting, onPick: { present($0) }, onStop: {
+                        presentOpen = false
+                        session.stopPresenting()
+                    }, onClose: { presentOpen = false })
+                    .transition(.move(edge: .bottom))
+                }
+            }
+            .ignoresSafeArea(edges: .bottom)
+            .animation(.spring(response: 0.38, dampingFraction: 0.84), value: presentOpen)
+        }
+        .photosPicker(isPresented: $picking, selection: $picked, matching: pickVideo ? .videos : .images)
+        .onChange(of: picked) { _, item in
+            guard let item else { return }
+            picked = nil
+            let video = pickVideo
+            Task {
+                if video {
+                    if let movie = try? await item.loadTransferable(type: PickedMovie.self) {
+                        session.presentVideo(movie.url, name: "Video")
+                    } else {
+                        session.notice = "That video couldn't be opened"
+                    }
+                } else if let data = try? await item.loadTransferable(type: Data.self) {
+                    session.presentPhoto(data, name: "Photo")
+                } else {
+                    session.notice = "That photo couldn't be opened"
+                }
+            }
+        }
+        .fileImporter(isPresented: $pickingDoc, allowedContentTypes: [.pdf, .presentation]) { result in
+            guard case .success(let url) = result else { return }
+            guard url.pathExtension.lowercased() == "pdf" else {
+                session.notice = "PowerPoint and Word files don't open here yet: save it as a PDF and present that"
+                return
+            }
+            // a copy of our own: the picked file is only ours while it's being opened
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            let copy = FileManager.default.temporaryDirectory.appendingPathComponent("present-\(UUID().uuidString).pdf")
+            do {
+                try FileManager.default.copyItem(at: url, to: copy)
+                session.presentDoc(copy, name: url.lastPathComponent)
+            } catch {
+                session.notice = "That document couldn't be opened"
+            }
+        }
         .onReceive(tick) { now = $0 }
         // a video meeting keeps the screen on
         .onAppear { UIApplication.shared.isIdleTimerDisabled = true }
@@ -447,7 +516,44 @@ private struct MeetFullView: View {
         .background(meetBg.opacity(0.7)).clipShape(RoundedRectangle(cornerRadius: 16))
     }
 
-    private func tile(_ p: MeetPerson, _ others: [MeetPerson], overlay: Bool = false) -> some View {
+    /// What is presented, big on top; everyone in a slim row underneath (owner 12-05: the row a third
+    /// smaller than a quarter, so 17.5 % of the height, the rest for what is shown). As on Android.
+    private func stage(_ presenter: MeetPerson, _ me: MeetPerson, _ others: [MeetPerson]) -> some View {
+        GeometryReader { geo in
+            let rowH = max(72, (geo.size.height - 6) * 0.175)
+            VStack(spacing: 6) {
+                MeetStageView(
+                    presenter: presenter,
+                    kind: session.presenting?.kind ?? MeetShareKind(rawValue: presenter.share),
+                    track: session.presenting != nil ? session.localShare : session.shares[presenter.id],
+                    mine: session.presenting,
+                    onPage: { session.turnPage($0) }, onPlay: { session.playVideo($0) }, onStop: { session.stopPresenting() }
+                )
+                .frame(height: geo.size.height - 6 - rowH)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(others + [me]) { p in tile(p, others, small: true).frame(width: rowH * 0.8, height: rowH) }
+                    }
+                }
+                .frame(height: rowH)
+            }
+        }
+    }
+
+    private func present(_ kind: MeetShareKind) {
+        presentOpen = false
+        switch kind {
+        case .photo, .video:
+            pickVideo = kind == .video
+            picking = true
+        case .doc:
+            pickingDoc = true
+        case .screen:
+            break // an iPhone shares its screen only through a broadcast extension: not yet
+        }
+    }
+
+    private func tile(_ p: MeetPerson, _ others: [MeetPerson], overlay: Bool = false, small: Bool = false) -> some View {
         var shown = p
         if p.me {
             shown.mic = session.mic
@@ -457,29 +563,37 @@ private struct MeetFullView: View {
         let reaction = session.reactions[p.id].flatMap { now.timeIntervalSince($0.at) < REACTION_S ? $0 : nil }
         return MeetTile(p: shown, track: p.me ? session.localVideo : session.videos[p.id],
                         mirror: p.me && session.frontCamera, speaking: session.speaker == p.id && !others.isEmpty,
-                        reaction: reaction, overlay: overlay)
+                        reaction: reaction, overlay: overlay, small: small)
     }
 
     // my controls
+    // (the host has one more: Present, so they're a little smaller)
     private func controls(_ others: [MeetPerson]) -> some View {
-        HStack {
-            MeetControl(icon: session.mic ? "mic.fill" : "mic.slash.fill", label: session.mic ? "Mute" : "Unmute", on: session.mic) {
+        let cs: CGFloat = session.isHost ? 44 : 48
+        return HStack {
+            MeetControl(icon: session.mic ? "mic.fill" : "mic.slash.fill", label: session.mic ? "Mute" : "Unmute", on: session.mic, size: cs) {
                 session.setMic(!session.mic)
             }
             Spacer()
             MeetControl(icon: session.cam ? "video.fill" : "video.slash.fill", label: session.cam ? "Camera off" : "Camera on",
-                        on: session.cam, enabled: session.localVideo != nil || session.cam) {
+                        on: session.cam, enabled: session.localVideo != nil || session.cam, size: cs) {
                 session.setCam(!session.cam)
             }
             Spacer()
-            MeetControl(icon: "face.smiling", label: "React", on: !reacting) { reacting.toggle() }
+            MeetControl(icon: "face.smiling", label: "React", on: !reacting, size: cs) { reacting.toggle() }
             Spacer()
-            MeetControl(icon: "hand.raised.fill", label: session.hand ? "Lower hand" : "Raise hand", on: !session.hand, lit: session.hand) {
+            MeetControl(icon: "hand.raised.fill", label: session.hand ? "Lower hand" : "Raise hand", on: !session.hand, lit: session.hand, size: cs) {
                 session.setHand(!session.hand)
             }
             Spacer()
-            MeetControl(icon: "bubble.left.fill", label: "Chat", on: true, badge: session.unread) { sheet = .chat }
+            MeetControl(icon: "bubble.left.fill", label: "Chat", on: true, badge: session.unread, size: cs) { sheet = .chat }
             Spacer()
+            if session.isHost {
+                MeetControl(icon: "rectangle.inset.filled.and.person.filled", label: "Present", on: true, lit: session.presenting != nil, size: cs) {
+                    presentOpen.toggle()
+                }
+                Spacer()
+            }
             Button(action: {
                 if session.isHost {
                     // the host alone: nobody to carry on, so it ends (invites stop showing)
@@ -505,13 +619,14 @@ private struct MeetControl: View {
     var enabled = true
     var lit = false
     var badge = 0
+    var size: CGFloat = 48
     let action: () -> Void
     var body: some View {
         Button(action: action) {
             ZStack(alignment: .topTrailing) {
-                Image(systemName: icon).font(.system(size: 19))
+                Image(systemName: icon).font(.system(size: size < 48 ? 17 : 19))
                     .foregroundColor(!enabled ? meetSub : (lit ? .dvInk : (on ? .white : .dvInk)))
-                    .frame(width: 48, height: 48)
+                    .frame(width: size, height: size)
                     .background(lit ? handYellow : (on ? tileBg : Color.white)).clipShape(Circle())
                 if badge > 0 {
                     Text(badge > 9 ? "9+" : "\(badge)").font(.system(size: 10, weight: .bold)).foregroundColor(.white)
@@ -533,13 +648,15 @@ private struct MeetTile: View {
     let speaking: Bool
     let reaction: MeetReaction?
     let overlay: Bool
+    /// In the row under what is presented: smaller name, initials and reaction.
+    var small = false
     var body: some View {
         ZStack {
             tileBg
             if let track, p.cam {
                 MeetVideo(track: track, mirror: mirror)
             } else {
-                Avatar(p.name, overlay ? 48 : 72)
+                Avatar(p.name, small ? 40 : (overlay ? 48 : 72))
             }
             VStack {
                 if p.hand {
@@ -554,7 +671,8 @@ private struct MeetTile: View {
                     HStack(spacing: 4) {
                         if !p.mic { Image(systemName: "mic.slash.fill").font(.system(size: 11)).foregroundColor(.white) }
                         if !overlay {
-                            Text(p.name + (p.host && !p.me ? " · host" : "")).font(.system(size: 12)).foregroundColor(.white).lineLimit(1)
+                            Text(small ? p.name : p.name + (p.host && !p.me ? " · host" : "")).font(.system(size: small ? 11 : 12))
+                                .foregroundColor(.white).lineLimit(1)
                         } else if p.mic {
                             Text("You").font(.system(size: 11)).foregroundColor(.white)
                         }
@@ -564,11 +682,11 @@ private struct MeetTile: View {
                     Spacer()
                 }
             }
-            .padding(8)
-            if let reaction { Text(reaction.emoji).font(.system(size: overlay ? 30 : 48)) }
+            .padding(small ? 5 : 8)
+            if let reaction { Text(reaction.emoji).font(.system(size: overlay || small ? 30 : 48)) }
         }
-        .clipShape(RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(speaking ? meetBlue : Color.clear, lineWidth: 2))
+        .clipShape(RoundedRectangle(cornerRadius: small ? 12 : 14))
+        .overlay(RoundedRectangle(cornerRadius: small ? 12 : 14).strokeBorder(speaking ? meetBlue : Color.clear, lineWidth: 2))
     }
 }
 
@@ -576,6 +694,8 @@ private struct MeetTile: View {
 private struct MeetVideo: UIViewRepresentable {
     let track: RTCVideoTrack
     let mirror: Bool
+    /// What is presented is shown whole (black around it); a person's picture fills their tile.
+    var fit = false
 
     final class Coordinator {
         var track: RTCVideoTrack?
@@ -585,7 +705,8 @@ private struct MeetVideo: UIViewRepresentable {
 
     func makeUIView(context: Context) -> RTCMTLVideoView {
         let v = RTCMTLVideoView(frame: .zero)
-        v.videoContentMode = .scaleAspectFill
+        v.videoContentMode = fit ? .scaleAspectFit : .scaleAspectFill
+        v.backgroundColor = .black
         v.clipsToBounds = true
         track.add(v)
         context.coordinator.track = track
@@ -604,6 +725,181 @@ private struct MeetVideo: UIViewRepresentable {
     static func dismantleUIView(_ v: RTCMTLVideoView, coordinator: Coordinator) {
         coordinator.track?.remove(v)
         coordinator.track = nil
+    }
+}
+
+// ───────────────────────────── presenting ─────────────────────────────────────
+
+private func shareIcon(_ kind: MeetShareKind?) -> String {
+    switch kind {
+    case .photo: return "photo.fill"
+    case .video: return "film.fill"
+    case .doc: return "doc.text.fill"
+    case .screen, nil: return "rectangle.on.rectangle"
+    }
+}
+
+/// What is presented, big, on the top three quarters of the meeting. The presenter's own controls on it.
+private struct MeetStageView: View {
+    let presenter: MeetPerson
+    let kind: MeetShareKind?
+    let track: RTCVideoTrack?
+    let mine: MeetPresenting?
+    let onPage: (Int) -> Void
+    let onPlay: (Bool) -> Void
+    let onStop: () -> Void
+
+    var body: some View {
+        ZStack {
+            Color.black
+            if let track {
+                MeetVideo(track: track, mirror: false, fit: true)
+            } else {
+                VStack(spacing: 10) {
+                    ProgressView().tint(.white)
+                    Text("Getting \(presenter.name)'s \(noun)…").font(.system(size: 13)).foregroundColor(meetSub)
+                }
+            }
+            VStack(spacing: 0) {
+                HStack {
+                    HStack(spacing: 6) {
+                        Image(systemName: shareIcon(kind)).font(.system(size: 12)).foregroundColor(.white)
+                        Text(mine != nil ? "You're presenting \(mine!.kind == .screen ? "your screen" : mine!.kind.label)" : "\(presenter.name) is presenting \(kind?.label ?? "")")
+                            .font(.system(size: 12)).foregroundColor(.white).lineLimit(1)
+                    }
+                    .padding(.horizontal, 8).padding(.vertical, 4).background(Color.black.opacity(0.6))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    Spacer()
+                }
+                Spacer()
+                if let mine { controls(mine) }
+            }
+            .padding(8)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    private var noun: String {
+        switch kind {
+        case .photo: return "photo"
+        case .video: return "video"
+        case .doc: return "document"
+        case .screen: return "screen"
+        case nil: return "picture"
+        }
+    }
+
+    private func controls(_ mine: MeetPresenting) -> some View {
+        HStack(spacing: 4) {
+            if mine.kind == .doc {
+                Button(action: { onPage(-1) }) {
+                    Image(systemName: "chevron.left").font(.system(size: 16, weight: .semibold)).frame(width: 40, height: 40)
+                }
+                .foregroundColor(mine.page > 0 ? .white : meetSub).disabled(mine.page == 0)
+                .accessibilityLabel("Page before")
+                Text("\(mine.page + 1) / \(mine.pages)").font(.system(size: 13).monospacedDigit()).foregroundColor(.white)
+                Button(action: { onPage(1) }) {
+                    Image(systemName: "chevron.right").font(.system(size: 16, weight: .semibold)).frame(width: 40, height: 40)
+                }
+                .foregroundColor(mine.page < mine.pages - 1 ? .white : meetSub).disabled(mine.page >= mine.pages - 1)
+                .accessibilityLabel("Next page")
+            }
+            if mine.kind == .video {
+                Button(action: { onPlay(!mine.playing) }) {
+                    Image(systemName: mine.playing ? "pause.fill" : "play.fill").font(.system(size: 16)).foregroundColor(.white)
+                        .frame(width: 40, height: 40)
+                }
+                .accessibilityLabel(mine.playing ? "Pause" : "Play")
+            }
+            Button(action: onStop) {
+                Text("Stop presenting").font(.system(size: 13, weight: .semibold)).foregroundColor(.white)
+                    .padding(.horizontal, 14).padding(.vertical, 8).background(meetRed).clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .padding(.leading, 4)
+        }
+        .padding(.horizontal, 6).padding(.vertical, 4)
+        .background(tileBg.opacity(0.9)).clipShape(Capsule())
+        .padding(.bottom, 2)
+    }
+}
+
+/// The host's Present: slides up from the bottom with what can be shown to everyone; the choices
+/// pop in one after another.
+private struct MeetPresentSheet: View {
+    let presenting: MeetPresenting?
+    let onPick: (MeetShareKind) -> Void
+    let onStop: () -> Void
+    let onClose: () -> Void
+    @State private var shown = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Capsule().fill(Color(hex: 0xD5DBE1)).frame(width: 40, height: 4).frame(maxWidth: .infinity).padding(.top, 10)
+            HStack {
+                Text("Present to everyone").font(.system(size: 18, weight: .bold)).foregroundColor(.dvInk)
+                Spacer()
+                Button(action: onClose) {
+                    Image(systemName: "xmark").font(.system(size: 16, weight: .semibold)).foregroundColor(.dvInk).frame(width: 44, height: 44)
+                }
+                .accessibilityLabel("Close")
+            }
+            .padding(.leading, 20).padding(.trailing, 8).padding(.top, 2)
+            Text("It fills the top of everyone's screen, with all of you in a row underneath.")
+                .font(.system(size: 13)).foregroundColor(meetSub).padding(.horizontal, 20).padding(.bottom, 14)
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                ForEach(Array(MeetShareKind.allCases.enumerated()), id: \.element) { i, k in
+                    option(k)
+                        .scaleEffect(shown ? 1 : 0.7).opacity(shown ? 1 : 0)
+                        .animation(.spring(response: 0.34, dampingFraction: 0.72).delay(0.09 + 0.06 * Double(i)), value: shown)
+                }
+            }
+            .padding(.horizontal, 16)
+            if presenting != nil {
+                Button(action: onStop) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "xmark").font(.system(size: 14, weight: .semibold))
+                        Text("Stop presenting").font(.system(size: 15, weight: .semibold))
+                    }
+                    .foregroundColor(meetRed).frame(maxWidth: .infinity).padding(.vertical, 13)
+                    .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(meetRed, lineWidth: 1.5))
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, 16).padding(.top, 14)
+            }
+        }
+        .padding(.bottom, 40)
+        .background(Color.white)
+        .clipShape(UnevenRoundedRectangle(topLeadingRadius: 24, topTrailingRadius: 24))
+        .onAppear { shown = true }
+    }
+
+    private func option(_ k: MeetShareKind) -> some View {
+        let on = presenting?.kind == k
+        let (title, sub, colour): (String, String, Color) = {
+            switch k {
+            case .photo: return ("Photo", "From your library", Color(hex: 0x2F9BF0))
+            case .video: return ("Video", "Plays for everyone", Color(hex: 0xE5484D))
+            case .doc: return ("Document", "A PDF, page by page (slides: save as PDF)", Color(hex: 0xF59E0B))
+            case .screen: return ("Your screen", "Not on iPhone yet (Android only)", Color(hex: 0x2FB463))
+            }
+        }()
+        let ready = k != .screen
+        return Button(action: { if ready { onPick(k) } }) {
+            VStack(spacing: 0) {
+                Image(systemName: shareIcon(k)).font(.system(size: 22)).foregroundColor(.white)
+                    .frame(width: 52, height: 52).background(ready ? colour : meetSub).clipShape(Circle())
+                Text(title).font(.system(size: 15, weight: .semibold)).foregroundColor(ready ? .dvInk : meetSub).padding(.top, 10)
+                Text(on ? "Showing now · tap to change" : sub).font(.system(size: 12)).foregroundColor(meetSub)
+                    .multilineTextAlignment(.center).lineLimit(2, reservesSpace: true).padding(.top, 2)
+            }
+            .frame(maxWidth: .infinity).padding(.vertical, 16).padding(.horizontal, 10)
+            .background(on ? colour.opacity(0.12) : Color(hex: 0xF3F6F9))
+            .overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(on ? colour : Color.clear, lineWidth: 1.5))
+            .clipShape(RoundedRectangle(cornerRadius: 18))
+        }
+        .buttonStyle(.plain)
+        .disabled(!ready)
     }
 }
 

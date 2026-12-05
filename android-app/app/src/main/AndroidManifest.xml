@@ -47,11 +47,12 @@
             android:exported="false"
             android:foregroundServiceType="camera|microphone|mediaProjection" />
 
-        <!-- "In a meeting": keeps a meeting's microphone and camera going outside the app. -->
+        <!-- "In a meeting": keeps a meeting's microphone and camera going outside the app, and the
+             host's shared screen. -->
         <service
             android:name=".MeetService"
             android:exported="false"
-            android:foregroundServiceType="camera|microphone" />
+            android:foregroundServiceType="camera|microphone|mediaProjection" />
 
         <!-- Hands a DECRYPTED video to an external player. Scoped to files/media only, so
              seeds, transcripts and ciphertext chunks are never grantable. -->

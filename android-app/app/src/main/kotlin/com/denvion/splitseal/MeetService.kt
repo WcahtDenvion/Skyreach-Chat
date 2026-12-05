@@ -41,18 +41,34 @@ class MeetService : Service() {
         ensureChannel(this)
         val mic = granted(this, Manifest.permission.RECORD_AUDIO)
         val cam = granted(this, Manifest.permission.CAMERA)
-        val types = if (Build.VERSION.SDK_INT >= 30) {
-            (if (mic) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0) or
-                (if (cam) ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA else 0)
-        } else 0
+        // The host sharing the screen: Android 14 hands the screen out only to a service of that type.
+        val screen = session.hasScreenGrant() || session.presenting.value?.kind == MeetShareKind.SCREEN
+        fun types(withScreen: Boolean) = when {
+            Build.VERSION.SDK_INT >= 30 ->
+                (if (mic) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0) or
+                    (if (cam) ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA else 0) or
+                    (if (withScreen) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION else 0)
+            Build.VERSION.SDK_INT == 29 && withScreen -> ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            else -> 0
+        }
+        var withScreen = screen
         try {
-            ServiceCompat.startForeground(this, NOTE_ID, note(session), types)
+            ServiceCompat.startForeground(this, NOTE_ID, note(session), types(withScreen))
         } catch (e: Exception) {
-            Log.w(TAG, "the meeting can't keep going outside the app: ${e.message}")
-            stopSelf()
-            return START_NOT_STICKY
+            Log.w(TAG, "the meeting can't keep going outside the app${if (screen) " sharing the screen" else ""}: ${e.message}")
+            withScreen = false
+            val ok = screen && runCatching { ServiceCompat.startForeground(this, NOTE_ID, note(session), types(false)) }.isSuccess
+            if (!ok) {
+                session.takeScreenGrant()
+                stopSelf()
+                return START_NOT_STICKY
+            }
         }
         if (updater == null) updater = Thread({ keepNoteFresh() }, "meet-note").apply { start() }
+        session.takeScreenGrant()?.let { grant ->
+            if (withScreen) session.presentScreen(grant)
+            else session.notice.value = "This phone wouldn't let the meeting share the screen"
+        }
         return START_NOT_STICKY
     }
 

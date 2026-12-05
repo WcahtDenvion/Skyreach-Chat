@@ -1,7 +1,10 @@
 package com.denvion.splitseal
 
 import android.content.Context
+import android.content.Intent
 import android.media.AudioManager
+import android.media.projection.MediaProjection
+import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
 import android.util.Base64
@@ -25,9 +28,11 @@ import org.webrtc.MediaConstraints
 import org.webrtc.MediaStream
 import org.webrtc.PeerConnection
 import org.webrtc.PeerConnectionFactory
+import org.webrtc.RtpParameters
 import org.webrtc.RtpReceiver
 import org.webrtc.RtpSender
 import org.webrtc.RtpTransceiver
+import org.webrtc.ScreenCapturerAndroid
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
 import org.webrtc.SoftwareVideoDecoderFactory
@@ -337,6 +342,8 @@ internal data class MeetPerson(
     val cam: Boolean,
     val hand: Boolean,
     val me: Boolean,
+    /** What they present ("photo", "video", "doc", "screen"; only the host can), else "". */
+    val share: String = "",
 )
 
 internal data class MeetChat(val n: Long, val from: String, val name: String, val text: String, val mine: Boolean, val at: Long)
@@ -435,6 +442,12 @@ internal class MeetSession(
     /** My own camera, for my tile. */
     val localVideo = MutableStateFlow<VideoTrack?>(null)
     val frontCamera = MutableStateFlow(true)
+    /** What I present (the host only), or null. */
+    val presenting = MutableStateFlow<MeetPresenting?>(null)
+    /** What I present, for the stage on my own screen. */
+    val localShare = MutableStateFlow<VideoTrack?>(null)
+    /** id -> what they present, while the node forwards it (the roster says when it's on). */
+    val shares = MutableStateFlow<Map<String, VideoTrack>>(emptyMap())
     /** Friends invited to this meeting from this phone (they get the end notice when I end it). */
     private val invited: MutableSet<LiveFriend> = ConcurrentHashMap.newKeySet()
 
@@ -459,12 +472,27 @@ internal class MeetSession(
     /** The camera, or on an emulator a [MeetTestPicture]. */
     private var capturer: VideoCapturer? = null
     private var textures: SurfaceTextureHelper? = null
+    // What the host presents: its own track, made at the start so presenting needs no renegotiation.
+    private var shareSource: VideoSource? = null
+    private var shareTrack: VideoTrack? = null
+    private var shareCapturer: VideoCapturer? = null
+    private var shareTextures: SurfaceTextureHelper? = null
+    private var stills: MeetStillFrames? = null
+    private var doc: MeetDoc? = null
+    /** Android's screen-share permission, from the screen until the meeting's service takes it. */
+    @Volatile private var screenGrant: Intent? = null
     @Volatile private var pc: PeerConnection? = null
     @Volatile private var dc: DataChannel? = null
     /** Frame cryptors by sender / receiver id. */
     private val cryptors = ConcurrentHashMap<String, FrameCryptor>()
-    /** receiver id -> (whose, track id), to take their video off when the node stops it. */
-    private val receivers = ConcurrentHashMap<String, Pair<String, String>>()
+    /** receiver id -> whose video, to take it off when the node stops it. */
+    private val receivers = ConcurrentHashMap<String, Rx>()
+    /** A received video: whose, its track id, and whether it is what they present (not their camera). */
+    private data class Rx(val who: String, val track: String, val share: Boolean)
+    /** mid -> the node's name for the track there ("share-2cd9aa3d26"), from its latest offer. */
+    private val trackNames = ConcurrentHashMap<String, String>()
+    /** receiver id -> its mid (WebRTC tells the mid just before the track itself). */
+    private val midOf = ConcurrentHashMap<String, String>()
     private var audioModeBefore = AudioManager.MODE_NORMAL
     private var speakerBefore = false
 
@@ -516,6 +544,12 @@ internal class MeetSession(
         }
         if (camOk) startCamera(f) else cam.value = false
         if (videoTrack == null) cam.value = false
+        if (isHost) {
+            // a screencast source: kept sharp (fewer pictures a second rather than a blurred page)
+            val src = f.createVideoSource(true)
+            shareSource = src
+            shareTrack = f.createVideoTrack("share", src)
+        }
 
         // Call audio: the phone's voice path (echo cancelling), out of the loudspeaker as in a video call.
         val am = app.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -585,6 +619,12 @@ internal class MeetSession(
             limitVideo(tr.sender)
             encrypt(tr.sender)
         }
+        // after the camera: a node that doesn't pass track names on still sees it second
+        shareTrack?.let { t ->
+            val tr = p.addTransceiver(t, RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.SEND_ONLY, listOf(myId)))
+            limitShare(tr.sender)
+            encrypt(tr.sender)
+        }
         val ch = p.createDataChannel("meet", DataChannel.Init().apply { ordered = true })
         ch.registerObserver(ChannelEvents(gen, ch))
         dc = ch
@@ -632,6 +672,17 @@ internal class MeetSession(
         }
         if (!sender.setParameters(params)) Log.w(TAG, "video limit not taken")
     }.onFailure { Log.w(TAG, "video limit not set: ${it.message}") }
+
+    /** What I present: sharp before smooth, and more of it than a camera (one at a time). */
+    private fun limitShare(sender: RtpSender) = runCatching {
+        val params = sender.parameters
+        params.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION
+        for (e in params.encodings) {
+            e.maxBitrateBps = SHARE_MAX_BPS
+            e.maxFramerate = SHARE_FPS
+        }
+        if (!sender.setParameters(params)) Log.w(TAG, "share limit not taken")
+    }.onFailure { Log.w(TAG, "share limit not set: ${it.message}") }
 
     private fun encrypt(sender: RtpSender) {
         val f = factory ?: return
@@ -689,6 +740,7 @@ internal class MeetSession(
         if (sdp.isBlank()) return
         val t0 = SystemClock.elapsedRealtime()
         Log.i(TAG, "node offer: ${sdpSummary(sdp)}")
+        trackNames.putAll(msidNames(sdp))
 
         fun sendAnswer(answer: SessionDescription) = onWorker {
             if (!current()) return@onWorker
@@ -732,6 +784,22 @@ internal class MeetSession(
         val dir = sec.lineSequence().map { it.trim() }
             .firstOrNull { it in setOf("a=sendrecv", "a=sendonly", "a=recvonly", "a=inactive") }?.removePrefix("a=") ?: "?"
         "${head.getOrNull(0)} port ${head.getOrNull(1)} ${head.drop(3).joinToString(",")} $dir"
+    }
+
+    /** mid -> track name, from each media section's "a=msid:<stream> <track>". */
+    private fun msidNames(sdp: String): Map<String, String> {
+        val out = HashMap<String, String>()
+        for (sec in sdp.split("\nm=").drop(1)) {
+            var mid: String? = null
+            var name: String? = null
+            for (raw in sec.lineSequence()) {
+                val l = raw.trim()
+                if (l.startsWith("a=mid:")) mid = l.removePrefix("a=mid:")
+                else if (l.startsWith("a=msid:")) name = l.removePrefix("a=msid:").split(" ").getOrNull(1)
+            }
+            if (mid != null && name != null) out[mid] = name
+        }
+        return out
     }
 
     private fun applySdp(p: PeerConnection, local: Boolean, d: SessionDescription) {
@@ -813,6 +881,12 @@ internal class MeetSession(
             }
         }
 
+        // Before onAddTrack, for the same track: which mid it came on (the track's name is in the offer by mid).
+        override fun onTrack(transceiver: RtpTransceiver?) {
+            val t = transceiver ?: return
+            runCatching { t.mid?.let { midOf[t.receiver.id()] = it } }
+        }
+
         override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out MediaStream>?) {
             if (receiver == null || !mine()) return
             // The node names each track's stream after its owner's identity.
@@ -820,16 +894,26 @@ internal class MeetSession(
             decrypt(receiver, who)
             val track = receiver.track()
             if (track is VideoTrack) {
-                receivers[receiver.id()] = who to track.id()
-                videos.update { it + (who to track) }
+                // ...and the track itself "<their name for it>-<their id>": "camera-…" or "share-…"
+                val name = midOf.remove(receiver.id())?.let { trackNames[it] }.orEmpty()
+                val share = when {
+                    name.startsWith("share-") -> true
+                    name.startsWith("camera-") -> false
+                    // a node that doesn't name them: a second picture from one person is what they present
+                    else -> receivers.values.any { it.who == who && !it.share }
+                }
+                receivers[receiver.id()] = Rx(who, track.id(), share)
+                if (share) shares.update { it + (who to track) } else videos.update { it + (who to track) }
             }
         }
 
         override fun onRemoveTrack(receiver: RtpReceiver?) {
             if (receiver == null || !mine()) return
             cryptors.remove(receiver.id())?.dispose()
-            val (who, trackId) = receivers.remove(receiver.id()) ?: return
-            videos.update { m -> if (m[who]?.id() == trackId) m - who else m }
+            midOf.remove(receiver.id())
+            val rx = receivers.remove(receiver.id()) ?: return
+            val drop = { m: Map<String, VideoTrack> -> if (m[rx.who]?.id() == rx.track) m - rx.who else m }
+            if (rx.share) shares.update(drop) else videos.update(drop)
         }
     }
 
@@ -856,7 +940,10 @@ internal class MeetSession(
     }
 
     private fun sendState() {
-        send(JSONObject().put("t", "state").put("mic", mic.value).put("cam", cam.value).put("hand", hand.value))
+        send(
+            JSONObject().put("t", "state").put("mic", mic.value).put("cam", cam.value).put("hand", hand.value)
+                .put("share", presenting.value?.kind?.wire ?: ""),
+        )
     }
 
     /** A contact's name as I saved it; otherwise the name in their pass. */
@@ -890,6 +977,7 @@ internal class MeetSession(
                         id, LiveMe.friends.firstOrNull { it.identityPub == id }?.name ?: o.optString("name").ifBlank { id.take(8) },
                         o.optBoolean("host"), o.optBoolean("mic", true), o.optBoolean("cam", true), o.optBoolean("hand"),
                         me = id == myId,
+                        share = o.optString("share").takeIf { MeetShareKind.of(it) != null }.orEmpty(),
                     )
                 }
                 people.value = list
@@ -1008,6 +1096,178 @@ internal class MeetSession(
         unread.value = 0
     }
 
+    // ── presenting (the host): a photo, a video, a document or the screen, to everyone ──
+
+    /** Present a photo from the phone. */
+    fun presentPhoto(uri: Uri) = onWorker {
+        if (!isHost || over.get()) return@onWorker
+        val b = meetLoadPhoto(app, uri, SHARE_PHOTO_SIDE)
+        if (b == null) {
+            notice.value = "That photo couldn't be opened"
+            return@onWorker
+        }
+        val st = MeetStillFrames()
+        st.show(b)
+        b.recycle()
+        if (startShare(st, null, SHARE_STILL_FPS)) {
+            stills = st
+            setPresenting(MeetPresenting(MeetShareKind.PHOTO, pickedName(app, uri)))
+        }
+    }
+
+    /** Present a document (a PDF), from its first page. */
+    fun presentDoc(uri: Uri) = onWorker {
+        if (!isHost || over.get()) return@onWorker
+        val d = runCatching { MeetDoc(app, uri) }.getOrElse {
+            notice.value = "That document couldn't be opened: ${it.message}"
+            return@onWorker
+        }
+        if (d.pages == 0) {
+            d.close()
+            notice.value = "That document has no pages"
+            return@onWorker
+        }
+        val st = MeetStillFrames()
+        val first = runCatching { d.render(0) }.getOrNull()
+        if (first == null) {
+            d.close()
+            notice.value = "That document couldn't be shown"
+            return@onWorker
+        }
+        st.show(first)
+        first.recycle()
+        if (startShare(st, null, SHARE_STILL_FPS)) {
+            stills = st
+            doc = d
+            setPresenting(MeetPresenting(MeetShareKind.DOC, pickedName(app, uri), page = 0, pages = d.pages))
+        } else {
+            d.close()
+        }
+    }
+
+    /** A document: the next page (+1) or the one before (-1). */
+    fun turnPage(by: Int) = onWorker {
+        val d = doc ?: return@onWorker
+        val st = stills ?: return@onWorker
+        val now = presenting.value ?: return@onWorker
+        val to = (now.page + by).coerceIn(0, d.pages - 1)
+        if (to == now.page) return@onWorker
+        val b = runCatching { d.render(to) }.getOrNull() ?: return@onWorker
+        st.show(b)
+        b.recycle()
+        presenting.value = now.copy(page = to)
+    }
+
+    /** Present a video from the phone (it plays here; its pictures go to everyone). */
+    fun presentVideo(uri: Uri) = onWorker {
+        if (!isHost || over.get()) return@onWorker
+        val helper = SurfaceTextureHelper.create("meet-share-video", MeetRtc.egl.eglBaseContext)
+        lateinit var cap: MeetVideoFile
+        cap = MeetVideoFile(app, uri) { why ->
+            onWorker {
+                if (shareCapturer === cap) {
+                    stopShareCapture()
+                    setPresenting(null)
+                    notice.value = "The video stopped: $why"
+                }
+            }
+        }
+        // a video can be any size: scaled to at most 1280 x 720's worth (either way up, never cropped)
+        if (startShare(cap, helper, SHARE_FPS, maxPixels = 1280 * 720)) setPresenting(MeetPresenting(MeetShareKind.VIDEO, pickedName(app, uri)))
+        else runCatching { helper.dispose() }
+    }
+
+    /** A video: pause it or play on. */
+    fun playVideo(on: Boolean) = onWorker {
+        val cap = shareCapturer as? MeetVideoFile ?: return@onWorker
+        val now = presenting.value ?: return@onWorker
+        cap.setPlaying(on)
+        presenting.value = now.copy(playing = on)
+    }
+
+    /**
+     * Android just let me share the screen (the screen asked): the meeting's service takes it from
+     * here, since Android 14 hands the screen out only to a service running as a screen sharer.
+     */
+    fun askedForScreen(grant: Intent) {
+        if (!isHost) return
+        screenGrant = grant
+        MeetService.start(app)
+    }
+
+    fun hasScreenGrant() = screenGrant != null
+    fun takeScreenGrant(): Intent? = screenGrant.also { screenGrant = null }
+
+    /** From [MeetService], running as a screen sharer now: share the screen. */
+    fun presentScreen(grant: Intent) = onWorker {
+        if (!isHost || over.get()) return@onWorker
+        lateinit var cap: ScreenCapturerAndroid
+        cap = ScreenCapturerAndroid(grant, object : MediaProjection.Callback() {
+            // stopped from Android's own "stop sharing" (or by me): the stage goes
+            override fun onStop() = onWorker {
+                if (shareCapturer === cap) {
+                    stopShareCapture()
+                    setPresenting(null)
+                }
+            }
+        })
+        val dm = app.resources.displayMetrics
+        val s = minOf(1f, SCREEN_SIDE.toFloat() / maxOf(dm.widthPixels, dm.heightPixels))
+        val w = (dm.widthPixels * s).toInt() and 15.inv()
+        val h = (dm.heightPixels * s).toInt() and 15.inv()
+        val helper = SurfaceTextureHelper.create("meet-share-screen", MeetRtc.egl.eglBaseContext)
+        if (startShare(cap, helper, SCREEN_FPS, w, h)) setPresenting(MeetPresenting(MeetShareKind.SCREEN, "Screen"))
+        else runCatching { helper.dispose() }
+    }
+
+    /** Stop presenting: the stage goes from everyone's screen. */
+    fun stopPresenting() = onWorker {
+        stopShareCapture()
+        setPresenting(null)
+    }
+
+    /** Swap in what I present (stopping what was before). False, with a notice, if it didn't start. */
+    private fun startShare(
+        cap: VideoCapturer, helper: SurfaceTextureHelper?, fps: Int, w: Int = 1280, h: Int = 720, maxPixels: Int? = null,
+    ): Boolean {
+        val src = shareSource ?: return false
+        stopShareCapture()
+        // never cropped to a shape; scaled down only to `maxPixels` (stills and the screen come sized already)
+        src.adaptOutputFormat(VideoSource.AspectRatio.UNDEFINED, maxPixels, VideoSource.AspectRatio.UNDEFINED, maxPixels, fps)
+        return try {
+            cap.initialize(helper, app, src.capturerObserver)
+            cap.startCapture(w, h, fps)
+            shareCapturer = cap
+            shareTextures = helper
+            shareTrack?.setEnabled(true)
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "presenting didn't start", e)
+            runCatching { cap.dispose() }
+            notice.value = "Couldn't present that: ${e.message ?: "unknown error"}"
+            false
+        }
+    }
+
+    private fun stopShareCapture() {
+        val cap = shareCapturer
+        shareCapturer = null
+        runCatching { cap?.stopCapture() }
+        runCatching { cap?.dispose() }
+        runCatching { shareTextures?.dispose() }
+        shareTextures = null
+        stills = null
+        doc?.close()
+        doc = null
+    }
+
+    private fun setPresenting(p: MeetPresenting?) {
+        presenting.value = p
+        localShare.value = if (p != null) shareTrack else null
+        Log.i(TAG, if (p == null) "not presenting" else "presenting ${p.kind.wire}")
+        sendState()
+    }
+
     /** Invite more people (anyone in the meeting may: they hold the key). */
     fun invite(friends: List<LiveFriend>) {
         val fresh = friends.filter { f -> invited.none { it.identityPub == f.identityPub } }
@@ -1053,7 +1313,10 @@ internal class MeetSession(
 
     private fun dropConnection() {
         videos.value = emptyMap()
+        shares.value = emptyMap()
         receivers.clear()
+        midOf.clear()
+        trackNames.clear()
         for (c in cryptors.values) runCatching { c.dispose() }
         cryptors.clear()
         dc?.let { runCatching { it.unregisterObserver(); it.close(); it.dispose() } }
@@ -1065,6 +1328,12 @@ internal class MeetSession(
     private fun teardown() {
         generation.incrementAndGet()
         dropConnection()
+        stopShareCapture()
+        presenting.value = null
+        localShare.value = null
+        runCatching { shareTrack?.dispose() }
+        runCatching { shareSource?.dispose() }
+        shareTrack = null; shareSource = null
         runCatching { capturer?.stopCapture() }
         runCatching { capturer?.dispose() }
         capturer = null
@@ -1093,6 +1362,12 @@ internal class MeetSession(
         const val CAPTURE_H = 540
         const val CAPTURE_FPS = 24
         const val VIDEO_MAX_BPS = 700_000
+        /** What the host presents: one track, so it can have more than a camera. */
+        const val SHARE_MAX_BPS = 1_500_000
+        const val SHARE_FPS = 24
+        const val SCREEN_FPS = 15
+        /** The long side of a shared screen. */
+        const val SCREEN_SIDE = 1280
         const val MAX_ATTEMPTS = 8
     }
 }

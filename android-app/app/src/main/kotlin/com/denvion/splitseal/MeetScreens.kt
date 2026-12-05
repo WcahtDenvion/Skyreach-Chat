@@ -5,7 +5,19 @@ import android.content.pm.PackageManager
 import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -16,6 +28,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -24,6 +37,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items as gridItems
@@ -35,24 +49,34 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.ScreenShare
 import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.Cameraswitch
 import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.EmojiEmotions
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
+import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.PanTool
+import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.PersonAdd
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.PresentToAll
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.VideocamOff
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
@@ -62,6 +86,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -77,10 +102,12 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -99,6 +126,9 @@ private val SheetScrim = Color(0x99000000)
 
 /** Reactions offered in a meeting. */
 private val REACTIONS = listOf("👍", "❤️", "😂", "👏", "🎉", "😮")
+
+/** While something is presented: its part of the height; the row of people has the rest. */
+private const val STAGE_SHARE = 0.825f
 
 /** A reaction stays on the tile this long. */
 private const val REACTION_MS = 3000L
@@ -329,6 +359,9 @@ private fun MeetFull(session: MeetSession, status: MeetStatus, onMinimize: () ->
     val cam by session.cam.collectAsState()
     val hand by session.hand.collectAsState()
     val unread by session.unread.collectAsState()
+    val presenting by session.presenting.collectAsState()
+    val localShare by session.localShare.collectAsState()
+    val shares by session.shares.collectAsState()
     var now by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
     LaunchedEffect(Unit) {
         while (true) {
@@ -340,22 +373,61 @@ private fun MeetFull(session: MeetSession, status: MeetStatus, onMinimize: () ->
     var reacting by remember { mutableStateOf(false) }
     var confirmLeave by remember { mutableStateOf(false) }
     var removing by remember { mutableStateOf<MeetPerson?>(null) }
+    var presentOpen by remember { mutableStateOf(false) }
+
+    // The host's Present: Android's own pickers, then the meeting shows what was picked.
+    val ctx = LocalContext.current
+    val pickPhoto = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) session.presentPhoto(uri)
+    }
+    val pickVideo = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) session.presentVideo(uri)
+    }
+    val pickDoc = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val type = ctx.contentResolver.getType(uri).orEmpty()
+        if (type == "application/pdf" || uri.toString().endsWith(".pdf", ignoreCase = true)) session.presentDoc(uri)
+        else session.notice.value = "PowerPoint and Word files don't open here yet: save it as a PDF and present that, " +
+            "or open it in its app and present Your screen"
+    }
+    val askScreen = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
+        val grant = res.data
+        if (res.resultCode == android.app.Activity.RESULT_OK && grant != null) session.askedForScreen(grant)
+    }
+    fun present(kind: MeetShareKind) {
+        presentOpen = false
+        runCatching {
+            when (kind) {
+                MeetShareKind.PHOTO -> pickPhoto.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                MeetShareKind.VIDEO -> pickVideo.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
+                MeetShareKind.DOC -> pickDoc.launch(arrayOf("application/pdf", *OFFICE_TYPES))
+                MeetShareKind.SCREEN -> {
+                    val mpm = ctx.getSystemService(android.content.Context.MEDIA_PROJECTION_SERVICE) as android.media.projection.MediaProjectionManager
+                    askScreen.launch(mpm.createScreenCaptureIntent())
+                }
+            }
+        }.onFailure { session.notice.value = "Couldn't open that: ${it.message}" }
+    }
 
     // Until the node's roster arrives, I'm the only one I know of.
     val me = people.firstOrNull { it.me }
         ?: MeetPerson(session.myId, "You", session.isHost, mic, cam, hand, me = true)
     val others = people.filter { !it.me }
+    // Who presents (the host; me, if I do): the top three quarters show it, everyone else underneath.
+    val presenter = if (presenting != null) me else others.firstOrNull { it.share.isNotEmpty() }
+    val stageKind = presenting?.kind ?: presenter?.let { MeetShareKind.of(it.share) }
+    val stageTrack = if (presenting != null) localShare else presenter?.let { shares[it.id] }
     fun reactionOf(id: String) = reactions[id]?.takeIf { now - it.at < REACTION_MS }
     // keyed on the half-second tick, so the clock moves
     val elapsedS = remember(now) { (System.currentTimeMillis() - session.startedAt) / 1000 }
 
     @Composable
-    fun tile(p: MeetPerson, modifier: Modifier, overlay: Boolean = false) {
+    fun tile(p: MeetPerson, modifier: Modifier, overlay: Boolean = false, small: Boolean = false) {
         val track = if (p.me) local else videos[p.id]
         MeetTile(
             p.copy(cam = if (p.me) cam else p.cam, mic = if (p.me) mic else p.mic, hand = if (p.me) hand else p.hand),
             track, mirror = p.me && front, speaking = speaker == p.id && others.isNotEmpty(),
-            reaction = reactionOf(p.id), overlay = overlay, modifier = modifier,
+            reaction = reactionOf(p.id), overlay = overlay, small = small, modifier = modifier,
         )
     }
 
@@ -395,8 +467,23 @@ private fun MeetFull(session: MeetSession, status: MeetStatus, onMinimize: () ->
                 }
             }
 
+            // what is presented, big on top; everyone in a slim row underneath (owner 12-05: the row a
+            // third smaller than a quarter, so 17.5 % of the height, the rest for what is shown)
+            if (presenter != null) Column(
+                Modifier.weight(1f).fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                MeetStage(
+                    presenter, stageKind, stageTrack, presenting,
+                    onPage = { session.turnPage(it) }, onPlay = { session.playVideo(it) }, onStop = { session.stopPresenting() },
+                    modifier = Modifier.weight(STAGE_SHARE).fillMaxWidth(),
+                )
+                LazyRow(Modifier.weight(1f - STAGE_SHARE).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(others + me, key = { it.id }) { p -> tile(p, Modifier.fillMaxHeight().aspectRatio(0.8f), small = true) }
+                }
+            }
             // everyone's pictures
-            Box(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp)) {
+            else Box(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp)) {
                 when {
                     others.isEmpty() -> {
                         tile(me, Modifier.fillMaxSize())
@@ -451,19 +538,23 @@ private fun MeetFull(session: MeetSession, status: MeetStatus, onMinimize: () ->
                 )
             }
 
-            // my controls
+            // my controls (the host has one more: Present, so they're a little smaller)
+            val cs = if (session.isHost) 44.dp else 48.dp
             Row(
                 Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 6.dp, bottom = 28.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically,
             ) {
-                Control(if (mic) Icons.Filled.Mic else Icons.Filled.MicOff, if (mic) "Mute" else "Unmute", on = mic) { session.setMic(!mic) }
+                Control(if (mic) Icons.Filled.Mic else Icons.Filled.MicOff, if (mic) "Mute" else "Unmute", on = mic, size = cs) { session.setMic(!mic) }
                 Control(
                     if (cam) Icons.Filled.Videocam else Icons.Filled.VideocamOff, if (cam) "Camera off" else "Camera on",
-                    on = cam, enabled = local != null || cam,
+                    on = cam, enabled = local != null || cam, size = cs,
                 ) { session.setCam(!cam) }
-                Control(Icons.Filled.EmojiEmotions, "React", on = !reacting) { reacting = !reacting }
-                Control(Icons.Filled.PanTool, if (hand) "Lower hand" else "Raise hand", on = !hand, lit = hand) { session.setHand(!hand) }
-                Control(Icons.Filled.ChatBubble, "Chat", on = true, badge = unread) { sheet = "chat" }
+                Control(Icons.Filled.EmojiEmotions, "React", on = !reacting, size = cs) { reacting = !reacting }
+                Control(Icons.Filled.PanTool, if (hand) "Lower hand" else "Raise hand", on = !hand, lit = hand, size = cs) { session.setHand(!hand) }
+                Control(Icons.Filled.ChatBubble, "Chat", on = true, badge = unread, size = cs) { sheet = "chat" }
+                if (session.isHost) Control(Icons.Filled.PresentToAll, "Present", on = true, lit = presenting != null, size = cs) {
+                    presentOpen = !presentOpen
+                }
                 Box(
                     Modifier.size(52.dp).clip(CircleShape).background(LiveRed)
                         .clickable {
@@ -483,6 +574,10 @@ private fun MeetFull(session: MeetSession, status: MeetStatus, onMinimize: () ->
             "people" -> PeopleSheet(session, people, onInvite = { sheet = "invite" }, onRemove = { removing = it }) { sheet = null }
             "invite" -> InviteSheet(session, people) { sheet = null }
         }
+        PresentSheet(presentOpen, presenting, onPick = { present(it) }, onStop = {
+            presentOpen = false
+            session.stopPresenting()
+        }) { presentOpen = false }
     }
 
     if (confirmLeave) AlertDialog(
@@ -518,11 +613,12 @@ private fun Control(
     enabled: Boolean = true,
     lit: Boolean = false,
     badge: Int = 0,
+    size: Dp = 48.dp,
     onClick: () -> Unit,
 ) {
     Box {
         Box(
-            Modifier.size(48.dp).clip(CircleShape)
+            Modifier.size(size).clip(CircleShape)
                 .background(if (lit) Color(0xFFFFC233) else if (on) TileBg else Color.White)
                 .clickable(enabled = enabled, onClick = onClick),
             contentAlignment = Alignment.Center,
@@ -554,8 +650,10 @@ private fun MeetTile(
     reaction: MeetReaction?,
     overlay: Boolean,
     modifier: Modifier,
+    /** In the row under what is presented: smaller name, initials and reaction. */
+    small: Boolean = false,
 ) {
-    val shape = RoundedCornerShape(14.dp)
+    val shape = RoundedCornerShape(if (small) 12.dp else 14.dp)
     Box(
         modifier.clip(shape).background(TileBg)
             .then(if (speaking) Modifier.border(2.dp, MeetBlue, shape) else Modifier),
@@ -563,11 +661,11 @@ private fun MeetTile(
         if (track != null && p.cam) {
             MeetVideo(track, mirror, overlay, Modifier.fillMaxSize())
         } else {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Avatar(p.name, if (overlay) 48.dp else 72.dp) }
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Avatar(p.name, if (small) 40.dp else if (overlay) 48.dp else 72.dp) }
         }
         Row(
-            Modifier.align(Alignment.BottomStart).padding(8.dp).clip(RoundedCornerShape(8.dp))
-                .background(Color(0x99000000)).padding(horizontal = 8.dp, vertical = 4.dp),
+            Modifier.align(Alignment.BottomStart).padding(if (small) 5.dp else 8.dp).clip(RoundedCornerShape(8.dp))
+                .background(Color(0x99000000)).padding(horizontal = if (small) 6.dp else 8.dp, vertical = if (small) 2.dp else 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (!p.mic) {
@@ -575,24 +673,37 @@ private fun MeetTile(
                 Spacer(Modifier.width(4.dp))
             }
             if (!overlay) Text(
-                p.name + if (p.host && !p.me) " · host" else "", color = Color.White, fontSize = 12.sp,
+                if (small) p.name else p.name + if (p.host && !p.me) " · host" else "", color = Color.White, fontSize = if (small) 11.sp else 12.sp,
                 maxLines = 1, overflow = TextOverflow.Ellipsis,
             ) else if (p.mic) Text("You", color = Color.White, fontSize = 11.sp)
         }
         if (p.hand) Box(
             Modifier.align(Alignment.TopStart).padding(8.dp).clip(CircleShape).background(Color(0xFFFFC233)).padding(6.dp),
         ) { Icon(Icons.Filled.PanTool, "Hand raised", tint = LiveInk, modifier = Modifier.size(15.dp)) }
-        if (reaction != null) Text(reaction.emoji, fontSize = if (overlay) 30.sp else 48.sp, modifier = Modifier.align(Alignment.Center))
+        if (reaction != null) Text(reaction.emoji, fontSize = if (overlay || small) 30.sp else 48.sp, modifier = Modifier.align(Alignment.Center))
     }
 }
 
+private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
 /** A person's video, drawn by WebRTC straight onto a surface (no copies through Compose). */
 @Composable
-private fun MeetVideo(track: VideoTrack, mirror: Boolean, overlay: Boolean, modifier: Modifier) {
+private fun MeetVideo(track: VideoTrack, mirror: Boolean, overlay: Boolean, modifier: Modifier, fit: Boolean = false) {
     val ctx = LocalContext.current
-    val renderer = remember(overlay) {
+    // fit: the picture's shape (width / height), from its first frame
+    var aspect by remember { mutableFloatStateOf(0f) }
+    val renderer = remember(overlay, fit) {
         SurfaceViewRenderer(ctx).apply {
-            init(MeetRtc.egl.eglBaseContext, null)
+            val events = if (!fit) null else object : RendererCommon.RendererEvents {
+                override fun onFirstFrameRendered() {}
+                override fun onFrameResolutionChanged(w: Int, h: Int, rotation: Int) {
+                    if (w <= 0 || h <= 0) return
+                    val a = if (rotation % 180 == 0) w.toFloat() / h else h.toFloat() / w
+                    // not post(): this view isn't attached until the shape is known, so its posts wait forever
+                    mainHandler.post { aspect = a }
+                }
+            }
+            init(MeetRtc.egl.eglBaseContext, events)
             setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
             setEnableHardwareScaler(true)
             // my small picture sits over someone else's: its surface goes on top of theirs
@@ -605,7 +716,205 @@ private fun MeetVideo(track: VideoTrack, mirror: Boolean, overlay: Boolean, modi
         runCatching { track.addSink(renderer) }
         onDispose { runCatching { track.removeSink(renderer) } }
     }
-    AndroidView(factory = { renderer }, modifier = modifier, update = { it.setMirror(mirror) })
+    if (!fit) {
+        AndroidView(factory = { renderer }, modifier = modifier, update = { it.setMirror(mirror) })
+        return
+    }
+    // What is presented is shown whole, centred on black. The renderer always fills (and crops to)
+    // the size it is laid out at, and keeps the size of its first layout for its surface: so it is
+    // laid out only once the picture's shape is known, at exactly that shape.
+    Box(modifier, contentAlignment = Alignment.Center) {
+        if (aspect > 0f) AndroidView(factory = { renderer }, modifier = Modifier.aspectRatio(aspect), update = { it.setMirror(mirror) })
+    }
+}
+
+// ───────────────────────────── presenting ─────────────────────────────────────
+
+/** Offered with Document: picked, they are explained (only a PDF opens here). */
+private val OFFICE_TYPES = arrayOf(
+    "application/vnd.ms-powerpoint",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/msword",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+)
+
+private fun shareIcon(kind: MeetShareKind?): ImageVector = when (kind) {
+    MeetShareKind.PHOTO -> Icons.Filled.Image
+    MeetShareKind.VIDEO -> Icons.Filled.Movie
+    MeetShareKind.DOC -> Icons.Filled.Description
+    MeetShareKind.SCREEN, null -> Icons.AutoMirrored.Filled.ScreenShare
+}
+
+/** What is presented, big, on the top three quarters of the meeting. The presenter's own controls on it. */
+@Composable
+private fun MeetStage(
+    presenter: MeetPerson,
+    kind: MeetShareKind?,
+    track: VideoTrack?,
+    mine: MeetPresenting?,
+    onPage: (Int) -> Unit,
+    onPlay: (Boolean) -> Unit,
+    onStop: () -> Unit,
+    modifier: Modifier,
+) {
+    Box(modifier.clip(RoundedCornerShape(14.dp)).background(Color.Black)) {
+        when {
+            // my own screen inside my own screen would only repeat itself: say so instead
+            mine?.kind == MeetShareKind.SCREEN -> Column(
+                Modifier.align(Alignment.Center).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Icon(Icons.AutoMirrored.Filled.ScreenShare, null, tint = Color.White, modifier = Modifier.size(52.dp))
+                Spacer(Modifier.height(12.dp))
+                Text("You're sharing your screen", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "Everyone sees what's on it. Open any app (PowerPoint too) to show it; come back here to stop.",
+                    color = MeetSub, fontSize = 13.sp, textAlign = TextAlign.Center,
+                )
+            }
+            track != null -> MeetVideo(track, mirror = false, overlay = false, modifier = Modifier.fillMaxSize(), fit = true)
+            else -> Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
+                CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(26.dp))
+                Spacer(Modifier.height(10.dp))
+                Text("Getting ${presenter.name}'s ${kind?.label?.removePrefix("a ")?.removePrefix("their ") ?: "picture"}…", color = MeetSub, fontSize = 13.sp)
+            }
+        }
+        // who presents what
+        Row(
+            Modifier.align(Alignment.TopStart).padding(8.dp).clip(RoundedCornerShape(8.dp))
+                .background(Color(0x99000000)).padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(shareIcon(kind), null, tint = Color.White, modifier = Modifier.size(14.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(
+                if (mine != null) "You're presenting ${if (mine.kind == MeetShareKind.SCREEN) "your screen" else mine.kind.label}" else "${presenter.name} is presenting ${kind?.label ?: ""}".trim(),
+                color = Color.White, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (mine != null) Row(
+            Modifier.align(Alignment.BottomCenter).padding(10.dp).clip(RoundedCornerShape(24.dp))
+                .background(Color(0xE61E242C)).padding(horizontal = 6.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (mine.kind == MeetShareKind.DOC) {
+                IconButton(onClick = { onPage(-1) }, enabled = mine.page > 0) {
+                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, "Page before", tint = if (mine.page > 0) Color.White else MeetSub)
+                }
+                Text("${mine.page + 1} / ${mine.pages}", color = Color.White, fontSize = 13.sp, fontFamily = FontFamily.Monospace)
+                IconButton(onClick = { onPage(1) }, enabled = mine.page < mine.pages - 1) {
+                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, "Next page", tint = if (mine.page < mine.pages - 1) Color.White else MeetSub)
+                }
+            }
+            if (mine.kind == MeetShareKind.VIDEO) IconButton(onClick = { onPlay(!mine.playing) }) {
+                Icon(if (mine.playing) Icons.Filled.Pause else Icons.Filled.PlayArrow, if (mine.playing) "Pause" else "Play", tint = Color.White)
+            }
+            Text(
+                "Stop presenting", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(start = 4.dp).clip(RoundedCornerShape(18.dp)).background(LiveRed)
+                    .clickable(onClick = onStop).padding(horizontal = 14.dp, vertical = 8.dp),
+            )
+        }
+    }
+}
+
+/** The host's Present: slides up from the bottom with what can be shown to everyone. */
+@Composable
+private fun PresentSheet(
+    open: Boolean,
+    presenting: MeetPresenting?,
+    onPick: (MeetShareKind) -> Unit,
+    onStop: () -> Unit,
+    onClose: () -> Unit,
+) {
+    if (open) BackHandler(onBack = onClose)
+    Box(Modifier.fillMaxSize()) {
+        AnimatedVisibility(open, enter = fadeIn(tween(220)), exit = fadeOut(tween(220))) {
+            Box(
+                Modifier.fillMaxSize().background(SheetScrim)
+                    .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = onClose),
+            )
+        }
+        AnimatedVisibility(
+            open, modifier = Modifier.align(Alignment.BottomCenter),
+            enter = slideInVertically(spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow)) { it } + fadeIn(tween(160)),
+            exit = slideOutVertically(tween(220)) { it } + fadeOut(tween(220)),
+        ) {
+            Column(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)).background(Color.White)
+                    // a tap on the sheet stays on it (the dimmed area above closes it)
+                    .pointerInput(Unit) { detectTapGestures { } }
+                    .padding(bottom = 30.dp),
+            ) {
+                Box(
+                    Modifier.align(Alignment.CenterHorizontally).padding(top = 10.dp).size(width = 40.dp, height = 4.dp)
+                        .clip(CircleShape).background(Color(0xFFD5DBE1)),
+                )
+                Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Present to everyone", color = LiveInk, fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    IconButton(onClick = onClose) { Icon(Icons.Filled.Close, "Close", tint = LiveInk) }
+                }
+                Text(
+                    "It fills the top of everyone's screen, with all of you in a row underneath.",
+                    color = MeetSub, fontSize = 13.sp, modifier = Modifier.padding(start = 20.dp, end = 20.dp, bottom = 14.dp),
+                )
+                val kinds = MeetShareKind.values().toList()
+                Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    kinds.chunked(2).forEachIndexed { row, pair ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            pair.forEachIndexed { col, k ->
+                                PresentOption(k, row * 2 + col, on = presenting?.kind == k, modifier = Modifier.weight(1f)) { onPick(k) }
+                            }
+                        }
+                    }
+                }
+                if (presenting != null) Row(
+                    Modifier.padding(start = 16.dp, end = 16.dp, top = 14.dp).fillMaxWidth().clip(RoundedCornerShape(14.dp))
+                        .border(1.5.dp, LiveRed, RoundedCornerShape(14.dp)).clickable(onClick = onStop).padding(vertical = 13.dp),
+                    horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(Icons.Filled.Close, null, tint = LiveRed, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Stop presenting", color = LiveRed, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    }
+}
+
+/** One thing to present: pops in after the sheet, one after another. */
+@Composable
+private fun PresentOption(kind: MeetShareKind, index: Int, on: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    val (title, sub, colour) = when (kind) {
+        MeetShareKind.PHOTO -> Triple("Photo", "From your gallery", Color(0xFF2F9BF0))
+        MeetShareKind.VIDEO -> Triple("Video", "Plays for everyone", Color(0xFFE5484D))
+        MeetShareKind.DOC -> Triple("Document", "A PDF, page by page (slides: save as PDF)", Color(0xFFF59E0B))
+        MeetShareKind.SCREEN -> Triple("Your screen", "Any app, PowerPoint too", Color(0xFF2FB463))
+    }
+    val shown = remember { MutableTransitionState(false).apply { targetState = true } }
+    val delay = 90 + 60 * index
+    AnimatedVisibility(
+        shown, modifier,
+        enter = scaleIn(tween(280, delayMillis = delay), initialScale = 0.7f) + fadeIn(tween(280, delayMillis = delay)),
+    ) {
+        Column(
+            Modifier.clip(RoundedCornerShape(18.dp)).background(if (on) colour.copy(alpha = 0.12f) else Color(0xFFF3F6F9))
+                .then(if (on) Modifier.border(1.5.dp, colour, RoundedCornerShape(18.dp)) else Modifier)
+                .clickable(onClick = onClick).padding(vertical = 16.dp, horizontal = 10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Box(Modifier.size(52.dp).clip(CircleShape).background(colour), contentAlignment = Alignment.Center) {
+                Icon(shareIcon(kind), null, tint = Color.White, modifier = Modifier.size(26.dp))
+            }
+            Spacer(Modifier.height(10.dp))
+            Text(title, color = LiveInk, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(2.dp))
+            Text(
+                if (on) "Showing now · tap to change" else sub, color = MeetSub, fontSize = 12.sp, textAlign = TextAlign.Center,
+                minLines = 2, maxLines = 2, overflow = TextOverflow.Ellipsis, // every card the same height
+            )
+        }
+    }
 }
 
 // ───────────────────────────── sheets ─────────────────────────────────────
