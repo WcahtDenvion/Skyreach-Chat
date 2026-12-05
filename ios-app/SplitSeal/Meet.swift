@@ -364,6 +364,15 @@ enum MeetRtc {
     private static let lock = NSLock()
     private static var ready = false
 
+    /// The iOS Simulator (used for testing; it has no camera), not a real iPhone.
+    static let onSimulator: Bool = {
+        #if targetEnvironment(simulator)
+        return true
+        #else
+        return false
+        #endif
+    }()
+
     static func initialize() {
         lock.withLock {
             if ready { return }
@@ -477,6 +486,8 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
     private var videoTrack: RTCVideoTrack?
     private var capturer: RTCCameraVideoCapturer?
     private var cameraDevice: AVCaptureDevice?
+    /// On the Simulator, in place of the camera: see MeetTestPicture.swift.
+    private var testPicture: MeetTestPicture?
     private var pc: RTCPeerConnection?
     private var dc: RTCDataChannel?
     private var pcEvents: MeetPcEvents?
@@ -541,7 +552,8 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
         } else {
             micOn = false
         }
-        if camOk { startCamera(f) }
+        // The Simulator's test picture needs no camera permission (it has no camera to permit).
+        if camOk || MeetRtc.onSimulator { startCamera(f) }
         if videoTrack == nil { camOn = false }
         let (m, c) = (micOn, camOn)
         ui { self.mic = m; self.cam = c }
@@ -575,6 +587,10 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
     }
 
     private func startCamera(_ f: RTCPeerConnectionFactory) {
+        if MeetRtc.onSimulator {
+            startTestPicture(f)
+            return
+        }
         let devices = RTCCameraVideoCapturer.captureDevices()
         guard let dev = devices.first(where: { $0.position == .front }) ?? devices.first,
               let fmt = pickFormat(dev) else { return }
@@ -589,6 +605,20 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
         videoTrack = t
         let front = dev.position == .front
         ui { self.localVideo = t; self.frontCamera = front }
+    }
+
+    /// On the Simulator: a picture of its own in place of the camera, so testers can tell the videos apart.
+    private func startTestPicture(_ f: RTCPeerConnectionFactory) {
+        let src = f.videoSource()
+        let tp = MeetTestPicture(source: src, denvionName: LiveMe.current.name)
+        tp.start()
+        testPicture = tp
+        videoSource = src
+        let t = f.videoTrack(with: src, trackId: "camera")
+        videoTrack = t
+        // Not mirrored in my own corner: the words read the right way round.
+        ui { self.localVideo = t; self.frontCamera = false }
+        print("Meet: Simulator: sending a test picture in place of the camera")
     }
 
     // ── joining the node ──
@@ -986,7 +1016,16 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
 
     func setCam(_ on: Bool) {
         onWorker { [self] in
-            guard let t = videoTrack, let cap = capturer, let dev = cameraDevice, on != camOn else { return }
+            guard let t = videoTrack, on != camOn else { return }
+            if let tp = testPicture {
+                if on { tp.start() } else { tp.stop() }
+                t.isEnabled = on
+                camOn = on
+                ui { self.cam = on }
+                sendState()
+                return
+            }
+            guard let cap = capturer, let dev = cameraDevice else { return }
             if on {
                 if let fmt = pickFormat(dev) { cap.startCapture(with: dev, format: fmt, fps: CAPTURE_FPS) }
                 t.isEnabled = true
@@ -1136,6 +1175,8 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
         capturer?.stopCapture()
         capturer = nil
         cameraDevice = nil
+        testPicture?.stop()
+        testPicture = nil
         ui { self.localVideo = nil }
         videoTrack = nil
         videoSource = nil

@@ -32,6 +32,7 @@ import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
 import org.webrtc.SoftwareVideoDecoderFactory
 import org.webrtc.SurfaceTextureHelper
+import org.webrtc.VideoCapturer
 import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
 import org.webrtc.AudioSource
@@ -455,7 +456,8 @@ internal class MeetSession(
     private var audioTrack: AudioTrack? = null
     private var videoSource: VideoSource? = null
     private var videoTrack: VideoTrack? = null
-    private var capturer: CameraVideoCapturer? = null
+    /** The camera, or on an emulator a [MeetTestPicture]. */
+    private var capturer: VideoCapturer? = null
     private var textures: SurfaceTextureHelper? = null
     @Volatile private var pc: PeerConnection? = null
     @Volatile private var dc: DataChannel? = null
@@ -526,6 +528,10 @@ internal class MeetSession(
     }
 
     private fun startCamera(f: PeerConnectionFactory) {
+        if (MeetRtc.onEmulator) {
+            startTestPicture(f)
+            return
+        }
         val en = Camera2Enumerator(app)
         val names = en.deviceNames
         val name = names.firstOrNull { en.isFrontFacing(it) } ?: names.firstOrNull() ?: return
@@ -539,6 +545,19 @@ internal class MeetSession(
         textures = helper
         videoSource = src
         videoTrack = f.createVideoTrack("camera", src).also { localVideo.value = it }
+    }
+
+    /** On an emulator: a picture of its own in place of the camera, so testers can tell the videos apart. */
+    private fun startTestPicture(f: PeerConnectionFactory) {
+        val cap = MeetTestPicture(LiveMe.name)
+        val src = f.createVideoSource(false)
+        cap.initialize(null, app, src.capturerObserver)
+        cap.startCapture(CAPTURE_W, CAPTURE_H, CAPTURE_FPS)
+        frontCamera.value = false // not mirrored in my own corner: the words read the right way round
+        capturer = cap
+        videoSource = src
+        videoTrack = f.createVideoTrack("camera", src).also { localVideo.value = it }
+        Log.i(TAG, "emulator: sending a test picture in place of the camera")
     }
 
     // ── joining the node ──
@@ -953,7 +972,7 @@ internal class MeetSession(
     }
 
     fun flipCamera() {
-        val cap = capturer ?: return
+        val cap = capturer as? CameraVideoCapturer ?: return
         cap.switchCamera(object : CameraVideoCapturer.CameraSwitchHandler {
             override fun onCameraSwitchDone(front: Boolean) { frontCamera.value = front }
             override fun onCameraSwitchError(e: String?) { Log.w(TAG, "camera switch: $e") }
