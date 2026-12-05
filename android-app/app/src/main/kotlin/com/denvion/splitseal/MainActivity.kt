@@ -49,6 +49,15 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.ui.platform.LocalDensity
 import org.json.JSONArray
 import androidx.compose.material.icons.Icons
@@ -3580,12 +3589,33 @@ private fun ConversationScreen(
                 modifier = Modifier.fillMaxWidth().background(Color.White).padding(horizontal = 28.dp, vertical = 18.dp),
             )
         } else Composer(
-            draft, { draft = it }, timerLabel, { timerOpen = !timerOpen }, { timed = timed.cleared() },
+            draft, { draft = it }, timerLabel, { timerOpen = !timerOpen; if (timerOpen) showAttach = false }, { timed = timed.cleared() },
             timerOpen = timerOpen,
             timerPanel = {
                 TimedPanel(timed, { timed = it }, nowSecs)
             },
-            onPlus = { showAttach = true },
+            onPlus = { timerOpen = false; showAttach = true },
+            onCloseAttach = { showAttach = false },
+            attachOpen = showAttach,
+            attachPanel = {
+                AttachPanel(
+                    onDismiss = { showAttach = false },
+                    onPhotos = {
+                        showAttach = false
+                        pickMedia.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+                    },
+                    onCamera = {
+                        showAttach = false
+                        discardRecording = false
+                        showCamera = true
+                    },
+                    onDocument = { showAttach = false; showDocSheet = true },
+                    // Tapping the roll stages the picture exactly as the picker does.
+                    onPickRecent = { u -> showAttach = false; stageMedia(u) },
+                    fullSize = pendingOriginal,
+                    onFullSize = { pendingOriginal = it },
+                )
+            },
             onAttach = { pickMedia.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) },
             onSend = ::send,
             attachment = pending,
@@ -3645,23 +3675,8 @@ private fun ConversationScreen(
         )
     }
 
-    if (showAttach) AttachSheet(
-        onDismiss = { showAttach = false },
-        onPhotos = {
-            showAttach = false
-            pickMedia.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
-        },
-        onCamera = {
-            showAttach = false
-            discardRecording = false
-            showCamera = true
-        },
-        onDocument = { showAttach = false; showDocSheet = true },
-        // Tapping the roll stages the picture exactly as the picker does.
-        onPickRecent = { u -> showAttach = false; stageMedia(u) },
-        fullSize = pendingOriginal,
-        onFullSize = { pendingOriginal = it },
-    )
+    // Back puts the + panel away before it leaves the chat.
+    BackHandler(enabled = showAttach) { showAttach = false }
 
     if (showDocSheet) DocumentSheet(
         onDismiss = { showDocSheet = false },
@@ -3760,15 +3775,15 @@ private fun hasMediaRead(ctx: Context) =
         android.content.pm.PackageManager.PERMISSION_GRANTED
 
 /**
- * The attachment sheet behind the composer's `+`.
+ * The panel behind the message box's `+`. It opens in the keyboard's place, under the message
+ * box, which stays on screen (WhatsApp's way); it was a sheet over everything before.
  *
  * Photos, Camera and Document are wired. Location, Contact, Poll, Event and AI images are drawn
- * because the sheet is meant to look like this, but each needs a backend the app does not have
+ * because the panel is meant to look like this, but each needs a backend the app does not have
  * — they say so when tapped rather than failing silently.
  */
 @Composable
-@OptIn(ExperimentalMaterial3Api::class)
-private fun AttachSheet(
+private fun AttachPanel(
     onPhotos: () -> Unit,
     onCamera: () -> Unit,
     onDocument: () -> Unit,
@@ -3789,9 +3804,31 @@ private fun AttachSheet(
     val soon = { what: String ->
         android.widget.Toast.makeText(ctx, "$what isn't built yet", android.widget.Toast.LENGTH_SHORT).show()
     }
+    // Pull the handle down to put the panel away.
+    val closeAfter = with(LocalDensity.current) { 56.dp.toPx() }
+    var pulled by remember { mutableFloatStateOf(0f) }
 
-    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = Color.White) {
-        Column(Modifier.fillMaxWidth()) {
+    Column(
+        Modifier.fillMaxWidth().height(ATTACH_PANEL_HEIGHT)
+            .clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)).background(Color(0xFFF2F3F5)),
+    ) {
+        Box(
+            Modifier.fillMaxWidth().draggable(
+                rememberDraggableState { d -> pulled = (pulled + d).coerceAtLeast(0f) },
+                Orientation.Vertical,
+                onDragStopped = { if (pulled > closeAfter) onDismiss(); pulled = 0f },
+            ).padding(top = 10.dp, bottom = 14.dp),
+            contentAlignment = Alignment.Center,
+        ) { Box(Modifier.size(width = 40.dp, height = 4.dp).clip(CircleShape).background(Color(0xFFCFD5DC))) }
+        // The tiles, the full-size switch and the recent photos scroll as one.
+        androidx.compose.foundation.lazy.grid.LazyVerticalGrid(
+            columns = androidx.compose.foundation.lazy.grid.GridCells.Fixed(4),
+            modifier = Modifier.fillMaxWidth().weight(1f),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+          item(span = { GridItemSpan(maxLineSpan) }) {
+          Column(Modifier.fillMaxWidth()) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
                 AttachTile(Icons.Filled.PhotoLibrary, "Photos", Color(0xFF2E9BF6), onPhotos)
                 AttachTile(Icons.Filled.PhotoCamera, "Camera", Color(0xFF4A5560), onCamera)
@@ -3818,31 +3855,30 @@ private fun AttachSheet(
                 Spacer(Modifier.width(9.dp))
                 Text("Send photos at full size", color = Ink, fontSize = 13.sp)
             }
-            Spacer(Modifier.height(12.dp))
-
-            if (!granted) {
+            Spacer(Modifier.height(10.dp))
+          }
+          }
+          if (!granted) {
+            item(span = { GridItemSpan(maxLineSpan) }) {
                 Row(
                     Modifier.fillMaxWidth().clickable { askMedia.launch(MEDIA_READ_PERMISSION) }
-                        .padding(horizontal = 20.dp, vertical = 18.dp),
+                        .padding(horizontal = 20.dp, vertical = 16.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Icon(Icons.Filled.PhotoLibrary, null, tint = Blue, modifier = Modifier.size(20.dp))
                     Spacer(Modifier.width(10.dp))
                     Text("Show my recent photos here", color = Blue, fontSize = 13.sp)
                 }
-            } else {
-                androidx.compose.foundation.lazy.grid.LazyVerticalGrid(
-                    columns = androidx.compose.foundation.lazy.grid.GridCells.Fixed(4),
-                    modifier = Modifier.fillMaxWidth().height(280.dp),
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    items(roll.size) { i -> RollThumb(roll[i]) { onPickRecent(roll[i]) } }
-                }
             }
+          } else {
+            items(roll.size) { i -> RollThumb(roll[i]) { onPickRecent(roll[i]) } }
+          }
         }
     }
 }
+
+/** The + panel's height: about a keyboard's, so the message box stays where typing left it. */
+private val ATTACH_PANEL_HEIGHT = 330.dp
 
 /**
  * The second sheet, behind Document.
@@ -3946,7 +3982,7 @@ private fun AttachTile(
 ) {
     Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.clickable(onClick = onClick)) {
         Box(
-            Modifier.size(60.dp).clip(RoundedCornerShape(20.dp)).background(Color(0xFFF1F4F7)),
+            Modifier.size(60.dp).clip(RoundedCornerShape(20.dp)).background(Color.White),
             contentAlignment = Alignment.Center,
         ) { Icon(icon, label, tint = tint, modifier = Modifier.size(27.dp)) }
         Spacer(Modifier.height(6.dp))
@@ -4492,8 +4528,15 @@ private fun Composer(
     /** The clock's panel is up, and what is in it (TimedPanel, TimedMessage.kt). */
     timerOpen: Boolean = false,
     timerPanel: @Composable () -> Unit = {},
+    /** The + panel is open in place of the keyboard, what is in it (AttachPanel), and how it closes. */
+    attachOpen: Boolean = false,
+    attachPanel: @Composable () -> Unit = {},
+    onCloseAttach: () -> Unit = {},
 ) {
   val ctx = LocalContext.current
+  val keyboard = LocalSoftwareKeyboardController.current
+  val focus = LocalFocusManager.current
+  val field = remember { FocusRequester() }
   // With the clock's panel up, the message box becomes the bottom of a sheet: rounded on top,
   // lifted off the chat.
   val corner by animateDpAsState(if (timerOpen) 22.dp else 0.dp, label = "composerCorner")
@@ -4598,10 +4641,22 @@ private fun Composer(
                 }
             }
         }
-        // `+` opens everything that can be attached; the camera stays as the one-tap shortcut
-        // to the picker, which is what it already did.
-        IconButton(onClick = onPlus) {
-            Icon(Icons.Filled.Add, "Attach", tint = Sub, modifier = Modifier.size(26.dp))
+        // `+` opens everything that can be attached, in the keyboard's place (as WhatsApp does), so
+        // the message box stays where it is. While it is open the + is a keyboard: back to typing.
+        // The camera stays as the one-tap shortcut to the picker, which is what it already did.
+        IconButton(onClick = {
+            if (attachOpen) {
+                onCloseAttach()
+                runCatching { field.requestFocus() }
+                keyboard?.show()
+            } else {
+                keyboard?.hide()
+                focus.clearFocus()
+                onPlus()
+            }
+        }) {
+            if (attachOpen) Icon(Icons.Outlined.Keyboard, "Keyboard", tint = Blue, modifier = Modifier.size(25.dp))
+            else Icon(Icons.Filled.Add, "Attach", tint = Sub, modifier = Modifier.size(26.dp))
         }
         IconButton(onClick = onAttach) {
             Icon(Icons.Filled.PhotoCamera, "Send photo or video", tint = Sub, modifier = Modifier.size(23.dp))
@@ -4624,7 +4679,9 @@ private fun Composer(
                 focusedTextColor = Ink,
                 unfocusedTextColor = Ink,
             ),
-            modifier = Modifier.weight(1f),
+            // Tapping the message box while the + panel is open brings the keyboard instead.
+            modifier = Modifier.weight(1f).focusRequester(field)
+                .onFocusChanged { if (it.isFocused && attachOpen) onCloseAttach() },
         )
         Spacer(Modifier.width(8.dp))
         val active = value.isNotBlank() || attachment != null
@@ -4635,6 +4692,11 @@ private fun Composer(
             Icon(if (active) Icons.Filled.Send else Icons.Filled.Mic, "Send", tint = Color.White, modifier = Modifier.size(22.dp))
         }
     }
+    AnimatedVisibility(
+        visible = attachOpen,
+        enter = expandVertically(spring(dampingRatio = 0.9f, stiffness = 500f), expandFrom = Alignment.Top) + fadeIn(),
+        exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut(),
+    ) { attachPanel() }
   }
 }
 
