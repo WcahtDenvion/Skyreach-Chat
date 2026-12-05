@@ -89,6 +89,11 @@ struct Msg: Identifiable {
     var from: String = ""
     /// A line about the group itself ("Maya added Tef"), shown as a small centred note.
     var sys: Bool = false
+    /// Self-destruct counted from when it's first seen: seconds, BURN_VIEW_ONCE, or 0
+    /// (TimedMessage.swift). Its countdown, once started, is `destroyAt`.
+    var burnAfter: Int64 = 0
+    /// A view-once message has been seen on this phone: it goes when the chat is left.
+    var viewed: Bool = false
 }
 
 /// Give up opening a seal after this many *permanent* failures (see `openFailures`).
@@ -248,7 +253,9 @@ enum Store {
         from: String = "",
         fromName: String = "",
         // A line about the group itself rather than a message.
-        sys: Bool = false
+        sys: Bool = false,
+        // Self-destruct counted from when it's first seen (TimedMessage.swift); 0 = none.
+        burnAfter: Int64 = 0
     ) -> Bool {
         guard !peer.isEmpty else { return false }
         var a = thread(peer)
@@ -258,6 +265,9 @@ enum Store {
                                 "media": media, "mime": mime, "destroy_at": destroyAt, "seen": !incoming]
         if !from.isEmpty { o["from"] = from; o["from_name"] = fromName }
         if sys { o["sys"] = true }
+        if burnAfter != 0 { o["burn_after"] = burnAfter }
+        // "read" is the other person's receipt for one of mine (grey R, then blue).
+        if !incoming { o["read"] = false }
         a.append(o)
         saveThread(peer, a)
         return true
@@ -319,6 +329,87 @@ enum Store {
             d.set(s, forKey: "thread_\(peer)")
         }
     }
+
+    /// Drop one message (a burnt one) from the durable transcript, by its seal id.
+    static func removeThreadMsg(_ peer: String, _ id: String) {
+        guard !peer.isEmpty, !id.isEmpty else { return }
+        let a = thread(peer)
+        let keep = a.filter { ($0["id"] as? String) != id }
+        if keep.count != a.count { saveThread(peer, keep) }
+    }
+
+    /// A self-destructing message was seen: its countdown runs to `destroyAt`, or (view once) it is `viewed`.
+    static func startThreadBurn(_ peer: String, _ id: String, destroyAt: Int64, viewed: Bool) {
+        guard !peer.isEmpty, !id.isEmpty else { return }
+        var a = thread(peer)
+        guard let i = a.firstIndex(where: { ($0["id"] as? String) == id }) else { return }
+        if destroyAt > 0 { a[i]["destroy_at"] = destroyAt }
+        if viewed { a[i]["viewed"] = true }
+        saveThread(peer, a)
+    }
+
+    /// Messages that are gone, out of the transcript: view-once ones already seen here, and ones whose
+    /// time ran out while the chat was closed (or scrolled away), which used to come back on reopen
+    /// just long enough to burn again. Returns their files, to delete.
+    static func dropBurnt(_ peer: String) -> [String] {
+        guard !peer.isEmpty else { return [] }
+        let a = thread(peer)
+        var keep: [[String: Any]] = []
+        var files: [String] = []
+        let now = Int64(Date().timeIntervalSince1970)
+        for o in a {
+            let dz = (o["destroy_at"] as? NSNumber)?.int64Value ?? 0
+            let onceSeen = ((o["burn_after"] as? NSNumber)?.int64Value ?? 0) == BURN_VIEW_ONCE && (o["viewed"] as? Bool) == true
+            if onceSeen || (dz > 0 && dz <= now) {
+                if let m = o["media"] as? String, !m.isEmpty { files.append(m) }
+            } else {
+                keep.append(o)
+            }
+        }
+        if keep.count != a.count { saveThread(peer, keep) }
+        return files
+    }
+
+    /// Keep a sent message under its seal id once it has one: a read receipt names the seal.
+    static func renameThreadMsg(_ peer: String, _ from: String, _ to: String) {
+        guard !peer.isEmpty, !from.isEmpty, !to.isEmpty else { return }
+        var a = thread(peer)
+        guard let i = a.firstIndex(where: { ($0["id"] as? String) == from }) else { return }
+        a[i]["id"] = to
+        saveThread(peer, a)
+    }
+
+    /// Mark one of MY sent messages read, because the other person told us so (mirror of
+    /// Android's markThreadRead). A self-destruct counted from opening starts its countdown now.
+    static func markThreadRead(_ peer: String, _ sealId: String) {
+        guard !peer.isEmpty, !sealId.isEmpty else { return }
+        var a = thread(peer)
+        guard let i = a.firstIndex(where: { ($0["id"] as? String) == sealId && ($0["incoming"] as? Bool) != true }),
+              (a[i]["read"] as? Bool) != true else { return }
+        a[i]["read"] = true
+        let burn = (a[i]["burn_after"] as? NSNumber)?.int64Value ?? 0
+        if burn != 0 && ((a[i]["destroy_at"] as? NSNumber)?.int64Value ?? 0) == 0 {
+            a[i]["destroy_at"] = burnDeadline(burn, Int64(Date().timeIntervalSince1970))
+        }
+        saveThread(peer, a)
+    }
+
+    /// Seals I have already sent a read receipt for. Persisted: "have I acknowledged this?" must
+    /// survive the app being closed.
+    static func hasReceipted(_ sealId: String) -> Bool { (d.stringArray(forKey: "receipted") ?? []).contains(sealId) }
+    static func markReceipted(_ sealIds: [String]) {
+        guard !sealIds.isEmpty else { return }
+        var cur = Set(d.stringArray(forKey: "receipted") ?? [])
+        cur.formUnion(sealIds)
+        d.set(Array(cur), forKey: "receipted")
+    }
+    /// Incoming seal ids in this person's transcript: what opening the chat acknowledges.
+    static func incomingSealIds(_ peer: String) -> [String] {
+        thread(peer).compactMap { o in
+            guard (o["incoming"] as? Bool) == true, let id = o["id"] as? String, !id.isEmpty else { return nil }
+            return id
+        }
+    }
 }
 
 func loadOrCreateIdentity() -> [String: Any] {
@@ -361,6 +452,8 @@ struct Routed {
     var fromName: String = ""
     var sys: Bool = false
     var group: ChatGroup? = nil
+    /// Self-destruct counted from when it's first seen, from the message's BurnMark; 0 = none.
+    var burnAfter: Int64 = 0
 }
 
 /// The name I know someone by: my contact name, else `fallback`.
@@ -381,14 +474,19 @@ func cardName(_ bundle: [String: Any]?) -> String {
 /// brings the group up to date and goes to the group's transcript. nil = a group message this
 /// phone must drop (not from a member).
 func routeIncoming(me: String, sender: String, cardName: String, text: String) -> Routed? {
-    guard let env = GroupEnvelope.parse(text) else { return Routed(key: sender, text: text) }
+    guard let env = GroupEnvelope.parse(text) else {
+        let (burn, t) = BurnMark.split(text)
+        return Routed(key: sender, text: t, burnAfter: burn)
+    }
     let fallback = env.group.member(sender)?.name ?? (cardName.isEmpty ? "Someone" : cardName)
     let name = knownName(sender, fallback)
     guard let up = applyGroupEnvelope(env, sender: sender, senderName: name, me: me) else {
         print("Groups: dropped a message for group \(env.group.id.prefix(8)) from \(sender.prefix(12))")
         return nil
     }
-    return Routed(key: up.group.key, text: up.line, from: sender, fromName: name, sys: up.system, group: up.group)
+    // A message's burn time sits in front of its body, inside the envelope; a group change has none.
+    let (burn, line) = up.system ? (Int64(0), up.line) : BurnMark.split(up.line)
+    return Routed(key: up.group.key, text: line, from: sender, fromName: name, sys: up.system, group: up.group, burnAfter: burn)
 }
 
 /// The line under a chat's name: its newest message.
@@ -398,7 +496,11 @@ func previewOf(_ o: [String: Any], group: Bool) -> String {
     let mime = o["mime"] as? String ?? ""
     let media = o["media"] as? String ?? ""
     var body: String
-    if mime.isEmpty && media.isEmpty { body = text }
+    let burn = (o["burn_after"] as? NSNumber)?.int64Value ?? 0
+    if burn != 0 && (o["incoming"] as? Bool) == true {
+        // Not shown in the list: it's meant to be seen in the chat, once.
+        body = burn == BURN_VIEW_ONCE ? "👁 View-once message" : "💥 Disappearing message"
+    } else if mime.isEmpty && media.isEmpty { body = text }
     else if mime.hasPrefix("video") { body = "🎥 " + (text.isEmpty ? "Video" : text) }
     else { body = "📷 " + (text.isEmpty ? "Photo" : text) }
     body = body.components(separatedBy: "\n").first ?? body
@@ -658,6 +760,22 @@ func httpPost(_ urlStr: String, _ body: String) async -> Int {
     req.httpBody = body.data(using: .utf8)
     guard let (_, resp) = try? await URLSession.shared.data(for: req) else { return -1 }
     return (resp as? HTTPURLResponse)?.statusCode ?? -1
+}
+/// Tell the sender we have read their message (mirror of Android's sendReadReceipts). A receipt is
+/// NOT a seal: a tiny marker dropped in the sender's own mailbox saying "seal X was read", with no
+/// content. Their mailbox comes from the device key in the card that came with their message.
+func sendReadReceipts(_ peerDevicePub: String, _ sealIds: [String], _ myIdentityPub: String) async {
+    guard !peerDevicePub.isEmpty, !sealIds.isEmpty else { return }
+    let j = SealCore.mailboxTag(peerDevicePub)
+    guard let d = (try? JSONSerialization.jsonObject(with: Data(j.utf8))) as? [String: Any],
+          let tag = d["mailbox_tag"] as? String, !tag.isEmpty else { return }
+    for sid in sealIds where !sid.isEmpty {
+        // "rcpt-<seal>": unique, so the relay dedups it like any item
+        let item: [String: Any] = ["seal_id": "rcpt-\(sid)", "receipt": ["read_seal": sid, "by": myIdentityPub]]
+        guard let data = try? JSONSerialization.data(withJSONObject: item),
+              let body = String(data: data, encoding: .utf8) else { continue }
+        for r in relayURLs { await httpPost("\(r)/inbox/\(tag)", body) }
+    }
 }
 func httpGet(_ urlStr: String) async -> String? {
     guard let url = URL(string: urlStr),
@@ -1350,6 +1468,14 @@ struct ContentView: View {
             let deviceSeed = identity["device_seed"] as? String ?? ""
             syncLiveMe()
             for item in await fetchInboxAll(tag, identity["device_pub"] as? String ?? "") {
+                // A read receipt: mark MY message read on disk (no chat is open). Not a message.
+                if let rc = item["receipt"] as? [String: Any] {
+                    if let rid = item["seal_id"] as? String, !seenGlobal.contains(rid) {
+                        seenGlobal.insert(rid)
+                        Store.markThreadRead(rc["by"] as? String ?? "", rc["read_seal"] as? String ?? "")
+                    }
+                    continue
+                }
                 // A friend went live (or changed its key, or ended it): Live.swift
                 if item["live"] != nil {
                     LiveInvites.shared.consider(item)
@@ -1391,16 +1517,19 @@ struct ContentView: View {
                     // Someone who messages me becomes a contact I can reply to; everyone in a
                     // group I'm in does not.
                     if rt.group == nil, let pj = senderCard, Store.addContactFromCard(pj) { contacts = loadContacts() }
-                    if Store.addInbox(tag, sealId, rt.text, rt.key) {
+                    if Store.addInbox(tag, sealId, keptText(rt.text, rt.burnAfter, (bmap?["destroy_at"] as? NSNumber)?.int64Value ?? 0), rt.key) {
                         // Carry the destroy deadline, or a self-destructing text received while
                         // the chat is closed is persisted with destroyAt = 0 and never burns.
                         Store.addThreadMsg(rt.key, sealId, rt.text, true,
                                            destroyAt: (bmap?["destroy_at"] as? NSNumber)?.int64Value ?? 0,
-                                           from: rt.from, fromName: rt.fromName, sys: rt.sys)
+                                           from: rt.from, fromName: rt.fromName, sys: rt.sys, burnAfter: rt.burnAfter)
+                        // A self-destructing message isn't put on the lock screen: it's for the chat.
+                        let shown = rt.burnAfter == 0 ? rt.text
+                            : rt.burnAfter == BURN_VIEW_ONCE ? "👁 View-once message" : "💥 Disappearing message"
                         if let g = rt.group {
-                            notifyMessage(g.name, rt.sys ? rt.text : "\(rt.fromName): \(rt.text)")
+                            notifyMessage(g.name, rt.sys ? shown : "\(rt.fromName): \(shown)")
                         } else {
-                            notifyMessage(senderName, rt.text)
+                            notifyMessage(senderName, shown)
                         }
                     }
                     listTick += 1
@@ -2302,10 +2431,10 @@ struct ConversationView: View {
     @State private var openFailures: [String: Int] = [:]
     @State private var polling = false
     @State private var myTag = ""
-    // one-shot timelock for the NEXT message (unix secs, 0 = none); set via the clock in the composer.
-    @State private var revealAt: Int64 = 0
-    @State private var destroyAt: Int64 = 0
-    @State private var showTimer = false
+    // The clock in the message box (TimedMessage.swift): opens later or self-destruct, for the
+    // NEXT message only, and whether its panel is up.
+    @State private var timed = TimedState()
+    @State private var timerOpen = false
     /// The chat's folder: every photo, video and file in it (ChatFiles.swift).
     @State private var showFiles = false
     @State private var pickedItem: PhotosPickerItem?
@@ -2423,15 +2552,12 @@ struct ConversationView: View {
                                 // "Maya added Tef": a note about the group, not a message
                                 DateChip(m.text).id(m.id)
                             } else {
-                            Bubble(m, now: nowSecs) {
-                                // burn finished — drop it from the transcript for good
-                                messages.removeAll { $0.id == m.id }
-                                if real { Store.removeThreadMedia(chat.identityPub, m.mediaPath) }
-                                if !m.mediaPath.isEmpty {
-                                    try? FileManager.default.removeItem(atPath: m.mediaPath)
-                                }
-                            }
+                            Bubble(m, now: nowSecs) { burnt(m) } // burn finished: gone for good
                             .id(m.id)
+                            // Self-destruct after opening: on screen for the first time (or just
+                            // sent, in a group), so its countdown starts now.
+                            .onAppear { startBurn(m.id) }
+                            .onChange(of: m.state) { _, _ in startBurn(m.id) }
                             }
                         }
                         // their message is on its way: "…" until it lands (typingState.stop) or they stop
@@ -2468,7 +2594,12 @@ struct ConversationView: View {
         .navigationBarHidden(true)
         // Load the picked item's raw bytes and seal them. Videos come back as a movie
         // transferable; images as Data.
-        .onReceive(tick) { _ in nowSecs = Int64(Date().timeIntervalSince1970) }
+        .onReceive(tick) { _ in
+            nowSecs = Int64(Date().timeIntervalSince1970)
+            // Only a bubble on screen plays its burn. One whose time ran out while scrolled away (or
+            // under the clock's panel) goes here instead, once the burn would have finished.
+            for m in messages where m.destroyAt > 0 && nowSecs >= m.destroyAt + BURN_SWEEP_SECS { burnt(m) }
+        }
         .onChange(of: draft) { _, value in draftChanged(value) }
         .onChange(of: pickedItem) { _, item in
             guard let item else { return }
@@ -2528,6 +2659,8 @@ struct ConversationView: View {
                 if messages.isEmpty {
                     // seed `seen` with every opened-seal id so poll skips them...
                     for o in Store.inbox(myTag) { if let id = o["id"] as? String { seen.insert(id) } }
+                    // Gone since last time: view-once messages seen, and ones whose time ran out.
+                    for f in Store.dropBurnt(chat.identityPub) { try? FileManager.default.removeItem(atPath: f) }
                     // ...then restore the durable transcript for THIS peer (both directions, in order).
                     for o in Store.thread(chat.identityPub) {
                         let media = o["media"] as? String ?? ""
@@ -2535,12 +2668,26 @@ struct ConversationView: View {
                             text: o["text"] as? String ?? "",
                             incoming: (o["incoming"] as? Bool) ?? false, time: "",
                             kind: media.isEmpty ? .text : .image, state: .opened,
+                            // older entries have no "read": shown as read, as before
+                            read: (o["read"] as? Bool) ?? true,
                             destroyAt: (o["destroy_at"] as? NSNumber)?.int64Value ?? 0,
                             mediaPath: media, mediaMime: o["mime"] as? String ?? "",
                             sealId: o["id"] as? String ?? "",
                             from: o["from"] != nil ? ((o["from_name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Someone") : "",
-                            sys: (o["sys"] as? Bool) == true
+                            sys: (o["sys"] as? Bool) == true,
+                            burnAfter: (o["burn_after"] as? NSNumber)?.int64Value ?? 0
                         ))
+                    }
+                }
+                // Opening the chat acknowledges everything in it, as on Android: a message stored by
+                // the chat-list poll was never acknowledged, so the sender's R never turned blue (and
+                // a self-destruct on their side never started).
+                if !isGroup, !chat.devicePub.isEmpty, !myIdentityPub.isEmpty {
+                    let unacked = Store.incomingSealIds(chat.identityPub).filter { !Store.hasReceipted($0) }
+                    if !unacked.isEmpty {
+                        Store.markReceipted(unacked)
+                        let peer = chat.devicePub, me = myIdentityPub
+                        Task.detached { await sendReadReceipts(peer, unacked, me) }
                     }
                 }
                 // every 1.5 s, every 0.4 s while the other person is typing to us
@@ -2550,9 +2697,9 @@ struct ConversationView: View {
                 }
             }
         }
-        .sheet(isPresented: $showTimer) {
-            TimedSealSheet(onPick: { r, d in revealAt = r; destroyAt = d; showTimer = false },
-                           onCancel: { showTimer = false })
+        // View once: seen, and now the chat is left — gone, on this phone.
+        .onDisappear {
+            if real { for f in Store.dropBurnt(chat.identityPub) { try? FileManager.default.removeItem(atPath: f) } }
         }
         // The folder covers the chat; the chat (and its poll) stays alive underneath.
         .fullScreenCover(isPresented: $showFiles) {
@@ -2564,6 +2711,16 @@ struct ConversationView: View {
 
     private var composer: some View {
         VStack(spacing: 0) {
+            // The clock's panel (TimedMessage.swift) slides up above the message box, which
+            // becomes the bottom of a sheet.
+            if timerOpen {
+                VStack(spacing: 0) {
+                    TimedPanel(state: $timed, who: isGroup ? nil : chat.name, now: nowSecs,
+                               onClose: { withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) { timerOpen = false } })
+                    Rectangle().fill(Color.dvHair).frame(height: 1).padding(.top, 8)
+                }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
             // A staged photo/video slides up into the composer and waits there. Whatever is
             // typed becomes its caption, sealed inside the manifest, and both go in ONE item.
             if let p = pending {
@@ -2602,23 +2759,32 @@ struct ConversationView: View {
                 .padding(.horizontal, 14).padding(.top, 10)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
-            if revealAt > 0 || destroyAt > 0 {
+            if let label = timed.label(nowSecs), !timerOpen {
                 HStack(spacing: 6) {
-                    Text(revealAt > 0 ? "🔒 Opens in \(relLabel(revealAt))" : "💥 Destroys in \(relLabel(destroyAt))")
+                    Text((timed.selfDestruct ? "💥 " : "🔒 ") + label)
                         .font(.system(size: 12, weight: .semibold)).foregroundColor(.dvBlue)
                         .padding(.horizontal, 10).padding(.vertical, 5)
                         .background(Color(hex: 0xEAF3FF)).clipShape(RoundedRectangle(cornerRadius: 12))
-                    Button(action: { revealAt = 0; destroyAt = 0 }) {
+                    Button(action: { timed = timed.cleared() }) {
                         Image(systemName: "xmark").font(.system(size: 12)).foregroundColor(.dvSub)
                     }
                     Spacer()
                 }.padding(.horizontal, 14).padding(.top, 8)
             }
             HStack(spacing: 8) {
-                Button(action: { showTimer = true }) {
+                Button(action: { withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) { timerOpen.toggle() } }) {
                     Image(systemName: "clock").font(.system(size: 21))
-                        .foregroundColor(revealAt > 0 || destroyAt > 0 ? .dvBlue : .dvSub)
+                        .foregroundColor(timed.armed || timerOpen ? .dvBlue : .dvSub)
+                        // a dot while the next message is set to open later or self-destruct
+                        .overlay(alignment: .topTrailing) {
+                            if timed.armed {
+                                Circle().fill(Color(hex: 0xE5483B)).frame(width: 9, height: 9)
+                                    .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
+                                    .offset(x: 3, y: -2)
+                            }
+                        }
                 }
+                .accessibilityLabel("Timed message")
                 // PhotosPicker needs no photo-library permission for the items the user picks.
                 PhotosPicker(selection: $pickedItem, matching: .any(of: [.images, .videos])) {
                     Image(systemName: "photo.on.rectangle").font(.system(size: 20)).foregroundColor(.dvSub)
@@ -2683,8 +2849,48 @@ struct ConversationView: View {
             }
             .padding(.horizontal, 10).padding(.vertical, 8)
         }
-        .background(Color.white)
+        .background(
+            UnevenRoundedRectangle(topLeadingRadius: timerOpen ? 22 : 0, topTrailingRadius: timerOpen ? 22 : 0)
+                .fill(Color.white)
+                .shadow(color: .black.opacity(timerOpen ? 0.12 : 0), radius: 14, y: -4)
+                .ignoresSafeArea(edges: .bottom)
+        )
         .animation(.easeInOut(duration: 0.22), value: pending?.url)
+        .animation(.spring(response: 0.34, dampingFraction: 0.86), value: timerOpen)
+    }
+
+    /// A burnt message: off the screen and out of the transcript for good, its file deleted.
+    private func burnt(_ m: Msg) {
+        messages.removeAll { $0.id == m.id }
+        if real {
+            // by seal id: a burnt TEXT used to stay stored and burn again on every reopen
+            if !m.sealId.isEmpty { Store.removeThreadMsg(chat.identityPub, m.sealId) }
+            else { Store.removeThreadMedia(chat.identityPub, m.mediaPath) }
+        }
+        if !m.mediaPath.isEmpty { try? FileManager.default.removeItem(atPath: m.mediaPath) }
+    }
+
+    /// A self-destructing message is on screen for the first time: start its countdown (view once:
+    /// mark it seen). In a group my own copy counts from here too: there are no receipts there.
+    private func startBurn(_ id: UUID) {
+        guard let i = messages.firstIndex(where: { $0.id == id }) else { return }
+        let m = messages[i]
+        guard m.burnAfter != 0, m.destroyAt == 0, !m.viewed, m.state == .opened, m.incoming || isGroup else { return }
+        if m.burnAfter == BURN_VIEW_ONCE { messages[i].viewed = true }
+        else { messages[i].destroyAt = burnDeadline(m.burnAfter, Int64(Date().timeIntervalSince1970)) }
+        if real && !m.sealId.isEmpty {
+            Store.startThreadBurn(chat.identityPub, m.sealId, destroyAt: messages[i].destroyAt, viewed: messages[i].viewed)
+        }
+    }
+
+    /// I have this person's message on screen: tell them (their R turns blue; a self-destruct on
+    /// their side starts). 1:1 only, and once per seal.
+    private func acknowledge(_ sealId: String, from sender: String, group: ChatGroup?) {
+        guard real, group == nil, sender == chat.identityPub, !chat.devicePub.isEmpty, !myIdentityPub.isEmpty,
+              !Store.hasReceipted(sealId) else { return }
+        Store.markReceipted([sealId])
+        let peer = chat.devicePub, me = myIdentityPub
+        Task.detached { await sendReadReceipts(peer, [sealId], me) }
     }
 
     // Poll my inbox: fetch delivered ciphertext, collect released shares, open, show. One at a time.
@@ -2697,6 +2903,24 @@ struct ConversationView: View {
         // longer passed — a slot behind the seal's finality floor made the open fail outright,
         // see the note below — so the read is dropped rather than left as dead work.)
         for item in inbox {
+            // A read receipt from the other person: mark MY message read, on screen and on disk.
+            // A self-destruct counted from opening starts its countdown now.
+            if let rc = item["receipt"] as? [String: Any] {
+                if let rid = item["seal_id"] as? String, !seen.contains(rid) {
+                    seen.insert(rid)
+                    let readSeal = rc["read_seal"] as? String ?? ""
+                    if !readSeal.isEmpty {
+                        Store.markThreadRead(rc["by"] as? String ?? "", readSeal)
+                        if let i = messages.firstIndex(where: { $0.sealId == readSeal && !$0.incoming }) {
+                            messages[i].read = true
+                            if messages[i].burnAfter != 0 && messages[i].destroyAt == 0 {
+                                messages[i].destroyAt = burnDeadline(messages[i].burnAfter, Int64(Date().timeIntervalSince1970))
+                            }
+                        }
+                    }
+                }
+                continue
+            }
             // A friend went live (or changed its key, or ended it): Live.swift
             if item["live"] != nil {
                 LiveInvites.shared.consider(item)
@@ -2776,10 +3000,11 @@ struct ConversationView: View {
                     let cameOutOfLock = messages.contains { $0.lockedSealId == sealId }
                     messages.removeAll { $0.lockedSealId == sealId } // replace the locked placeholder
                     // persist once …
-                    if Store.addInbox(myTag, sealId, label, rt.key) {
+                    if Store.addInbox(myTag, sealId, keptText(label, rt.burnAfter, dz), rt.key) {
                         Store.addThreadMsg(rt.key, sealId, label, true, media: got.0, mime: got.1, destroyAt: dz,
-                                           from: rt.from, fromName: rt.fromName)
+                                           from: rt.from, fromName: rt.fromName, burnAfter: rt.burnAfter)
                     }
+                    acknowledge(sealId, from: sender, group: rt.group)
                     // … and append independently of that dedup, or a photo the chat-list poll
                     // persisted first never shows up live.
                     if rt.key == chat.identityPub, !messages.contains(where: { $0.sealId == sealId }) {
@@ -2788,7 +3013,7 @@ struct ConversationView: View {
                                             kind: .image, state: .opened, destroyAt: dz,
                                             mediaPath: got.0, mediaMime: got.1, sealId: sealId,
                                             justRevealed: cameOutOfLock,
-                                            from: rt.group != nil ? rt.fromName : ""))
+                                            from: rt.group != nil ? rt.fromName : "", burnAfter: rt.burnAfter))
                         Store.markThreadSeen(chat.identityPub)
                     }
                 } else {
@@ -2828,9 +3053,11 @@ struct ConversationView: View {
                 // destroyAt = 0 and never burns — the countdown only ever ran on the sender.
                 let dz = ((item["bundle"] as? [String: Any])?["destroy_at"] as? NSNumber)?.int64Value ?? 0
                 // Persist once (addInbox is a one-shot dedup) …
-                if Store.addInbox(myTag, sealId, plain, rt.key) {
-                    Store.addThreadMsg(rt.key, sealId, plain, true, destroyAt: dz, from: rt.from, fromName: rt.fromName, sys: rt.sys)
+                if Store.addInbox(myTag, sealId, keptText(plain, rt.burnAfter, dz), rt.key) {
+                    Store.addThreadMsg(rt.key, sealId, plain, true, destroyAt: dz, from: rt.from, fromName: rt.fromName,
+                                       sys: rt.sys, burnAfter: rt.burnAfter)
                 }
+                acknowledge(sealId, from: sender, group: rt.group)
                 // … but decide the on-screen append SEPARATELY. The chat-list poll and this one
                 // both run, and if the list persists the message first it eats the dedup — so
                 // gating the UI on addInbox() meant the bubble never appeared until the user
@@ -2842,7 +3069,8 @@ struct ConversationView: View {
                     if let g = rt.group { group = g }
                     messages.append(Msg(text: plain, incoming: true, time: nowTime(), state: .opened,
                                         destroyAt: dz, sealId: sealId,
-                                        from: rt.group != nil && !rt.sys ? rt.fromName : "", sys: rt.sys))
+                                        from: rt.group != nil && !rt.sys ? rt.fromName : "", sys: rt.sys,
+                                        burnAfter: rt.burnAfter))
                     Store.markThreadSeen(chat.identityPub)
                 }
             } else if let r = (try? JSONSerialization.jsonObject(with: Data(openStr.utf8))) as? [String: Any],
@@ -2917,8 +3145,9 @@ struct ConversationView: View {
         }
         // A caption travels inside the photo/video; a timelocked message needs the chain slot
         // at Send. Neither is sealed ahead.
-        guard pending == nil, revealAt == 0 else { return }
-        let fast = fastMode, dz = destroyAt
+        guard pending == nil, timed.revealAt(0) == 0 else { return }
+        // Sealed as it will go: with its burn time in front (Send seals again if the clock changed).
+        let fast = fastMode, sealText = BurnMark.wrap(timed.burn, text)
         let pre = preseal
         presealTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: PRESEAL_PAUSE_NANOS) // restarted by every keystroke
@@ -2926,7 +3155,7 @@ struct ConversationView: View {
             let wait = pre.waitBeforeNext()
             if wait > 0 { try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000)) }
             if Task.isCancelled { return }
-            pre.prepare(text, fast: fast, destroyAt: dz) { await presealText(seed, card, peer, text, fast, dz) }
+            pre.prepare(sealText, fast: fast, destroyAt: 0) { await presealText(seed, card, peer, sealText, fast, 0) }
         }
     }
 
@@ -2947,12 +3176,14 @@ struct ConversationView: View {
             return
         }
         let fast = fastMode
-        let rv = revealAt, dz = destroyAt
+        let rv = timed.revealAt(Int64(Date().timeIntervalSince1970)), burn = timed.burn
         messages.append(Msg(text: label, incoming: false, time: nowTime(), kind: .image,
-                            state: .sealing, mode: fast ? "FAST" : "STRICT",
-                            revealAt: rv, destroyAt: dz))
+                            state: .sealing, read: false, mode: fast ? "FAST" : "STRICT",
+                            revealAt: rv, burnAfter: burn))
         let idx = messages.count - 1
-        revealAt = 0; destroyAt = 0
+        timed = timed.cleared(); timerOpen = false
+        // Self-destruct after opening travels sealed in front of the caption (TimedMessage.swift).
+        let sealCaption = BurnMark.wrap(burn, caption)
         let peer = chat.devicePub, seed = myIdentitySeed
         let first: PreSend
         if let s = staged {
@@ -2972,7 +3203,7 @@ struct ConversationView: View {
             var item = first
             var result: (path: String, sealId: String, mime: String)?
             for _ in 0..<2 {
-                result = await shipStreamed(item, isVideo: isVideo, caption: caption, fast: fast, rv: rv, dz: dz)
+                result = await shipStreamed(item, isVideo: isVideo, caption: sealCaption, fast: fast, rv: rv, dz: 0)
                 if result != nil { break }
                 // Shrinking failed: send the untouched original instead (it is still on disk).
                 guard isVideo, await item.failure == "shrink", FileManager.default.fileExists(atPath: src.path) else { break }
@@ -2995,7 +3226,7 @@ struct ConversationView: View {
                 messages[idx].mediaPath = r.path
                 messages[idx].mediaMime = r.mime
                 messages[idx].sealId = r.sealId
-                Store.addThreadMsg(chat.identityPub, r.sealId, label, false, media: r.path, mime: r.mime, destroyAt: dz)
+                Store.addThreadMsg(chat.identityPub, r.sealId, label, false, media: r.path, mime: r.mime, burnAfter: burn)
             }
         }
     }
@@ -3014,11 +3245,12 @@ struct ConversationView: View {
         let to = groupRecipients(g, myIdentityPub)
         guard let first = to.first else { mediaError = "No one else is in this group yet"; return }
         let fast = fastMode
-        let rv = revealAt, dz = destroyAt
+        let rv = timed.revealAt(Int64(Date().timeIntervalSince1970)), burn = timed.burn
         messages.append(Msg(text: label, incoming: false, time: nowTime(), kind: .image,
-                            state: .sealing, mode: fast ? "FAST" : "STRICT", revealAt: rv, destroyAt: dz))
+                            state: .sealing, mode: fast ? "FAST" : "STRICT", revealAt: rv, burnAfter: burn))
         let idx = messages.count - 1
-        revealAt = 0; destroyAt = 0
+        timed = timed.cleared(); timerOpen = false
+        let sealCaption = BurnMark.wrap(burn, caption) // inside the group envelope, in front of the caption
         let seed = myIdentitySeed, card = myCard, me = myIdentityPub
         let keys = Dictionary(to.map { ($0.identityPub, keyFor($0)) }, uniquingKeysWith: { a, _ in a })
         let firstKey = keys[first.identityPub] ?? first.devicePub
@@ -3030,9 +3262,9 @@ struct ConversationView: View {
             for _ in 0..<2 {
                 let slot: Int64 = rv > 0 ? await finalizedSlot() : 0 // only needed for a reveal floor
                 sent = await groupSendMedia(g, me: me, seed: seed, card: card, first: first, primary: pre,
-                                            kind: isVideo ? "video" : "image", caption: caption,
+                                            kind: isVideo ? "video" : "image", caption: sealCaption,
                                             makePreview: { buildPreview($0, isVideo: isVideo) },
-                                            fast: fast, revealAt: rv, destroyAt: dz, slot: slot,
+                                            fast: fast, revealAt: rv, destroyAt: 0, slot: slot,
                                             keyFor: { keys[$0.identityPub] ?? $0.devicePub })
                 // Shrinking failed: send the untouched original instead (it is still on disk).
                 guard sent.0 == nil, isVideo, await pre.failure == "shrink", FileManager.default.fileExists(atPath: src.path) else { break }
@@ -3064,7 +3296,7 @@ struct ConversationView: View {
                 messages[idx].mediaPath = mine
                 messages[idx].mediaMime = m
                 messages[idx].sealId = sid
-                Store.addThreadMsg(chat.identityPub, sid, label, false, media: mine, mime: m, destroyAt: dz)
+                Store.addThreadMsg(chat.identityPub, sid, label, false, media: mine, mime: m, burnAfter: burn)
                 if ids.count < to.count { mediaError = "\(label) went to \(ids.count) of \(to.count) people" }
             }
         }
@@ -3092,18 +3324,19 @@ struct ConversationView: View {
         let to = groupRecipients(g, myIdentityPub)
         guard !to.isEmpty else { mediaError = "No one else is in this group yet"; return }
         let fast = fastMode
-        let rv = revealAt, dz = destroyAt
-        messages.append(Msg(text: text, incoming: false, time: nowTime(), state: .sealing, mode: fast ? "FAST" : "STRICT", revealAt: rv, destroyAt: dz))
+        let rv = timed.revealAt(Int64(Date().timeIntervalSince1970)), burn = timed.burn
+        messages.append(Msg(text: text, incoming: false, time: nowTime(), state: .sealing, mode: fast ? "FAST" : "STRICT",
+                            revealAt: rv, burnAfter: burn))
         let idx = messages.count - 1
-        draft = ""; revealAt = 0; destroyAt = 0
+        draft = ""; timed = timed.cleared(); timerOpen = false
         let seed = myIdentitySeed, card = myCard, me = myIdentityPub
         let keys = Dictionary(to.map { ($0.identityPub, keyFor($0)) }, uniquingKeysWith: { a, _ in a })
         Task { @MainActor in
             let slot: Int64 = rv > 0 ? await finalizedSlot() : 0 // only needed for a reveal floor
-            let ids = await groupSendText(g, me: me, seed: seed, card: card, event: "msg", body: text,
-                                          fast: fast, revealAt: rv, destroyAt: dz, slot: slot,
+            let ids = await groupSendText(g, me: me, seed: seed, card: card, event: "msg", body: BurnMark.wrap(burn, text),
+                                          fast: fast, revealAt: rv, destroyAt: 0, slot: slot,
                                           keyFor: { keys[$0.identityPub] ?? $0.devicePub })
-            if let sid = ids.first { Store.addThreadMsg(chat.identityPub, sid, text, false, destroyAt: dz) }
+            if let sid = ids.first { Store.addThreadMsg(chat.identityPub, sid, text, false, burnAfter: burn) }
             if messages.indices.contains(idx) {
                 messages[idx].state = ids.isEmpty ? .sealing : .opened
                 messages[idx].sealedFor = ids.count == 1 ? "1 person" : "\(ids.count) people"
@@ -3133,16 +3366,21 @@ struct ConversationView: View {
             return
         }
         let fast = fastMode
-        let rv = revealAt, dz = destroyAt // capture the one-shot timelock for THIS message
+        // capture the one-shot clock for THIS message; a burn time travels sealed in front of the text
+        let rv = timed.revealAt(Int64(Date().timeIntervalSince1970)), burn = timed.burn
+        let sealText = BurnMark.wrap(burn, text)
         // Sealed during a pause in typing? Then its chain record is already being made.
         presealTask?.cancel()
         var early: (task: Task<String?, Never>, aheadMs: Int)?
-        if rv == 0 { early = preseal.take(text, fast: fast, destroyAt: dz) } else { preseal.reset() }
-        messages.append(Msg(text: text, incoming: false, time: nowTime(), state: .sealing, mode: fast ? "FAST" : "STRICT", revealAt: rv, destroyAt: dz))
-        // persist the outgoing message immediately so it survives leaving/reopening the chat.
-        if real { Store.addThreadMsg(chat.identityPub, "out-\(UUID().uuidString)", text, false) }
+        if rv == 0 { early = preseal.take(sealText, fast: fast, destroyAt: 0) } else { preseal.reset() }
+        messages.append(Msg(text: text, incoming: false, time: nowTime(), state: .sealing, read: false,
+                            mode: fast ? "FAST" : "STRICT", revealAt: rv, burnAfter: burn))
+        // persist the outgoing message immediately so it survives leaving/reopening the chat; it is
+        // filed under its seal id once sealed (a read receipt names the seal).
+        let localId = "out-\(UUID().uuidString)"
+        if real { Store.addThreadMsg(chat.identityPub, localId, text, false, burnAfter: burn) }
         let idx = messages.count - 1
-        draft = ""; revealAt = 0; destroyAt = 0 // reset the timelock after each send
+        draft = ""; timed = timed.cleared(); timerOpen = false // the clock is for one message
         Task { @MainActor in
             if real {
                 // seal + SHIP over the relay + gateways; the recipient's device polls + opens.
@@ -3158,16 +3396,22 @@ struct ConversationView: View {
                     print("FastText: SENT text \((pre["seal_id"] as? String ?? "").prefix(12)): sealed \(e.aheadMs) ms before Send, chain record started=\(queued)")
                 } else {
                     let slot: Int64 = rv > 0 ? await finalizedSlot() : 0 // only needed for a reveal floor
-                    let shipStr = SealCore.sealShippable(myIdentitySeed, myCard, chat.devicePub, text, fast, rv, dz, slot)
+                    let shipStr = SealCore.sealShippable(myIdentitySeed, myCard, chat.devicePub, sealText, fast, rv, 0, slot)
                     ship = (try? JSONSerialization.jsonObject(with: Data(shipStr.utf8))) as? [String: Any]
                 }
+                var sentSealId = ""
                 if let ship, (ship["ok"] as? Bool) == true {
                     ok = await shipSeal(ship, leafQueued: queued)
+                    if let sid = ship["seal_id"] as? String, !sid.isEmpty {
+                        sentSealId = sid
+                        Store.renameThreadMsg(chat.identityPub, localId, sid)
+                    }
                 }
                 try? await Task.sleep(nanoseconds: fast ? 400_000_000 : 800_000_000)
                 if messages.indices.contains(idx) {
                     messages[idx].state = ok ? .opened : .sealing
                     messages[idx].sealedFor = chat.name
+                    messages[idx].sealId = sentSealId
                 }
                 await poll() // pick up a self-loopback / any pending inbound right away
             } else {
@@ -3177,88 +3421,6 @@ struct ConversationView: View {
                 if messages.indices.contains(idx) { messages[idx].state = opened ? .opened : .sealing }
             }
         }
-    }
-}
-
-// Timed-seal picker: choose timelock (opens later) or self-destruct + a preset duration.
-struct TimedSealSheet: View {
-    let onPick: (Int64, Int64) -> Void   // (revealAt, destroyAt) unix secs
-    let onCancel: () -> Void
-    @State private var mode = 0           // 0 = opens later, 1 = self-destruct
-    @State private var exact = false      // false = quick presets, true = calendar + clock
-    @State private var when = Date().addingTimeInterval(3600)
-    private let presets: [(String, Int64)] = [
-        ("1 min", 60), ("10 min", 600), ("1 hour", 3600),
-        ("1 day", 86400), ("3 days", 259200), ("1 week", 604800),
-    ]
-
-    private func commit(_ epoch: Int64) {
-        guard epoch > Int64(Date().timeIntervalSince1970) else { return } // never a past instant
-        mode == 0 ? onPick(epoch, 0) : onPick(0, epoch)
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                Text(exact ? "Pick date & time" : "Timed seal")
-                    .font(.system(size: 18, weight: .bold)).foregroundColor(.dvInk)
-                Spacer()
-                Button(exact ? "Back" : "Cancel") {
-                    if exact { withAnimation(.easeInOut(duration: 0.22)) { exact = false } } else { onCancel() }
-                }.foregroundColor(.dvSub)
-            }
-            Text("The window is signed into the seal and anchored on-chain, and the gateways withhold the key outside it — so it can't be moved, and a patched app has nothing to open.")
-                .font(.system(size: 12)).foregroundColor(.dvSub)
-            Picker("", selection: $mode) {
-                Text("🔒 Opens later").tag(0)
-                Text("💥 Self-destruct").tag(1)
-            }.pickerStyle(.segmented)
-
-            if exact {
-                // graphical style gives a real calendar + clock in one control
-                DatePicker(
-                    "",
-                    selection: $when,
-                    in: Date().addingTimeInterval(60)...,   // future only
-                    displayedComponents: [.date, .hourAndMinute]
-                )
-                .datePickerStyle(.graphical)
-                .labelsHidden()
-                .tint(.dvBlue)
-
-                Button(action: { commit(Int64(when.timeIntervalSince1970)) }) {
-                    Text((mode == 0 ? "Opens " : "Destroys ") + when.formatted(date: .abbreviated, time: .shortened))
-                        .font(.system(size: 15, weight: .semibold)).foregroundColor(.white)
-                        .frame(maxWidth: .infinity).padding(.vertical, 14)
-                        .background(Color.dvBlue).clipShape(RoundedRectangle(cornerRadius: 10))
-                }
-            } else {
-                Text(mode == 0 ? "Opens after" : "Destroys after")
-                    .font(.system(size: 13, weight: .semibold)).foregroundColor(.dvInk)
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
-                    ForEach(presets, id: \.0) { (label, secs) in
-                        Button(action: { commit(Int64(Date().timeIntervalSince1970) + secs) }) {
-                            Text(label).font(.system(size: 15)).foregroundColor(.dvInk)
-                                .frame(maxWidth: .infinity).padding(.vertical, 14)
-                                .background(Color(hex: 0xF1F4F7)).clipShape(RoundedRectangle(cornerRadius: 10))
-                        }
-                    }
-                }
-                Button(action: { withAnimation(.easeInOut(duration: 0.22)) { exact = true } }) {
-                    HStack {
-                        Image(systemName: "calendar")
-                        Text("Pick exact date & time").font(.system(size: 15, weight: .semibold))
-                    }
-                    .foregroundColor(.dvBlue)
-                    .frame(maxWidth: .infinity).padding(.vertical, 13)
-                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.dvBlue, lineWidth: 1))
-                }
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(20)
-        .animation(.easeInOut(duration: 0.22), value: exact)
-        .presentationDetents([.height(exact ? 620 : 420)])
     }
 }
 
@@ -3405,9 +3567,17 @@ private struct Bubble: View {
         self.m = m; self.now = now; self.onDestroyed = onDestroyed
     }
     var body: some View {
-        // Self-destruct: the countdown is the SENDER's to watch, but the burn plays on both sides.
+        // Self-destruct: the burn plays on both sides. The countdown shows on mine, and on theirs too
+        // when it counts from opening (TimedMessage.swift): they should see it is going.
         let destroying = m.destroyAt > 0 && now > 0 && now >= m.destroyAt
-        let showDestroyClock = !m.incoming && m.destroyAt > 0 && now > 0 && !destroying
+        let showDestroyClock = (!m.incoming || m.burnAfter != 0) && m.destroyAt > 0 && now > 0 && !destroying
+        // Mine, not opened yet: it goes this long after they open it.
+        let burnWaiting = !m.incoming && m.burnAfter != 0 && m.destroyAt == 0 && !m.viewed && m.state == .opened
+        // View once, seen: here until the chat is left.
+        let onceSeen = m.viewed && m.burnAfter == BURN_VIEW_ONCE
+        let burnLine: String = onceSeen ? "View once · gone when you leave this chat"
+            : m.burnAfter == BURN_VIEW_ONCE ? "View once · gone after it's opened"
+            : "Disappears \(burnShort(m.burnAfter)) after it's opened"
         // The SENDER's own copy of an "opens later" item: they own the picture, but it must not
         // look like an ordinary sent photo — it is sealed shut for the recipient until revealAt.
         let stillSealed = !m.incoming && m.revealAt > 0 && now > 0 && now < m.revealAt
@@ -3435,8 +3605,14 @@ private struct Bubble: View {
                 }
                 if showDestroyClock {
                     HStack(spacing: 4) {
-                        Image(systemName: "flame.fill").font(.system(size: 11))
-                        Text("Destroys in \(countdownLabel(m.destroyAt - now))").font(.system(size: 11))
+                        Image(systemName: "sun.max").font(.system(size: 11))
+                        Text("Disappears in \(countdownLabel(m.destroyAt - now))").font(.system(size: 11))
+                    }.foregroundColor(Color(hex: 0xE0703A))
+                }
+                if burnWaiting || onceSeen {
+                    HStack(spacing: 4) {
+                        Image(systemName: "sun.max").font(.system(size: 11))
+                        Text(burnLine).font(.system(size: 11))
                     }.foregroundColor(Color(hex: 0xE0703A))
                 }
             }

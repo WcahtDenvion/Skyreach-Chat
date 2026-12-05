@@ -15,7 +15,9 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
@@ -224,6 +226,11 @@ private data class Msg(
     val from: String = "",
     /** A line about the group itself ("Maya added Tef"), shown as a small centred note. */
     val sys: Boolean = false,
+    /** Self-destruct counted from when it's first seen: seconds, [BURN_VIEW_ONCE], or 0 (TimedMessage.kt).
+     *  Its countdown, once started, is [destroyAt]. */
+    val burnAfter: Long = 0,
+    /** A view-once message has been seen on this phone: it goes when the chat is left. */
+    val viewed: Boolean = false,
 )
 
 /** Give up opening a seal after this many *permanent* failures (see `openFailures`). Generous
@@ -359,6 +366,8 @@ private class Store(ctx: Context) {
         fromName: String = "",
         // A line about the group itself rather than a message.
         sys: Boolean = false,
+        // Self-destruct counted from when it's first seen (TimedMessage.kt); 0 = none.
+        burnAfter: Long = 0,
     ): Boolean { synchronized(this) {
         if (peer.isBlank()) return false
         val a = thread(peer)
@@ -371,6 +380,7 @@ private class Store(ctx: Context) {
             .put("seen", !incoming)
         if (from.isNotBlank()) o.put("from", from).put("from_name", fromName)
         if (sys) o.put("sys", true)
+        if (burnAfter != 0L) o.put("burn_after", burnAfter)
         a.put(o)
         p.edit().putString("thread_$peer", a.toString()).apply()
         return true
@@ -466,6 +476,11 @@ private class Store(ctx: Context) {
             val o = a.getJSONObject(i)
             if (o.optString("id") == sealId && !o.optBoolean("read")) {
                 o.put("read", true)
+                // Self-destruct after opening: they have opened it, so my copy's countdown starts too.
+                val burn = o.optLong("burn_after")
+                if (burn != 0L && o.optLong("destroy_at") == 0L) {
+                    o.put("destroy_at", burnDeadline(burn, System.currentTimeMillis() / 1000))
+                }
                 p.edit().putString("thread_$peer", a.toString()).apply()
                 return true
             }
@@ -485,6 +500,54 @@ private class Store(ctx: Context) {
         }
         p.edit().putString("thread_$peer", keep.toString()).apply()
     }
+
+    /** Drop one message (a burnt one) from the durable transcript, by its seal id. */
+    fun removeThreadMsg(peer: String, id: String) { synchronized(this) {
+        if (peer.isBlank() || id.isBlank()) return
+        val a = thread(peer)
+        val keep = JSONArray()
+        for (i in 0 until a.length()) {
+            val o = a.getJSONObject(i)
+            if (o.optString("id") != id) keep.put(o)
+        }
+        if (keep.length() != a.length()) p.edit().putString("thread_$peer", keep.toString()).apply()
+    } }
+
+    /** A self-destructing message was seen: its countdown runs to [destroyAt], or (view once) it is [viewed]. */
+    fun startThreadBurn(peer: String, id: String, destroyAt: Long, viewed: Boolean) { synchronized(this) {
+        if (peer.isBlank() || id.isBlank()) return
+        val a = thread(peer)
+        for (i in 0 until a.length()) {
+            val o = a.getJSONObject(i)
+            if (o.optString("id") != id) continue
+            if (destroyAt > 0L) o.put("destroy_at", destroyAt)
+            if (viewed) o.put("viewed", true)
+            p.edit().putString("thread_$peer", a.toString()).apply()
+            return
+        }
+    } }
+
+    /**
+     * Messages that are gone, out of the transcript: view-once ones already seen here, and ones whose
+     * time ran out while the chat was closed (or scrolled away), which used to come back on reopen
+     * just long enough to burn again. Returns their files, to delete.
+     */
+    fun dropBurnt(peer: String): List<String> { synchronized(this) {
+        if (peer.isBlank()) return emptyList()
+        val a = thread(peer)
+        val keep = JSONArray()
+        val files = mutableListOf<String>()
+        val now = System.currentTimeMillis() / 1000
+        for (i in 0 until a.length()) {
+            val o = a.getJSONObject(i)
+            val dz = o.optLong("destroy_at")
+            if ((o.optLong("burn_after") == BURN_VIEW_ONCE && o.optBoolean("viewed")) || (dz > 0L && dz <= now)) {
+                o.optString("media").takeIf { it.isNotBlank() }?.let { files.add(it) }
+            } else keep.put(o)
+        }
+        if (keep.length() != a.length()) p.edit().putString("thread_$peer", keep.toString()).apply()
+        return files
+    } }
 }
 
 private fun loadOrCreateIdentity(store: Store): JSONObject {
@@ -527,6 +590,8 @@ private data class Routed(
     val fromName: String = "",
     val sys: Boolean = false,
     val group: Group? = null,
+    /** Self-destruct counted from when it's first seen, from the message's [BurnMark]; 0 = none. */
+    val burnAfter: Long = 0,
 )
 
 /** The name I know someone by: my contact name, else [fallback]. */
@@ -545,13 +610,15 @@ private fun knownName(store: Store, identityPub: String, fallback: String): Stri
  * phone must drop (not from a member).
  */
 private fun routeIncoming(groups: GroupStore, store: Store, me: String, sender: String, cardName: String, text: String): Routed? {
-    val env = GroupEnvelope.parse(text) ?: return Routed(sender, text)
+    val env = GroupEnvelope.parse(text) ?: return BurnMark.split(text).let { (burn, t) -> Routed(sender, t, burnAfter = burn) }
     val name = knownName(store, sender, env.group.member(sender)?.name ?: cardName.ifBlank { "Someone" })
     val up = applyGroupEnvelope(groups, env, sender, name, me) ?: run {
         android.util.Log.w("Groups", "dropped a message for group ${env.group.id.take(8)} from ${sender.take(12)}")
         return null
     }
-    return Routed(up.group.key, up.line, sender, name, up.system, up.group)
+    // A message's burn time sits in front of its body, inside the envelope; a group change has none.
+    val (burn, line) = if (up.system) 0L to up.line else BurnMark.split(up.line)
+    return Routed(up.group.key, line, sender, name, up.system, up.group, burn)
 }
 
 /** The name in a seal's sender card ("" if none). */
@@ -571,6 +638,9 @@ private fun previewOf(o: JSONObject, group: Boolean): String {
     val mime = o.optString("mime")
     val text = o.optString("text")
     val body = when {
+        // Not shown in the list: it's meant to be seen in the chat, once.
+        o.optLong("burn_after") != 0L && o.optBoolean("incoming") ->
+            if (o.optLong("burn_after") == BURN_VIEW_ONCE) "👁 View-once message" else "💥 Disappearing message"
         mime.isBlank() && o.optString("media").isBlank() -> text
         o.optBoolean("file") || isFileMime(mime) -> "📄 $text"
         mime.startsWith("video") -> "🎥 " + text.ifBlank { "Video" }
@@ -1498,7 +1568,13 @@ private fun App(proto: String) {
                     if (r.group != null) return
                     senderParsed?.let { if (store.addContactFromCard(it)) contacts = loadContacts(store) }
                 }
-                fun notify(r: Routed, text: String) {
+                fun notify(r: Routed, shown: String) {
+                    // A self-destructing message isn't put on the lock screen: it's for the chat.
+                    val text = when (r.burnAfter) {
+                        0L -> shown
+                        BURN_VIEW_ONCE -> "👁 View-once message"
+                        else -> "💥 Disappearing message"
+                    }
                     if (r.group == null) notifyMessage(ctx, senderName, text)
                     else notifyMessage(ctx, r.group.name, if (r.sys) text else "${r.fromName}: $text")
                 }
@@ -1520,12 +1596,12 @@ private fun App(proto: String) {
                         val asFile = got.kind == "file" || isFileMime(got.mime)
                         val label = if (asFile) splitFileCaption(r.text).first
                         else r.text.ifBlank { if (got.mime.startsWith("video")) "Video" else "Photo" }
-                        if (store.addInbox(myTag, sealId, label, r.key)) {
+                        if (store.addInbox(myTag, sealId, keptText(label, r.burnAfter, bundle.optLong("destroy_at")), r.key)) {
                             store.addThreadMsg(
                                 r.key, sealId, label, true,
                                 media = got.path, mime = got.mime,
                                 destroyAt = bundle.optLong("destroy_at"), asFile = asFile,
-                                from = r.from, fromName = r.fromName,
+                                from = r.from, fromName = r.fromName, burnAfter = r.burnAfter,
                             )
                             notify(r, label)
                         }
@@ -1544,12 +1620,12 @@ private fun App(proto: String) {
                         ?: continue
                     keepSender(r)
                     val text = r.text
-                    if (store.addInbox(myTag, sealId, text, r.key)) {
+                    if (store.addInbox(myTag, sealId, keptText(text, r.burnAfter, bundle.optLong("destroy_at")), r.key)) {
                         // Carry the destroy deadline, or a self-destructing text received while
                         // the chat is closed is persisted with destroyAt = 0 and never burns.
                         store.addThreadMsg(
                             r.key, sealId, text, true, destroyAt = bundle.optLong("destroy_at"),
-                            from = r.from, fromName = r.fromName, sys = r.sys,
+                            from = r.from, fromName = r.fromName, sys = r.sys, burnAfter = r.burnAfter,
                         )
                         notify(r, text)
                     }
@@ -2505,6 +2581,8 @@ private fun ConversationScreen(
                 // seed `seen` with every opened-seal id so the poll never re-opens them.
                 val stored = store.inbox(myTag)
                 for (i in 0 until stored.length()) seen.add(stored.getJSONObject(i).optString("id"))
+                // Gone since last time: view-once messages seen, and ones whose time ran out.
+                store.dropBurnt(chat.identityPub).forEach { runCatching { java.io.File(it).delete() } }
                 // restore the durable transcript for THIS peer (both directions, in order).
                 val t = store.thread(chat.identityPub)
                 for (i in 0 until t.length()) {
@@ -2531,6 +2609,7 @@ private fun ConversationScreen(
                             sealId = o.optString("id"),
                             from = if (o.has("from")) o.optString("from_name").ifBlank { "Someone" } else "",
                             sys = o.optBoolean("sys"),
+                            burnAfter = o.optLong("burn_after"),
                         )
                     )
                 }
@@ -2539,10 +2618,10 @@ private fun ConversationScreen(
     }
     var draft by remember { mutableStateOf("") }
     var fastMode by remember { mutableStateOf(false) }
-    // one-shot timelock for the NEXT message (unix secs, 0 = none); set via the clock in the composer.
-    var revealAt by remember { mutableStateOf(0L) }
-    var destroyAt by remember { mutableStateOf(0L) }
-    var showTimer by remember { mutableStateOf(false) }
+    // The clock in the message box (TimedMessage.kt): opens later or self-destruct, for the NEXT
+    // message only, and whether its panel is up.
+    var timed by remember { mutableStateOf(TimedState()) }
+    var timerOpen by remember { mutableStateOf(false) }
     /** The chat's folder: every photo, video and file in it (ChatFiles.kt). */
     var showFiles by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
@@ -2559,7 +2638,13 @@ private fun ConversationScreen(
     // Open = seen: the chat list's unread count for this chat goes to zero.
     DisposableEffect(chat.identityPub) {
         if (real) store.markThreadSeen(chat.identityPub)
-        onDispose { if (real) store.markThreadSeen(chat.identityPub) }
+        onDispose {
+            if (real) {
+                store.markThreadSeen(chat.identityPub)
+                // View once: seen, and now the chat is left — gone, on this phone.
+                store.dropBurnt(chat.identityPub).forEach { runCatching { java.io.File(it).delete() } }
+            }
+        }
     }
 
     // Opening the chat acknowledges everything in it — WhatsApp's semantics, and the fix for
@@ -2598,8 +2683,12 @@ private fun ConversationScreen(
                     val readSeal = rc.optString("read_seal")
                     if (readSeal.isNotBlank()) {
                         store.markThreadRead(rc.optString("by"), readSeal)
-                        messages.indexOfFirst { it.sealId == readSeal && !it.incoming }
-                            .takeIf { it >= 0 }?.let { messages[it] = messages[it].copy(read = true) }
+                        messages.indexOfFirst { it.sealId == readSeal && !it.incoming }.takeIf { it >= 0 }?.let {
+                            val m0 = messages[it]
+                            // Self-destruct after opening: they've opened it, so my copy's countdown starts.
+                            val dz = if (m0.burnAfter != 0L && m0.destroyAt == 0L) burnDeadline(m0.burnAfter, System.currentTimeMillis() / 1000) else m0.destroyAt
+                            messages[it] = m0.copy(read = true, destroyAt = dz)
+                        }
                     }
                 }
                 if (item.has("receipt")) continue
@@ -2732,10 +2821,10 @@ private fun ConversationScreen(
                         // otherwise a "self-destruct" only ever removed the sender's side.
                         val dz = bundle.optLong("destroy_at")
                         // persist once …
-                        if (store.addInbox(myTag, sealId, label, r.key)) {
+                        if (store.addInbox(myTag, sealId, keptText(label, r.burnAfter, dz), r.key)) {
                             store.addThreadMsg(
                                 r.key, sealId, label, true, media = got.path, mime = got.mime, destroyAt = dz, asFile = asFile,
-                                from = r.from, fromName = r.fromName,
+                                from = r.from, fromName = r.fromName, burnAfter = r.burnAfter,
                             )
                         }
                         // … and append to the open conversation independently of that dedup, or a
@@ -2749,7 +2838,7 @@ private fun ConversationScreen(
                                     state = State.OPENED, mediaPath = got.path, mediaMime = got.mime,
                                     mediaSize = java.io.File(got.path).length(),
                                     destroyAt = dz, sealId = sealId, justRevealed = cameOutOfLock,
-                                    from = if (r.group != null) r.fromName else "",
+                                    from = if (r.group != null) r.fromName else "", burnAfter = r.burnAfter,
                                 )
                             )
                             store.markThreadSeen(chat.identityPub)
@@ -2806,8 +2895,8 @@ private fun ConversationScreen(
                     val dz = bundle.optLong("destroy_at")
                     // dedup on the opened seal, persist to the sender's transcript, show if it's THIS chat.
                     // Persist once (addInbox is a one-shot dedup) …
-                    if (store.addInbox(myTag, sealId, text, r.key)) {
-                        store.addThreadMsg(r.key, sealId, text, true, destroyAt = dz, from = r.from, fromName = r.fromName, sys = r.sys)
+                    if (store.addInbox(myTag, sealId, keptText(text, r.burnAfter, dz), r.key)) {
+                        store.addThreadMsg(r.key, sealId, text, true, destroyAt = dz, from = r.from, fromName = r.fromName, sys = r.sys, burnAfter = r.burnAfter)
                     }
                     // … but decide the on-screen append SEPARATELY. The chat-list poll and this
                     // conversation poll both run, and if the list one persists the message first
@@ -2835,7 +2924,7 @@ private fun ConversationScreen(
                         messages.add(
                             Msg(
                                 System.nanoTime(), text, true, now(), state = State.OPENED, destroyAt = dz, sealId = sealId,
-                                from = if (r.group != null && !r.sys) r.fromName else "", sys = r.sys,
+                                from = if (r.group != null && !r.sys) r.fromName else "", sys = r.sys, burnAfter = r.burnAfter,
                             ),
                         )
                         store.markThreadSeen(chat.identityPub)
@@ -2967,15 +3056,17 @@ private fun ConversationScreen(
         retry: (() -> PreSend?)? = null,
     ) {
         val fast = fastMode
-        val rv = revealAt; val dz = destroyAt
+        val rv = timed.revealAt(System.currentTimeMillis() / 1000); val burn = timed.burn
         messages.add(
             Msg(
                 System.nanoTime(), label, false, now(), kind = bubble, state = State.SEALING,
-                mode = if (fast) "FAST" else "STRICT", revealAt = rv, destroyAt = dz,
+                mode = if (fast) "FAST" else "STRICT", revealAt = rv, burnAfter = burn,
             )
         )
         val idx = messages.lastIndex
-        revealAt = 0L; destroyAt = 0L
+        timed = timed.cleared(); timerOpen = false
+        // Self-destruct after opening travels sealed in front of the caption (TimedMessage.kt).
+        val caption = BurnMark.wrap(burn, sealCaption)
         scope.launch {
             listState.animateScrollToItem(messages.lastIndex)
             var item = pre
@@ -2987,7 +3078,7 @@ private fun ConversationScreen(
                     val slot = if (rv > 0) finalizedSlot() else 0L // only needed for a reveal floor
                     val preview = if (withPreview) buildPreview(ctx, src, sealKind == "video") else null
                     val size = src.length()
-                    val sealed = current.finish(myCard, sealKind, sealCaption, preview?.path ?: "", fast, rv, dz, slot)
+                    val sealed = current.finish(myCard, sealKind, caption, preview?.path ?: "", fast, rv, 0L, slot)
                     preview?.delete()
                     if (sealed == null) return@withContext null
                     val sid = sealed.optString("seal_id")
@@ -3005,7 +3096,7 @@ private fun ConversationScreen(
                     state = State.OPENED, sealedFor = chat.name, mediaPath = r.first, mediaMime = item.mime,
                     mediaSize = r.third, sealId = r.second, read = false,
                 )
-                store.addThreadMsg(chat.identityPub, r.second, label, false, media = r.first, mime = item.mime, destroyAt = dz, asFile = asFile)
+                store.addThreadMsg(chat.identityPub, r.second, label, false, media = r.first, mime = item.mime, asFile = asFile, burnAfter = burn)
             } else {
                 messages.removeAt(idx)
                 val why = if (item.failure == "too_big") "$label is over the 512 MB limit for one item"
@@ -3049,15 +3140,16 @@ private fun ConversationScreen(
             return
         }
         val fast = fastMode
-        val rv = revealAt; val dz = destroyAt
+        val rv = timed.revealAt(System.currentTimeMillis() / 1000); val burn = timed.burn
         messages.add(
             Msg(
                 System.nanoTime(), label, false, now(), kind = bubble, state = State.SEALING,
-                mode = if (fast) "FAST" else "STRICT", revealAt = rv, destroyAt = dz,
+                mode = if (fast) "FAST" else "STRICT", revealAt = rv, burnAfter = burn,
             )
         )
         val idx = messages.lastIndex
-        revealAt = 0L; destroyAt = 0L
+        timed = timed.cleared(); timerOpen = false
+        val sealCaption = BurnMark.wrap(burn, caption) // inside the group envelope, in front of the caption
         val first = to.first()
         scope.launch {
             listState.animateScrollToItem(messages.lastIndex)
@@ -3069,9 +3161,9 @@ private fun ConversationScreen(
                 sent = withContext(Dispatchers.IO) {
                     val slot = if (rv > 0) finalizedSlot() else 0L // only needed for a reveal floor
                     groupSendMedia(
-                        ctx, g, myIdentityPub, myIdentitySeed, myCard, first to current, sealKind, caption,
+                        ctx, g, myIdentityPub, myIdentitySeed, myCard, first to current, sealKind, sealCaption,
                         makePreview = { f -> if (withPreview) buildPreview(ctx, f, sealKind == "video")?.path.orEmpty() else "" },
-                        fast = fast, revealAt = rv, destroyAt = dz, slot = slot, keyFor = keyFor,
+                        fast = fast, revealAt = rv, destroyAt = 0L, slot = slot, keyFor = keyFor,
                     )
                 }
                 if (sent.first != null || current.failure != "shrink" || retry == null) break
@@ -3096,7 +3188,7 @@ private fun ConversationScreen(
                     state = State.OPENED, sealedFor = people(ids.size), mediaPath = mine, mediaMime = mime,
                     mediaSize = size, sealId = ids.first(), read = false,
                 )
-                store.addThreadMsg(chat.identityPub, ids.first(), label, false, media = mine, mime = mime, destroyAt = dz, asFile = asFile)
+                store.addThreadMsg(chat.identityPub, ids.first(), label, false, media = mine, mime = mime, asFile = asFile, burnAfter = burn)
                 if (ids.size < to.size) {
                     android.widget.Toast.makeText(ctx, "$label went to ${ids.size} of ${to.size} people", android.widget.Toast.LENGTH_LONG).show()
                 }
@@ -3229,10 +3321,38 @@ private fun ConversationScreen(
         }
         // A caption travels inside the photo/video; a timelocked message needs the chain slot
         // at Send. Neither is sealed ahead.
-        if (pending != null || revealAt > 0L) return@LaunchedEffect
+        if (pending != null || timed.revealAt(0L) > 0L) return@LaunchedEffect
         delay(PRESEAL_PAUSE_MS) // restarted by every keystroke: this runs only after a pause
         delay(preseal.waitBeforeNext())
-        preseal.prepare(text, fastMode, destroyAt)
+        // Sealed as it will go: with its burn time in front (Send seals again if the clock changed).
+        preseal.prepare(BurnMark.wrap(timed.burn, text), fastMode, 0L)
+    }
+
+    /** A self-destructing message is on screen for the first time: start its countdown (view once: mark it seen). */
+    fun startBurn(id: Long) {
+        val i = messages.indexOfFirst { it.id == id }.takeIf { it >= 0 } ?: return
+        val m = messages[i]
+        if (m.burnAfter == 0L || m.destroyAt != 0L || m.viewed) return
+        val upd = if (m.burnAfter == BURN_VIEW_ONCE) m.copy(viewed = true)
+        else m.copy(destroyAt = burnDeadline(m.burnAfter, System.currentTimeMillis() / 1000))
+        messages[i] = upd
+        if (real && m.sealId.isNotBlank()) store.startThreadBurn(chat.identityPub, m.sealId, upd.destroyAt, upd.viewed)
+    }
+
+    /** A burnt message: off the screen and out of the transcript for good, its file deleted. */
+    fun burnt(m: Msg) {
+        messages.remove(m)
+        if (real) {
+            // by seal id: a burnt TEXT used to stay stored and burn again on every reopen
+            if (m.sealId.isNotBlank()) store.removeThreadMsg(chat.identityPub, m.sealId)
+            else store.removeThreadMedia(chat.identityPub, m.mediaPath)
+        }
+        if (m.mediaPath.isNotBlank()) runCatching { java.io.File(m.mediaPath).delete() }
+    }
+    // Only a bubble on screen plays its burn. One whose time ran out while scrolled away (or under
+    // the clock's panel) goes here instead, once the burn would have finished.
+    LaunchedEffect(nowSecs) {
+        messages.filter { it.destroyAt > 0 && nowSecs >= it.destroyAt + BURN_SWEEP_SECS }.forEach { burnt(it) }
     }
 
     fun send() {
@@ -3264,18 +3384,18 @@ private fun ConversationScreen(
                 return
             }
             val fast = fastMode
-            val rv = revealAt; val dz = destroyAt
-            messages.add(Msg(System.nanoTime(), text, false, now(), state = State.SEALING, mode = if (fast) "FAST" else "STRICT", revealAt = rv, destroyAt = dz))
+            val rv = timed.revealAt(System.currentTimeMillis() / 1000); val burn = timed.burn
+            messages.add(Msg(System.nanoTime(), text, false, now(), state = State.SEALING, mode = if (fast) "FAST" else "STRICT", revealAt = rv, burnAfter = burn))
             val idx = messages.lastIndex
-            draft = ""; revealAt = 0L; destroyAt = 0L
+            draft = ""; timed = timed.cleared(); timerOpen = false
             scope.launch {
                 listState.animateScrollToItem(messages.lastIndex)
                 // One sealed copy for each member, each chain-anchored on its own.
                 val ids = withContext(Dispatchers.IO) {
                     val slot = if (rv > 0) finalizedSlot() else 0L // only needed for a reveal floor
-                    groupSendText(g, myIdentityPub, myIdentitySeed, myCard, "msg", text, fast, rv, dz, slot, keyFor)
+                    groupSendText(g, myIdentityPub, myIdentitySeed, myCard, "msg", BurnMark.wrap(burn, text), fast, rv, 0L, slot, keyFor)
                 }
-                if (ids.isNotEmpty()) store.addThreadMsg(chat.identityPub, ids.first(), text, false, destroyAt = dz)
+                if (ids.isNotEmpty()) store.addThreadMsg(chat.identityPub, ids.first(), text, false, burnAfter = burn)
                 messages[idx] = messages[idx].copy(
                     state = if (ids.isNotEmpty()) State.OPENED else State.SEALING,
                     sealedFor = people(ids.size), sealId = ids.firstOrNull().orEmpty(), read = false,
@@ -3288,12 +3408,14 @@ private fun ConversationScreen(
             return
         }
         val fast = fastMode
-        val rv = revealAt; val dz = destroyAt // capture the one-shot timelock for THIS message
+        // capture the one-shot clock for THIS message; a burn time travels sealed in front of the text
+        val rv = timed.revealAt(System.currentTimeMillis() / 1000); val burn = timed.burn
+        val sealText = BurnMark.wrap(burn, text)
         // Sealed during a pause in typing? Then its chain record is already being made.
-        val early = if (rv == 0L) preseal.take(text, fast, dz) else { preseal.reset(); null }
-        messages.add(Msg(System.nanoTime(), text, false, now(), state = State.SEALING, mode = if (fast) "FAST" else "STRICT", revealAt = rv, destroyAt = dz))
+        val early = if (rv == 0L) preseal.take(sealText, fast, 0L) else { preseal.reset(); null }
+        messages.add(Msg(System.nanoTime(), text, false, now(), state = State.SEALING, mode = if (fast) "FAST" else "STRICT", revealAt = rv, burnAfter = burn))
         val idx = messages.lastIndex
-        draft = ""; revealAt = 0L; destroyAt = 0L // reset the timelock after each send
+        draft = ""; timed = timed.cleared(); timerOpen = false // the clock is for one message
         scope.launch {
             listState.animateScrollToItem(messages.lastIndex)
             if (real) {
@@ -3308,7 +3430,7 @@ private fun ConversationScreen(
                         val pre = early?.first?.await()?.takeIf { it.optBoolean("ok") }
                         val ship = pre ?: run {
                             val slot = if (rv > 0) finalizedSlot() else 0L // only needed for a reveal floor
-                            JSONObject(SealCore.sealShippable(myIdentitySeed, myCard, chat.devicePub, text, fast, rv, dz, slot))
+                            JSONObject(SealCore.sealShippable(myIdentitySeed, myCard, chat.devicePub, sealText, fast, rv, 0L, slot))
                         }
                         if (!ship.optBoolean("ok")) return@withContext false
                         sentSealId = ship.optString("seal_id")
@@ -3323,7 +3445,7 @@ private fun ConversationScreen(
                     }
                 }.getOrDefault(false)
                 if (real && sentSealId.isNotBlank()) {
-                    store.addThreadMsg(chat.identityPub, sentSealId, text, false, destroyAt = dz)
+                    store.addThreadMsg(chat.identityPub, sentSealId, text, false, burnAfter = burn)
                 }
                 delay(if (fast) 400 else 800)
                 messages[idx] = messages[idx].copy(state = if (ok) State.OPENED else State.SEALING, sealedFor = chat.name, sealId = sentSealId, read = false)
@@ -3438,22 +3560,18 @@ private fun ConversationScreen(
                     DateChip(m.text)
                     return@items
                 }
-                Bubble(m, nowSecs) {
-                    // burn finished — drop it from the transcript for good
-                    messages.remove(m)
-                    if (real) store.removeThreadMedia(chat.identityPub, m.mediaPath)
-                    if (m.mediaPath.isNotBlank()) runCatching { java.io.File(m.mediaPath).delete() }
+                // Self-destruct after opening: this is the first time it's on screen, so its
+                // countdown starts now. In a group my own copy counts from here too (no receipts).
+                if (m.burnAfter != 0L && m.destroyAt == 0L && !m.viewed && m.state == State.OPENED && (m.incoming || isGroup)) {
+                    LaunchedEffect(m.id) { startBurn(m.id) }
                 }
+                Bubble(m, nowSecs) { burnt(m) } // burn finished: gone for good
             }
             // their message is on its way: "…" until it lands (InboxSync.stopTyping) or they stop
             if (peerTyping) item(key = "typing") { TypingBubble() }
         }
 
-        val timerLabel = when {
-            revealAt > 0 -> "🔒 Opens in ${relLabel(revealAt)}"
-            destroyAt > 0 -> "💥 Destroys in ${relLabel(destroyAt)}"
-            else -> null
-        }
+        val timerLabel = timed.label(nowSecs)?.let { (if (timed.selfDestruct) "💥 " else "🔒 ") + it }
         if (leftGroup) {
             // Left or removed: no message box, as other messengers do.
             Text(
@@ -3462,7 +3580,11 @@ private fun ConversationScreen(
                 modifier = Modifier.fillMaxWidth().background(Color.White).padding(horizontal = 28.dp, vertical = 18.dp),
             )
         } else Composer(
-            draft, { draft = it }, timerLabel, { showTimer = true }, { revealAt = 0L; destroyAt = 0L },
+            draft, { draft = it }, timerLabel, { timerOpen = !timerOpen }, { timed = timed.cleared() },
+            timerOpen = timerOpen,
+            timerPanel = {
+                TimedPanel(timed, { timed = it }, if (isGroup) null else chat.name, nowSecs, onClose = { timerOpen = false })
+            },
             onPlus = { showAttach = true },
             onAttach = { pickMedia.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) },
             onSend = ::send,
@@ -3574,10 +3696,8 @@ private fun ConversationScreen(
         },
     )
 
-    if (showTimer) TimedSealDialog(
-        onDismiss = { showTimer = false },
-        onPick = { r, d -> revealAt = r; destroyAt = d; showTimer = false },
-    )
+    // Back puts the clock's panel away before it leaves the chat.
+    BackHandler(enabled = timerOpen) { timerOpen = false }
 
     // The folder, drawn over the chat so the chat's poll keeps running underneath. Read again
     // whenever a message comes or goes, so something arriving shows up in it too.
@@ -3835,158 +3955,6 @@ private fun AttachTile(
 }
 
 @Composable
-@OptIn(ExperimentalMaterial3Api::class)
-private fun TimedSealDialog(onDismiss: () -> Unit, onPick: (Long, Long) -> Unit) {
-    var mode by remember { mutableStateOf(0) } // 0 = timelock (opens later), 1 = self-destruct
-    var page by remember { mutableStateOf(0) }  // 0 = quick presets, 1 = calendar, 2 = clock
-    val presets = listOf(
-        "1 min" to 60L, "10 min" to 600L, "1 hour" to 3600L,
-        "1 day" to 86400L, "3 days" to 259200L, "1 week" to 604800L,
-    )
-    val zone = remember { java.util.TimeZone.getDefault() }
-    val datePickerState = rememberDatePickerState(
-        initialSelectedDateMillis = System.currentTimeMillis(),
-        // A seal can only be set in the FUTURE, so past days are not selectable at all.
-        selectableDates = object : SelectableDates {
-            override fun isSelectableDate(utcTimeMillis: Long): Boolean {
-                val todayUtc = System.currentTimeMillis() - zone.getOffset(System.currentTimeMillis())
-                return utcTimeMillis >= todayUtc - 86_400_000L
-            }
-        },
-    )
-    val timePickerState = rememberTimePickerState(is24Hour = false)
-
-    /** Combine the picked day + time into a local unix timestamp. */
-    fun chosenEpoch(): Long {
-        val dayUtc = datePickerState.selectedDateMillis ?: return 0L
-        // DatePicker hands back UTC midnight; rebuild the day in the LOCAL calendar so
-        // "3pm" means 3pm where the user is, not 3pm UTC.
-        val cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC"))
-        cal.timeInMillis = dayUtc
-        val local = java.util.Calendar.getInstance()
-        local.set(
-            cal.get(java.util.Calendar.YEAR), cal.get(java.util.Calendar.MONTH), cal.get(java.util.Calendar.DAY_OF_MONTH),
-            timePickerState.hour, timePickerState.minute, 0,
-        )
-        local.set(java.util.Calendar.MILLISECOND, 0)
-        return local.timeInMillis / 1000
-    }
-
-    fun commit(epoch: Long) {
-        if (epoch <= System.currentTimeMillis() / 1000) return // never accept a past instant
-        if (mode == 0) onPick(epoch, 0L) else onPick(0L, epoch)
-    }
-
-    // The calendar gets Material3's own DatePickerDialog: a DatePicker embedded in a plain
-    // AlertDialog is squeezed to the alert's width and clips the last weekday column.
-    if (page == 1) {
-        DatePickerDialog(
-            onDismissRequest = onDismiss,
-            confirmButton = {
-                TextButton(onClick = { page = 2 }) { Text("Next", color = Blue, fontWeight = FontWeight.SemiBold) }
-            },
-            dismissButton = { TextButton(onClick = { page = 0 }) { Text("Back", color = Sub) } },
-        ) {
-            DatePicker(state = datePickerState, showModeToggle = true)
-        }
-        return
-    }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(if (page == 0) "Timed seal" else "Pick a time") },
-        text = {
-            // animateContentSize keeps the dialog from snapping between pages
-            Column(Modifier.animateContentSize()) {
-                if (page == 0) {
-                    Text(
-                        "The window is signed into the seal and anchored on-chain, and the gateways " +
-                            "withhold the key outside it — so it can't be moved, and a patched app has " +
-                            "nothing to open.",
-                        color = Sub, fontSize = 12.sp,
-                    )
-                    Spacer(Modifier.height(14.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        ModeChip("🔒 Opens later", mode == 0) { mode = 0 }
-                        ModeChip("💥 Self-destruct", mode == 1) { mode = 1 }
-                    }
-                    Spacer(Modifier.height(16.dp))
-                    Text(
-                        if (mode == 0) "Opens after" else "Destroys after",
-                        color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        presets.chunked(2).forEach { row ->
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                row.forEach { (label, secs) ->
-                                    Box(
-                                        Modifier.weight(1f).clip(RoundedCornerShape(10.dp)).background(Color(0xFFF1F4F7))
-                                            .clickable { commit(System.currentTimeMillis() / 1000 + secs) }
-                                            .padding(vertical = 12.dp),
-                                        contentAlignment = Alignment.Center,
-                                    ) { Text(label, color = Ink, fontSize = 14.sp) }
-                                }
-                            }
-                        }
-                    }
-                    Spacer(Modifier.height(12.dp))
-                    Row(
-                        Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
-                            .border(1.dp, Blue, RoundedCornerShape(10.dp))
-                            .clickable { page = 1 }.padding(vertical = 12.dp),
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(Icons.Filled.CalendarMonth, null, tint = Blue, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("Pick exact date & time", color = Blue, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                } else {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
-                        TimePicker(state = timePickerState)
-                        Spacer(Modifier.height(6.dp))
-                        val e = chosenEpoch()
-                        if (e > 0) {
-                            val fmt = SimpleDateFormat("EEE d MMM yyyy · h:mm a", Locale.getDefault())
-                            Text(
-                                (if (mode == 0) "Opens " else "Destroys ") + fmt.format(Date(e * 1000)),
-                                color = if (e > System.currentTimeMillis() / 1000) Ink else Color(0xFFE0403A),
-                                fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
-                            )
-                            if (e <= System.currentTimeMillis() / 1000) {
-                                Text("Pick a time in the future", color = Color(0xFFE0403A), fontSize = 11.sp)
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            if (page == 2) {
-                TextButton(
-                    onClick = { commit(chosenEpoch()) },
-                    enabled = chosenEpoch() > System.currentTimeMillis() / 1000,
-                ) { Text("Set", color = Blue, fontWeight = FontWeight.SemiBold) }
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = { if (page == 0) onDismiss() else page = 1 }) {
-                Text(if (page == 0) "Cancel" else "Back", color = Sub)
-            }
-        },
-    )
-}
-
-@Composable
-private fun ModeChip(label: String, active: Boolean, onClick: () -> Unit) {
-    Box(
-        Modifier.clip(RoundedCornerShape(20.dp)).background(if (active) Blue else Color(0xFFF1F4F7))
-            .clickable(onClick = onClick).padding(horizontal = 14.dp, vertical = 8.dp),
-    ) { Text(label, color = if (active) Color.White else Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold) }
-}
-
-@Composable
 private fun DateChip(text: String) {
     Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), horizontalArrangement = Arrangement.Center) {
         Box(
@@ -4132,9 +4100,14 @@ private fun Bubble(m: Msg, now: Long = 0L, onDestroyed: () -> Unit = {}) {
         bottomStart = if (m.incoming) 4.dp else 18.dp,
         bottomEnd = if (m.incoming) 18.dp else 4.dp,
     )
-    // Self-destruct: the countdown is the SENDER's to watch, but the burn plays on both sides.
+    // Self-destruct: the burn plays on both sides. The countdown shows on mine, and on theirs too
+    // when it counts from opening (TimedMessage.kt): they should see it is going.
     val destroying = m.destroyAt > 0 && now > 0 && now >= m.destroyAt
-    val showDestroyClock = !m.incoming && m.destroyAt > 0 && now > 0 && !destroying
+    val showDestroyClock = (!m.incoming || m.burnAfter != 0L) && m.destroyAt > 0 && now > 0 && !destroying
+    // Mine, not opened yet: it goes this long after they open it.
+    val burnWaiting = !m.incoming && m.burnAfter != 0L && m.destroyAt == 0L && !m.viewed && m.state == State.OPENED
+    // View once, seen: here until the chat is left.
+    val onceSeen = m.viewed && m.burnAfter == BURN_VIEW_ONCE
     // The SENDER's own copy of an "opens later" item: they own the picture, but it must not
     // look like an ordinary sent photo — it is sealed shut for the recipient until revealAt.
     val stillSealed = !m.incoming && m.revealAt > 0 && now > 0 && now < m.revealAt
@@ -4187,9 +4160,23 @@ private fun Bubble(m: Msg, now: Long = 0L, onDestroyed: () -> Unit = {}) {
         }
         if (showDestroyClock) {
             Row(Modifier.padding(top = 3.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Filled.Whatshot, null, tint = Color(0xFFE0703A), modifier = Modifier.size(12.dp))
+                Icon(Icons.Outlined.Flare, null, tint = Color(0xFFE0703A), modifier = Modifier.size(12.dp))
                 Spacer(Modifier.width(4.dp))
-                Text("Destroys in ${countdown(m.destroyAt - now)}", color = Color(0xFFE0703A), fontSize = 11.sp)
+                Text("Disappears in ${countdown(m.destroyAt - now)}", color = Color(0xFFE0703A), fontSize = 11.sp)
+            }
+        }
+        if (burnWaiting || onceSeen) {
+            Row(Modifier.padding(top = 3.dp, end = 4.dp, start = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Outlined.Flare, null, tint = Color(0xFFE0703A), modifier = Modifier.size(12.dp))
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    when {
+                        onceSeen -> "View once · gone when you leave this chat"
+                        m.burnAfter == BURN_VIEW_ONCE -> "View once · gone after it's opened"
+                        else -> "Disappears ${burnShort(m.burnAfter)} after it's opened"
+                    },
+                    color = Color(0xFFE0703A), fontSize = 11.sp,
+                )
             }
         }
     }
@@ -4502,9 +4489,27 @@ private fun Composer(
     onClearAttachment: () -> Unit = {},
     /** What a staged video is doing right now ("Sending ahead · 4.2 MB"), or null. */
     attachmentNote: String? = null,
+    /** The clock's panel is up, and what is in it (TimedPanel, TimedMessage.kt). */
+    timerOpen: Boolean = false,
+    timerPanel: @Composable () -> Unit = {},
 ) {
   val ctx = LocalContext.current
-  Column(Modifier.fillMaxWidth().background(Color.White)) {
+  // With the clock's panel up, the message box becomes the bottom of a sheet: rounded on top,
+  // lifted off the chat.
+  val corner by animateDpAsState(if (timerOpen) 22.dp else 0.dp, label = "composerCorner")
+  val lift by animateDpAsState(if (timerOpen) 18.dp else 0.dp, label = "composerLift")
+  val sheet = RoundedCornerShape(topStart = corner, topEnd = corner)
+  Column(Modifier.fillMaxWidth().shadow(lift, sheet).background(Color.White, sheet)) {
+    AnimatedVisibility(
+        visible = timerOpen,
+        enter = expandVertically(spring(dampingRatio = 0.85f, stiffness = 420f), expandFrom = Alignment.Bottom) + fadeIn(),
+        exit = shrinkVertically(shrinkTowards = Alignment.Bottom) + fadeOut(),
+    ) {
+        Column {
+            timerPanel()
+            Box(Modifier.fillMaxWidth().padding(top = 8.dp).height(1.dp).background(Hair))
+        }
+    }
     // A staged photo/video slides up into the composer and waits there. Whatever is typed
     // becomes its caption, sealed inside the manifest, and both go in ONE item.
     AnimatedVisibility(
@@ -4562,7 +4567,7 @@ private fun Composer(
             }
         }
     }
-    if (timerLabel != null) {
+    if (timerLabel != null && !timerOpen) {
         Row(
             Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, top = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -4579,7 +4584,19 @@ private fun Composer(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         IconButton(onClick = onClock) {
-            Icon(Icons.Filled.Schedule, "Timed seal", tint = if (timerLabel != null) Blue else Sub, modifier = Modifier.size(23.dp))
+            Box {
+                Icon(
+                    Icons.Outlined.Schedule, "Timed message",
+                    tint = if (timerLabel != null || timerOpen) Blue else Sub, modifier = Modifier.size(24.dp),
+                )
+                // a dot while the next message is set to open later or self-destruct
+                if (timerLabel != null) {
+                    Box(
+                        Modifier.align(Alignment.TopEnd).offset(x = 2.dp, y = (-1).dp).size(9.dp)
+                            .background(Color(0xFFE5483B), CircleShape).border(1.5.dp, Color.White, CircleShape),
+                    )
+                }
+            }
         }
         // `+` opens everything that can be attached; the camera stays as the one-tap shortcut
         // to the picker, which is what it already did.
