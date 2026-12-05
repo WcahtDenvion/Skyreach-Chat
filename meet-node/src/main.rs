@@ -41,6 +41,10 @@ use protocol::{roster_json, Control};
 
 /// How long a room stays closed after its host ended it (late joiners are told it ended).
 const ENDED_FOR: Duration = Duration::from_secs(3600);
+/// How long a person whose connection dropped keeps their place (a lift, Wi-Fi to mobile): if their
+/// phone's checks get through again within this, they carry on as if nothing happened, and the
+/// others never see them leave and come back.
+const ICE_GRACE: Duration = Duration::from_secs(10);
 
 fn log(msg: impl AsRef<str>) {
     let t = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -305,6 +309,11 @@ fn tick(clients: &mut [Client], rooms: &mut HashMap<String, Room>, stats: &Stats
     for c in clients.iter().filter(|c| c.rtc.is_alive()) {
         *live_rooms.entry(c.room.clone()).or_default() += 1;
     }
+    // Connections lost for longer than the grace period: out (the roster is sent next round).
+    for c in clients.iter_mut().filter(|c| c.ice_lost_at.is_some_and(|t| t.elapsed() >= ICE_GRACE)) {
+        log(format!("{} lost its connection for {} s in {}", short(&c.ident), ICE_GRACE.as_secs(), short(&c.room)));
+        c.rtc.disconnect();
+    }
     for (id, room) in rooms.iter_mut() {
         // The loudest person who spoke in the last 0.8 s, if anyone did.
         let loudest = clients
@@ -492,6 +501,8 @@ struct Client {
     /// Data channel messages waiting for the channel to open (or to be sent this round).
     outbox: VecDeque<String>,
     close_after_flush: bool,
+    /// When the connection was lost (ICE disconnected), if it hasn't come back yet.
+    ice_lost_at: Option<Instant>,
 }
 
 impl Client {
@@ -516,6 +527,7 @@ impl Client {
             loud_at: None,
             outbox: VecDeque::new(),
             close_after_flush: false,
+            ice_lost_at: None,
         }
     }
 
@@ -563,8 +575,15 @@ impl Client {
             }
             Ok(Output::Timeout(t)) => Propagated::Timeout(t),
             Ok(Output::Event(e)) => match e {
+                // A dropped connection keeps its place for ICE_GRACE (tick() ends it after that).
                 Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
-                    self.rtc.disconnect();
+                    self.ice_lost_at.get_or_insert_with(Instant::now);
+                    Propagated::Noop
+                }
+                Event::IceConnectionStateChange(IceConnectionState::Connected | IceConnectionState::Completed) => {
+                    if let Some(t) = self.ice_lost_at.take() {
+                        log(format!("{} back after {:.1} s in {}", short(&self.ident), t.elapsed().as_secs_f32(), short(&self.room)));
+                    }
                     Propagated::Noop
                 }
                 Event::MediaAdded(e) => self.handle_media_added(e.mid, e.kind),
