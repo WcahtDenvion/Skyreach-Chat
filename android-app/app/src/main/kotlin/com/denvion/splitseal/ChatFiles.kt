@@ -114,7 +114,6 @@ private fun byMonth(files: List<ChatFile>): List<Pair<String, List<ChatFile>>> =
  */
 @Composable
 internal fun ChatFilesPanel(
-    chatName: String,
     files: List<ChatFile>,
     onClose: () -> Unit,
     onView: (ChatFile) -> Unit,
@@ -137,30 +136,22 @@ internal fun ChatFilesPanel(
         Modifier.fillMaxWidth().height(FOLDER_PANEL_HEIGHT)
             .clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)).background(Color(0xFFF2F3F5)),
     ) {
-        Box(Modifier.fillMaxWidth().then(pull).padding(top = 10.dp, bottom = 2.dp), contentAlignment = Alignment.Center) {
+        // Just the handle and one line, like the + panel: no title and no close button (the folder
+        // button, the message box, Back or the handle put it away).
+        Box(Modifier.fillMaxWidth().then(pull).padding(top = 10.dp, bottom = 8.dp), contentAlignment = Alignment.Center) {
             Box(Modifier.size(width = 40.dp, height = 4.dp).clip(CircleShape).background(Color(0xFFCFD5DC)))
         }
+        // One line, like the clock's strip: the two kinds as icons (the one shown in blue, the other
+        // grey), then the month the newest of them is from. Older months follow in the list.
+        val sections = remember(files, tab) { byMonth(if (tab == 0) media else docs) }
         Row(
-            Modifier.fillMaxWidth().then(pull).padding(start = 18.dp, end = 6.dp),
+            Modifier.fillMaxWidth().padding(start = 8.dp, end = 16.dp).height(46.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Column(Modifier.weight(1f)) {
-                Text("Media and files", color = Ink, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-                Text(chatName, color = Sub, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-            IconButton(onClick = onClose) {
-                Box(
-                    Modifier.size(30.dp).clip(CircleShape).background(Color.White),
-                    contentAlignment = Alignment.Center,
-                ) { Icon(Icons.Filled.Close, "Close", tint = Ink, modifier = Modifier.size(17.dp)) }
-            }
-        }
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
-                .clip(RoundedCornerShape(12.dp)).background(Color(0xFFE4E7EB)).padding(3.dp),
-        ) {
-            TabPill("Media · ${media.size}", tab == 0, Modifier.weight(1f)) { tab = 0 }
-            TabPill("Files · ${docs.size}", tab == 1, Modifier.weight(1f)) { tab = 1 }
+            FolderKind(Icons.Filled.PhotoLibrary, "Photos and videos, ${media.size}", tab == 0) { tab = 0 }
+            FolderKind(Icons.Filled.Description, "Files, ${docs.size}", tab == 1) { tab = 1 }
+            Box(Modifier.padding(start = 4.dp, end = 12.dp).width(1.dp).height(22.dp).background(Color(0xFFDDE2E8)))
+            Text(sections.firstOrNull()?.first.orEmpty(), color = Sub, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
         }
         if (tab == 0) {
             if (media.isEmpty()) {
@@ -173,8 +164,9 @@ internal fun ChatFilesPanel(
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    for ((month, items) in byMonth(media)) {
-                        item(key = "m-$month", span = { GridItemSpan(maxLineSpan) }) { MonthLabel(month) }
+                    sections.forEachIndexed { i, (month, items) ->
+                        // the newest month is on the line above
+                        if (i > 0) item(key = "m-$month", span = { GridItemSpan(maxLineSpan) }) { MonthLabel(month) }
                         items(items, key = { it.id }) { f ->
                             Thumb(f, Modifier.fillMaxWidth().aspectRatio(1f).clickable {
                                 if (f.isVideo) onOpen(f) else onView(f)
@@ -188,8 +180,8 @@ internal fun ChatFilesPanel(
                 FolderEmpty(Icons.Filled.FolderOpen, "No files yet", "Documents sent in this chat show up here.")
             } else {
                 LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 12.dp)) {
-                    for ((month, items) in byMonth(docs)) {
-                        item(key = "m-$month") { MonthLabel(month) }
+                    sections.forEachIndexed { i, (month, items) ->
+                        if (i > 0) item(key = "m-$month") { MonthLabel(month) }
                         items(items, key = { it.id }) { f -> FileLine(f) { onOpen(f) } }
                     }
                 }
@@ -201,15 +193,13 @@ internal fun ChatFilesPanel(
 /** The folder panel's height: a little more than a keyboard's; the message box stays above it. */
 private val FOLDER_PANEL_HEIGHT = 400.dp
 
+/** One of the folder's two kinds: blue when it is the one shown, grey when not. */
 @Composable
-private fun TabPill(label: String, on: Boolean, modifier: Modifier, onClick: () -> Unit) {
+private fun FolderKind(icon: androidx.compose.ui.graphics.vector.ImageVector, label: String, on: Boolean, onClick: () -> Unit) {
     Box(
-        modifier.clip(RoundedCornerShape(10.dp)).background(if (on) Color.White else Color.Transparent)
-            .clickable(onClick = onClick).padding(vertical = 8.dp),
+        Modifier.size(44.dp).clip(RoundedCornerShape(12.dp)).clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
-    ) {
-        Text(label, color = if (on) Ink else Sub, fontSize = 14.sp, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Medium)
-    }
+    ) { Icon(icon, label, tint = if (on) Blue else Color(0xFFA3ADB8), modifier = Modifier.size(25.dp)) }
 }
 
 @Composable

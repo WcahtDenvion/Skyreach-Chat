@@ -124,29 +124,25 @@ struct ChatFilesView: View {
         VStack(spacing: 0) {
             // In the keyboard's place under the message box, like the + panel (pull the handle down,
             // or the ✕, to put it away), as on Android.
+            // Just the handle and the tabs, like the + panel: no title and no close button (the
+            // folder button, the message box or the handle put it away).
             Capsule().fill(Color(hex: 0xCFD5DC)).frame(width: 40, height: 4)
-                .frame(maxWidth: .infinity).padding(.top, 10)
+                .frame(maxWidth: .infinity).padding(.top, 10).padding(.bottom, 6)
                 .contentShape(Rectangle())
                 .gesture(DragGesture(minimumDistance: 8).onEnded { if $0.translation.height > 56 { onBack() } })
-            HStack(spacing: 6) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Media and files").font(.system(size: 18, weight: .bold)).foregroundColor(.dvInk)
-                    Text(chatName).font(.system(size: 12)).foregroundColor(.dvSub).lineLimit(1)
-                }
+            // One line, like the clock's strip: the two kinds as icons (the one shown in blue, the
+            // other grey), then the month the newest of them is from. Older months follow below.
+            HStack(spacing: 2) {
+                kindButton("photo.on.rectangle", "Photos and videos, \(media.count)", 0)
+                kindButton("doc.text", "Files, \(docs.count)", 1)
+                Rectangle().fill(Color(hex: 0xDDE2E8)).frame(width: 1, height: 22)
+                    .padding(.leading, 4).padding(.trailing, 10)
+                Text(folderByMonth(tab == 0 ? media : docs).first?.0 ?? "")
+                    .font(.system(size: 13, weight: .semibold)).foregroundColor(.dvSub)
                 Spacer()
-                Button(action: onBack) {
-                    Image(systemName: "xmark").font(.system(size: 14, weight: .semibold)).foregroundColor(.dvInk)
-                        .frame(width: 30, height: 30).background(Circle().fill(Color.white))
-                }
-                .accessibilityLabel("Close")
             }
-            .padding(.leading, 18).padding(.trailing, 12).padding(.top, 6).padding(.bottom, 2)
-            Picker("", selection: $tab) {
-                Text("Media · \(media.count)").tag(0)
-                Text("Files · \(docs.count)").tag(1)
-            }
-            .pickerStyle(.segmented)
-            .padding(.horizontal, 16).padding(.vertical, 6)
+            .padding(.leading, 8)
+            .frame(height: 46)
             if tab == 0 { mediaGrid } else { fileList }
         }
         // a little more than a keyboard's height; the message box stays above it
@@ -159,6 +155,18 @@ struct ChatFilesView: View {
         .fullScreenCover(item: $viewing) { f in FolderPhotoView(file: f) { viewing = nil } }
     }
 
+    /// One of the two kinds: blue when it is the one shown, grey when not.
+    private func kindButton(_ icon: String, _ label: String, _ t: Int) -> some View {
+        Button(action: { tab = t }) {
+            Image(systemName: icon).font(.system(size: 21, weight: .medium))
+                .foregroundColor(tab == t ? .dvBlue : Color(hex: 0xA3ADB8))
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+    }
+
     private var mediaGrid: some View {
         Group {
             if media.isEmpty {
@@ -167,8 +175,9 @@ struct ChatFilesView: View {
             } else {
                 ScrollView {
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 2), count: 4), spacing: 2) {
-                        ForEach(folderByMonth(media), id: \.0) { sec in
-                            Section(header: FolderMonthLabel(text: sec.0)) {
+                        ForEach(Array(folderByMonth(media).enumerated()), id: \.element.0) { i, sec in
+                            // the newest month is on the line above
+                            Section(header: Group { if i > 0 { FolderMonthLabel(text: sec.0) } }) {
                                 ForEach(sec.1) { f in
                                     ChatFolderThumb(file: f).onTapGesture {
                                         if f.isVideo { playing = f.url } else { viewing = f }
@@ -201,8 +210,8 @@ struct ChatFilesView: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(folderByMonth(docs), id: \.0) { sec in
-                            FolderMonthLabel(text: sec.0)
+                        ForEach(Array(folderByMonth(docs).enumerated()), id: \.element.0) { i, sec in
+                            if i > 0 { FolderMonthLabel(text: sec.0) }
                             ForEach(sec.1) { f in FolderFileRow(file: f) }
                         }
                     }

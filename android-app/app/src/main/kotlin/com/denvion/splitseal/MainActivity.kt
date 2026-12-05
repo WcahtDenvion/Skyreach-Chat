@@ -3615,7 +3615,7 @@ private fun ConversationScreen(
                 // Read again whenever a message comes or goes, so something arriving shows up too.
                 val files = remember(messages.size) { chatFiles(store.thread(chat.identityPub), chat.name) }
                 ChatFilesPanel(
-                    group?.name ?: chat.name, files,
+                    files,
                     onClose = { showFiles = false },
                     onView = { viewingFile = it },
                     onOpen = { f -> openExternally(ctx, f.path, f.mime) },
