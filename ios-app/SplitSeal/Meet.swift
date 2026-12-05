@@ -123,6 +123,35 @@ private func meetPost(_ urlStr: String, _ body: String, timeout: TimeInterval = 
     return out.v
 }
 
+/// GET JSON from a background thread (never the main thread): (http code, the JSON answer if
+/// there was one). -1 when the node can't be reached.
+private func meetGet(_ urlStr: String) -> (Int, [String: Any]?) {
+    guard let url = URL(string: urlStr) else { return (-1, nil) }
+    var req = URLRequest(url: url)
+    req.timeoutInterval = 6
+    let out = MeetBox<(Int, [String: Any]?)>((-1, nil))
+    let done = DispatchSemaphore(value: 0)
+    meetHTTP.dataTask(with: req) { data, resp, _ in
+        let json = data.flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
+        out.v = ((resp as? HTTPURLResponse)?.statusCode ?? -1, json)
+        done.signal()
+    }.resume()
+    done.wait()
+    return out.v
+}
+
+/// Whether anyone is in this meeting on any node; nil when no node could tell (down, or too old to know).
+private func meetRoomLive(_ room: String) -> Bool? {
+    var told = false
+    for node in MeetNodes.urls {
+        let (code, resp) = meetGet("\(node)/meet/room/\(room)")
+        guard code == 200, let resp, (resp["ok"] as? Bool) == true else { continue }
+        if (resp["live"] as? Bool) == true { return true }
+        told = true
+    }
+    return told ? false : nil
+}
+
 // ───────────────────────────── invites ─────────────────────────────────────────
 
 /// A meeting a contact invited me to. Touched on the main thread only (MeetInvites, the screens).
@@ -139,6 +168,11 @@ final class MeetInvite: Identifiable, @unchecked Sendable {
     var ended = false
     /// "Not now", or I joined it: no card again for this invite (it stays in the row to join).
     var dismissed = false
+    /// The node says no one is in the meeting (its host's app was closed without an end notice):
+    /// hidden while so. MeetInvites asks the node now and then; someone joining brings it back.
+    var empty = false
+    var checkedAt: Int64 = 0
+    var misses = 0
     var id: String { room }
 
     init(room: String, key: String, from: String, fromName: String, title: String, started: Int64, invitedAt: Int64) {
@@ -151,8 +185,8 @@ final class MeetInvite: Identifiable, @unchecked Sendable {
         self.invitedAt = invitedAt
     }
 
-    private var age: Int64 { Int64(Date().timeIntervalSince1970) - invitedAt }
-    var fresh: Bool { !ended && age < MEET_INVITE_MAX_AGE_S }
+    var age: Int64 { Int64(Date().timeIntervalSince1970) - invitedAt }
+    var fresh: Bool { !ended && !empty && age < MEET_INVITE_MAX_AGE_S }
     var ringing: Bool { fresh && !dismissed && age < MEET_RING_S }
 }
 
@@ -206,6 +240,56 @@ final class MeetInvite: Identifiable, @unchecked Sendable {
         var next = active
         next[room] = inv
         active = next
+        startChecking()
+    }
+
+    // An invite to a meeting whose host's app closed (or crashed) gets no end notice: the node's
+    // count of people in it is what tells. Two "empty" answers 15 s apart hide it (one, if the
+    // invite is old), and never in its first minute: a host reconnecting leaves it empty briefly.
+    private var checking = false
+
+    private func startChecking() {
+        if checking { return }
+        checking = true
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            while let self {
+                await self.checkRooms()
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+            }
+        }
+    }
+
+    private func checkRooms() async {
+        let now = Int64(Date().timeIntervalSince1970)
+        var changed = false
+        for inv in active.values {
+            if inv.ended || inv.age >= MEET_INVITE_MAX_AGE_S || inv.room.count != 64 { continue }
+            if now - inv.checkedAt < (inv.empty ? 60 : 15) { continue }
+            inv.checkedAt = now
+            let room = inv.room
+            // No node answered: leave it as it is.
+            guard let live = await Task.detached(operation: { meetRoomLive(room) }).value else { continue }
+            if live {
+                inv.misses = 0
+                if inv.empty {
+                    inv.empty = false
+                    changed = true
+                    print("Meet: \(inv.fromName)'s meeting \(room.prefix(10)) has people again")
+                }
+            } else {
+                inv.misses += 1
+                if !inv.empty && inv.age >= 60 && inv.misses >= (inv.age > 300 ? 1 : 2) {
+                    inv.empty = true
+                    changed = true
+                    print("Meet: \(inv.fromName)'s meeting \(room.prefix(10)) has no one in it: invite hidden")
+                }
+            }
+        }
+        if changed {
+            let same = active
+            active = same // the screens look again
+        }
     }
 
     func dismiss(_ inv: MeetInvite) {

@@ -129,6 +129,30 @@ private fun postJson(url: String, body: String, readTimeoutMs: Int = 8000): Pair
     -1 to null
 }
 
+/** GET JSON: (http code, the JSON answer if there was one). -1 when the node can't be reached. */
+private fun getJson(url: String): Pair<Int, JSONObject?> = try {
+    val conn = (java.net.URL(url).openConnection() as java.net.HttpURLConnection).apply {
+        connectTimeout = 4000; readTimeout = 6000
+    }
+    val code = conn.responseCode
+    val text = runCatching { (if (code < 400) conn.inputStream else conn.errorStream)?.use { it.bufferedReader().readText() } }.getOrNull()
+    code to text?.let { runCatching { JSONObject(it) }.getOrNull() }
+} catch (_: Exception) {
+    -1 to null
+}
+
+/** Whether anyone is in this meeting on any node; null when no node could tell (down, or too old to know). */
+private fun meetRoomLive(room: String): Boolean? {
+    var told = false
+    for (node in MeetNodes.urls) {
+        val (code, resp) = getJson("$node/meet/room/$room")
+        if (code != 200 || resp?.optBoolean("ok") != true) continue
+        if (resp.optBoolean("live")) return true
+        told = true
+    }
+    return if (told) false else null
+}
+
 // ───────────────────────────── invites ─────────────────────────────────────────
 
 /** A meeting a contact invited me to. */
@@ -146,9 +170,16 @@ internal class MeetInvite(
     @Volatile var ended = false
     /** "Not now", or I joined it: no card again for this invite (it stays in the row to join). */
     @Volatile var dismissed = false
+    /**
+     * The node says no one is in the meeting (its host's app was closed without an end notice):
+     * hidden while so. MeetInvites asks the node now and then; someone joining brings it back.
+     */
+    @Volatile var empty = false
+    @Volatile var checkedAt = 0L
+    @Volatile var misses = 0
 
     val fresh: Boolean
-        get() = !ended && System.currentTimeMillis() / 1000 - invitedAt < MEET_INVITE_MAX_AGE_S
+        get() = !ended && !empty && System.currentTimeMillis() / 1000 - invitedAt < MEET_INVITE_MAX_AGE_S
 
     val ringing: Boolean
         get() = fresh && !dismissed && System.currentTimeMillis() / 1000 - invitedAt < MEET_RING_S
@@ -209,6 +240,47 @@ internal object MeetInvites {
         )
         Log.i(TAG, "invite from ${friend.name} to meeting ${room.take(10)}")
         publish { it + (room to inv) }
+        startChecking()
+    }
+
+    // An invite to a meeting whose host's app closed (or crashed) gets no end notice: the node's
+    // count of people in it is what tells. Two "empty" answers 15 s apart hide it (one, if the
+    // invite is old), and never in its first minute: a host reconnecting leaves it empty briefly.
+    private val checker = Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "meet-invites").apply { isDaemon = true } }
+    private val checking = AtomicBoolean(false)
+
+    private fun startChecking() {
+        if (checking.compareAndSet(false, true)) {
+            checker.scheduleWithFixedDelay({ runCatching { checkRooms() } }, 3, 5, TimeUnit.SECONDS)
+        }
+    }
+
+    private fun checkRooms() {
+        val now = System.currentTimeMillis() / 1000
+        var changed = false
+        for (inv in active.value.values) {
+            if (inv.ended || now - inv.invitedAt >= MEET_INVITE_MAX_AGE_S || inv.room.length != 64) continue
+            if (now - inv.checkedAt < (if (inv.empty) 60 else 15)) continue
+            inv.checkedAt = now
+            val live = meetRoomLive(inv.room) ?: continue // no node answered: leave it as it is
+            if (live) {
+                inv.misses = 0
+                if (inv.empty) {
+                    inv.empty = false
+                    changed = true
+                    Log.i(TAG, "${inv.fromName}'s meeting ${inv.room.take(10)} has people again")
+                }
+            } else {
+                inv.misses++
+                val age = now - inv.invitedAt
+                if (!inv.empty && age >= 60 && inv.misses >= (if (age > 300) 1 else 2)) {
+                    inv.empty = true
+                    changed = true
+                    Log.i(TAG, "${inv.fromName}'s meeting ${inv.room.take(10)} has no one in it: invite hidden")
+                }
+            }
+        }
+        if (changed) publish { it }
     }
 
     fun dismiss(inv: MeetInvite) {
