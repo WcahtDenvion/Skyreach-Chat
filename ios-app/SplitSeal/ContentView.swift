@@ -59,7 +59,8 @@ struct Chat: Identifiable {
     var ts: Double = 0
     var fav: Bool = false
 }
-enum Kind { case text, image, voice }
+/// `file`: a document (Attach.swift), shown as its name and size rather than as a picture.
+enum Kind { case text, image, voice, file }
 enum MsgState {
     case plain, sealing, opened
     /// Received but time-locked: the gateways withhold the shares until `revealAt`, so there is
@@ -255,7 +256,9 @@ enum Store {
         // A line about the group itself rather than a message.
         sys: Bool = false,
         // Self-destruct counted from when it's first seen (TimedMessage.swift); 0 = none.
-        burnAfter: Int64 = 0
+        burnAfter: Int64 = 0,
+        // Sent AS a document. Not derivable from the mime: a photo sent as a file stays a file.
+        asFile: Bool = false
     ) -> Bool {
         guard !peer.isEmpty else { return false }
         var a = thread(peer)
@@ -266,6 +269,7 @@ enum Store {
         if !from.isEmpty { o["from"] = from; o["from_name"] = fromName }
         if sys { o["sys"] = true }
         if burnAfter != 0 { o["burn_after"] = burnAfter }
+        if asFile { o["file"] = true }
         // "read" is the other person's receipt for one of mine (grey R, then blue).
         if !incoming { o["read"] = false }
         a.append(o)
@@ -501,6 +505,7 @@ func previewOf(_ o: [String: Any], group: Bool) -> String {
         // Not shown in the list: it's meant to be seen in the chat, once.
         body = burn == BURN_VIEW_ONCE ? "👁 View-once message" : "💥 Disappearing message"
     } else if mime.isEmpty && media.isEmpty { body = text }
+    else if (o["file"] as? Bool) == true || isFileMime(mime) { body = "📄 " + text }
     else if mime.hasPrefix("video") { body = "🎥 " + (text.isEmpty ? "Video" : text) }
     else { body = "📷 " + (text.isEmpty ? "Photo" : text) }
     body = body.components(separatedBy: "\n").first ?? body
@@ -971,7 +976,8 @@ enum MediaThumbs {
 /// Receive one media seal: open the manifest, fetch every chunk the relay is holding, then
 /// decrypt and reassemble. Returns (localPath, mime, caption), or nil while it is still locked or the
 /// chunks have not all arrived — the caller simply retries on the next poll.
-func receiveMedia(_ deviceSeed: String, _ sealId: String, _ bundle: String, _ shares: String, _ slot: Int64) async -> (String, String, String)? {
+/// (decrypted file, mime, caption, kind: "image" | "video" | "file" | …), or nil.
+func receiveMedia(_ deviceSeed: String, _ sealId: String, _ bundle: String, _ shares: String, _ slot: Int64) async -> (String, String, String, String)? {
     let previewPath = cacheDir.appendingPathComponent("pv-\(sealId).jpg").path
     let infoStr = SealCore.openMediaInfo(deviceSeed, bundle, shares, previewPath, slot)
     guard let info = (try? JSONSerialization.jsonObject(with: Data(infoStr.utf8))) as? [String: Any],
@@ -987,7 +993,14 @@ func receiveMedia(_ deviceSeed: String, _ sealId: String, _ bundle: String, _ sh
     print("FastMedia: receive \(sealId.prefix(12)): \(hashes.count - missing.count) of \(hashes.count) piece(s) were already here")
 
     let mime = info["mime_type"] as? String ?? "application/octet-stream"
-    let ext = mime.hasPrefix("video") ? "mp4" : (mime.contains("png") ? "png" : "jpg")
+    let kind = info["kind"] as? String ?? ""
+    // A document keeps its own extension (as on Android), so the app that opens it knows it. Its
+    // name may sit behind a group envelope or a burn mark: take what follows the last of those.
+    var packed = info["caption"] as? String ?? ""
+    if let i = packed.lastIndex(where: { $0 == "\u{3}" || $0 == "\u{10}" }) { packed = String(packed[packed.index(after: i)...]) }
+    let fileExt = (splitFileCaption(packed).0 as NSString).pathExtension
+    let ext = kind == "file" ? (fileExt.isEmpty ? "bin" : String(fileExt.prefix(10)))
+        : mime.hasPrefix("video") ? "mp4" : (mime.contains("png") ? "png" : "jpg")
     let out = mediaDir.appendingPathComponent("\(sealId).\(ext)")
     let doneStr = SealCore.openMediaFile(deviceSeed, bundle, shares, chunkDir.path, out.path, slot)
     guard let done = (try? JSONSerialization.jsonObject(with: Data(doneStr.utf8))) as? [String: Any],
@@ -1004,7 +1017,7 @@ func receiveMedia(_ deviceSeed: String, _ sealId: String, _ bundle: String, _ sh
         return nil
     }
     try? FileManager.default.removeItem(at: chunkDir) // plaintext assembled; ciphertext is dead weight
-    return (out.path, mime, info["caption"] as? String ?? "")
+    return (out.path, mime, info["caption"] as? String ?? "", kind)
 }
 
 /// Every {seal_id, bundle} item for my mailbox, merged + deduped by seal_id across the relays.
@@ -2438,6 +2451,15 @@ struct ConversationView: View {
     /// The chat's folder: every photo, video and file in it (ChatFiles.swift).
     @State private var showFiles = false
     @State private var pickedItem: PhotosPickerItem?
+    // The message box's + (Attach.swift): its sheet, the Document sheet behind it, and what that opens.
+    @State private var showAttach = false
+    @State private var showDocSheet = false
+    @State private var pickingFile = false
+    @State private var pickingDocMedia = false
+    @State private var docMediaItem: PhotosPickerItem?
+    @State private var scanning = false
+    /// "Send photos at full size": a photo isn't resized, a video isn't shrunk.
+    @State private var fullSize = false
     @State private var mediaError: String?
     @State private var playing: URL?
     /// A picked photo/video waiting in the composer. It is NOT sent until the user taps send,
@@ -2603,6 +2625,7 @@ struct ConversationView: View {
         .onChange(of: draft) { _, value in draftChanged(value) }
         .onChange(of: pickedItem) { _, item in
             guard let item else { return }
+            showAttach = false // picked from the + sheet's Photos
             Task {
                 let isVideo = item.supportedContentTypes.contains { $0.conforms(to: .movie) }
                 var src: URL?
@@ -2667,7 +2690,9 @@ struct ConversationView: View {
                         messages.append(Msg(
                             text: o["text"] as? String ?? "",
                             incoming: (o["incoming"] as? Bool) ?? false, time: "",
-                            kind: media.isEmpty ? .text : .image, state: .opened,
+                            kind: media.isEmpty ? .text
+                                : ((o["file"] as? Bool) == true || isFileMime(o["mime"] as? String ?? "") ? .file : .image),
+                            state: .opened,
                             // older entries have no "read": shown as read, as before
                             read: (o["read"] as? Bool) ?? true,
                             destroyAt: (o["destroy_at"] as? NSNumber)?.int64Value ?? 0,
@@ -2700,6 +2725,63 @@ struct ConversationView: View {
         // View once: seen, and now the chat is left — gone, on this phone.
         .onDisappear {
             if real { for f in Store.dropBurnt(chat.identityPub) { try? FileManager.default.removeItem(atPath: f) } }
+        }
+        // The message box's + (Attach.swift), and what its Document sheet opens.
+        .sheet(isPresented: $showAttach) {
+            AttachSheet(pickedItem: $pickedItem, fullSize: $fullSize,
+                        onCamera: { showAttach = false; afterSheet { discardRecording = false; showRecorder = true } },
+                        onDocument: { showAttach = false; afterSheet { showDocSheet = true } },
+                        onPickRecent: { url, mime in showAttach = false; stageMedia(url, mime) })
+        }
+        .sheet(isPresented: $showDocSheet) {
+            DocumentSheet(onFiles: { showDocSheet = false; afterSheet { pickingFile = true } },
+                          onPhotoVideo: { showDocSheet = false; afterSheet { pickingDocMedia = true } },
+                          onScan: { showDocSheet = false; afterSheet { scanning = true } },
+                          onClose: { showDocSheet = false })
+        }
+        .fileImporter(isPresented: $pickingFile, allowedContentTypes: [.item]) { result in
+            guard case .success(let url) = result else { return }
+            // A file from Files is only lent: copy it out while access is granted.
+            let ok = url.startAccessingSecurityScopedResource()
+            defer { if ok { url.stopAccessingSecurityScopedResource() } }
+            let copy = FileManager.default.temporaryDirectory
+                .appendingPathComponent("doc-\(UUID().uuidString)-\(safeFileName(url.lastPathComponent))")
+            if (try? FileManager.default.copyItem(at: url, to: copy)) != nil {
+                sendFile(copy, name: url.lastPathComponent, mime: fileMime(url))
+            } else {
+                mediaError = "Couldn't read that file"
+            }
+        }
+        // "Choose photo or video" under Document: sent as a FILE, original bytes, no resize.
+        .photosPicker(isPresented: $pickingDocMedia, selection: $docMediaItem, matching: .any(of: [.images, .videos]))
+        .onChange(of: docMediaItem) { _, item in
+            guard let item else { return }
+            docMediaItem = nil
+            Task {
+                let isVideo = item.supportedContentTypes.contains { $0.conforms(to: .movie) }
+                var src: URL?
+                if isVideo {
+                    src = (try? await item.loadTransferable(type: PickedMovie.self))?.url
+                } else if let data = try? await item.loadTransferable(type: Data.self) {
+                    let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
+                    let f = FileManager.default.temporaryDirectory.appendingPathComponent("doc-\(UUID().uuidString).\(ext)")
+                    if (try? data.write(to: f)) != nil { src = f }
+                }
+                await MainActor.run {
+                    guard let src else { mediaError = "Couldn't read that item"; return }
+                    let stamp = DateFormatter()
+                    stamp.dateFormat = "yyyy-MM-dd HH.mm.ss"
+                    let name = "\(isVideo ? "Video" : "Photo") \(stamp.string(from: Date())).\(src.pathExtension)"
+                    sendFile(src, name: name, mime: fileMime(src))
+                }
+            }
+        }
+        .fullScreenCover(isPresented: $scanning) {
+            DocScanner { url in
+                scanning = false
+                if let url { sendFile(url, name: url.lastPathComponent, mime: "application/pdf") }
+            }
+            .ignoresSafeArea()
         }
         // The folder covers the chat; the chat (and its poll) stays alive underneath.
         .fullScreenCover(isPresented: $showFiles) {
@@ -2784,10 +2866,11 @@ struct ConversationView: View {
                         }
                 }
                 .accessibilityLabel("Timed message")
-                // PhotosPicker needs no photo-library permission for the items the user picks.
-                PhotosPicker(selection: $pickedItem, matching: .any(of: [.images, .videos])) {
-                    Image(systemName: "photo.on.rectangle").font(.system(size: 20)).foregroundColor(.dvSub)
+                // + opens everything that can be attached (Attach.swift), as on Android.
+                Button(action: { showAttach = true }) {
+                    Image(systemName: "plus").font(.system(size: 23)).foregroundColor(.dvSub)
                 }
+                .accessibilityLabel("Attach")
                 // In-app camera: tap for a photo; record a video and it uploads while you film.
                 Button(action: { discardRecording = false; showRecorder = true }) {
                     Image(systemName: "camera.fill").font(.system(size: 20)).foregroundColor(.dvSub)
@@ -2990,7 +3073,10 @@ struct ConversationView: View {
                         try? FileManager.default.removeItem(atPath: got.0)
                         continue
                     }
-                    let label = rt.text.isEmpty ? (got.1.hasPrefix("video") ? "Video" : "Photo") : rt.text
+                    // A document shows its sender's file name (packed in front of its caption).
+                    let asFile = got.3 == "file" || isFileMime(got.1)
+                    let label = asFile ? splitFileCaption(rt.text).0
+                        : (rt.text.isEmpty ? (got.1.hasPrefix("video") ? "Video" : "Photo") : rt.text)
                     // carry the destroy deadline across: the recipient's copy must burn too,
                     // otherwise "self-destruct" only ever removed the sender's side.
                     let dz = ((item["bundle"] as? [String: Any])?["destroy_at"] as? NSNumber)?.int64Value ?? 0
@@ -3001,7 +3087,7 @@ struct ConversationView: View {
                     // persist once …
                     if Store.addInbox(myTag, sealId, keptText(label, rt.burnAfter, dz), rt.key) {
                         Store.addThreadMsg(rt.key, sealId, label, true, media: got.0, mime: got.1, destroyAt: dz,
-                                           from: rt.from, fromName: rt.fromName, burnAfter: rt.burnAfter)
+                                           from: rt.from, fromName: rt.fromName, burnAfter: rt.burnAfter, asFile: asFile)
                     }
                     acknowledge(sealId, from: sender, group: rt.group)
                     // … and append independently of that dedup, or a photo the chat-list poll
@@ -3009,7 +3095,7 @@ struct ConversationView: View {
                     if rt.key == chat.identityPub, !messages.contains(where: { $0.sealId == sealId }) {
                         if let g = rt.group { group = g }
                         messages.append(Msg(text: label, incoming: true, time: nowTime(),
-                                            kind: .image, state: .opened, destroyAt: dz,
+                                            kind: asFile ? .file : .image, state: .opened, destroyAt: dz,
                                             mediaPath: got.0, mediaMime: got.1, sealId: sealId,
                                             justRevealed: cameOutOfLock,
                                             from: rt.group != nil ? rt.fromName : "", burnAfter: rt.burnAfter))
@@ -3111,16 +3197,23 @@ struct ConversationView: View {
         let pre = PreSend(peerDevicePub: chat.devicePub, myIdentitySeed: myIdentitySeed)
         pendingPre = pre
         let isVideo = mime.hasPrefix("video")
+        let full = fullSize
         Task {
             await pre.start()
             // the composer still shows `url`, so a staged photo keeps its source file
-            if isVideo { VideoShrinker.feed(url, pre, original: false) } else { await feedPhoto(url, mime, pre, keepSource: true) }
+            if isVideo { VideoShrinker.feed(url, pre, original: full) } else { await feedPhoto(url, mime, pre, keepSource: true, full: full) }
         }
     }
 
     /// Resize a photo and hand it to `pre`. What is attached is what gets sealed, previewed and
     /// kept, so both ends hold the same picture.
-    private func feedPhoto(_ src: URL, _ mime: String, _ pre: PreSend, keepSource: Bool) async {
+    private func feedPhoto(_ src: URL, _ mime: String, _ pre: PreSend, keepSource: Bool, full: Bool = false) async {
+        // "Send photos at full size": no resize; only made into a JPEG if it isn't one.
+        if full {
+            await pre.attach(jpegFile(src), mime: "image/jpeg")
+            await pre.sourceReady()
+            return
+        }
         if let shrunk = compressForSend(src, isVideo: false) {
             if !keepSource { try? FileManager.default.removeItem(at: src) }
             await pre.attach(shrunk, mime: "image/jpeg") // a re-encoded photo ships as JPEG
@@ -3171,7 +3264,7 @@ struct ConversationView: View {
         let label = caption.isEmpty ? (isVideo ? "Video" : "Photo") : caption
         if isGroup {
             if let s = staged { Task { await s.cancel() } }
-            groupShip(src, mime, caption, label: label, isVideo: isVideo)
+            groupShip(src, mime, caption, label: label, kind: isVideo ? "video" : "image")
             return
         }
         let fast = fastMode
@@ -3184,6 +3277,7 @@ struct ConversationView: View {
         // Self-destruct after opening travels sealed in front of the caption (TimedMessage.swift).
         let sealCaption = BurnMark.wrap(burn, caption)
         let peer = chat.devicePub, seed = myIdentitySeed
+        let full = fullSize
         let first: PreSend
         if let s = staged {
             first = s
@@ -3192,9 +3286,9 @@ struct ConversationView: View {
             Task {
                 await first.start()
                 if isVideo {
-                    VideoShrinker.feed(src, first, original: false)
+                    VideoShrinker.feed(src, first, original: full)
                 } else {
-                    await feedPhoto(src, mime, first, keepSource: false)
+                    await feedPhoto(src, mime, first, keepSource: false, full: full)
                 }
             }
         }
@@ -3202,7 +3296,7 @@ struct ConversationView: View {
             var item = first
             var result: (path: String, sealId: String, mime: String)?
             for _ in 0..<2 {
-                result = await shipStreamed(item, isVideo: isVideo, caption: sealCaption, fast: fast, rv: rv, dz: 0)
+                result = await shipStreamed(item, kind: isVideo ? "video" : "image", caption: sealCaption, fast: fast, rv: rv, dz: 0)
                 if result != nil { break }
                 // Shrinking failed: send the untouched original instead (it is still on disk).
                 guard isVideo, await item.failure == "shrink", FileManager.default.fileExists(atPath: src.path) else { break }
@@ -3239,16 +3333,19 @@ struct ConversationView: View {
 
     /// A photo or video to everyone in the group. The first member's send is fed by the photo
     /// resizer or the video shrinker; every other member's send then takes the finished file.
-    private func groupShip(_ src: URL, _ mime: String, _ caption: String, label: String, isVideo: Bool) {
+    /// A photo, video ("image" / "video") or document ("file") to everyone in the group.
+    private func groupShip(_ src: URL, _ mime: String, _ caption: String, label: String, kind: String) {
+        let isVideo = kind == "video", asFile = kind == "file"
         guard let g = group, !g.gone else { mediaError = "You're no longer in this group"; return }
         let to = groupRecipients(g, myIdentityPub)
         guard let first = to.first else { mediaError = "No one else is in this group yet"; return }
         let fast = fastMode
         let rv = timed.revealAt(Int64(Date().timeIntervalSince1970)), burn = timed.burn
-        messages.append(Msg(text: label, incoming: false, time: nowTime(), kind: .image,
+        messages.append(Msg(text: label, incoming: false, time: nowTime(), kind: asFile ? .file : .image,
                             state: .sealing, mode: fast ? "FAST" : "STRICT", revealAt: rv, burnAfter: burn))
         let idx = messages.count - 1
         timed = timed.cleared(); timerOpen = false
+        let full = fullSize
         let sealCaption = BurnMark.wrap(burn, caption) // inside the group envelope, in front of the caption
         let seed = myIdentitySeed, card = myCard, me = myIdentityPub
         let keys = Dictionary(to.map { ($0.identityPub, keyFor($0)) }, uniquingKeysWith: { a, _ in a })
@@ -3256,13 +3353,20 @@ struct ConversationView: View {
         Task {
             var pre = PreSend(peerDevicePub: firstKey, myIdentitySeed: seed)
             await pre.start()
-            if isVideo { VideoShrinker.feed(src, pre, original: false) } else { await feedPhoto(src, mime, pre, keepSource: true) }
+            if isVideo {
+                VideoShrinker.feed(src, pre, original: full)
+            } else if asFile {
+                await pre.attach(src, mime: mime) // a document goes as it is
+                await pre.sourceReady()
+            } else {
+                await feedPhoto(src, mime, pre, keepSource: true, full: full)
+            }
             var sent: (URL?, [String], String) = (nil, [], "")
             for _ in 0..<2 {
                 let slot: Int64 = rv > 0 ? await finalizedSlot() : 0 // only needed for a reveal floor
                 sent = await groupSendMedia(g, me: me, seed: seed, card: card, first: first, primary: pre,
-                                            kind: isVideo ? "video" : "image", caption: sealCaption,
-                                            makePreview: { buildPreview($0, isVideo: isVideo) },
+                                            kind: kind, caption: sealCaption,
+                                            makePreview: { asFile ? nil : buildPreview($0, isVideo: isVideo) },
                                             fast: fast, revealAt: rv, destroyAt: 0, slot: slot,
                                             keyFor: { keys[$0.identityPub] ?? $0.devicePub })
                 // Shrinking failed: send the untouched original instead (it is still on disk).
@@ -3276,7 +3380,8 @@ struct ConversationView: View {
             // keep OUR readable copy so the sent bubble can open it
             var mine = ""
             if let file, let sid = ids.first {
-                let dest = mediaDir.appendingPathComponent("sent-\(sid).\(isVideo ? "mp4" : "jpg")")
+                let dest = mediaDir.appendingPathComponent(
+                    asFile ? "sent-\(sid)-\(safeFileName(label))" : "sent-\(sid).\(isVideo ? "mp4" : "jpg")")
                 try? FileManager.default.removeItem(at: dest)
                 if (try? FileManager.default.copyItem(at: file, to: dest)) != nil { mine = dest.path }
             }
@@ -3295,26 +3400,83 @@ struct ConversationView: View {
                 messages[idx].mediaPath = mine
                 messages[idx].mediaMime = m
                 messages[idx].sealId = sid
-                Store.addThreadMsg(chat.identityPub, sid, label, false, media: mine, mime: m, burnAfter: burn)
+                Store.addThreadMsg(chat.identityPub, sid, label, false, media: mine, mime: m, burnAfter: burn, asFile: asFile)
                 if ids.count < to.count { mediaError = "\(label) went to \(ids.count) of \(to.count) people" }
             }
         }
     }
 
     /// Seal one `PreSend` (waiting for its file and its pieces), ship it, and keep our copy.
-    private func shipStreamed(_ pre: PreSend, isVideo: Bool, caption: String, fast: Bool, rv: Int64, dz: Int64) async
+    /// `kind`: "image", "video" or "file" (a document, kept under its `name`).
+    private func shipStreamed(_ pre: PreSend, kind: String, caption: String, fast: Bool, rv: Int64, dz: Int64,
+                              name: String = "") async
         -> (path: String, sealId: String, mime: String)? {
         guard let src = await pre.awaitSource() else { return nil }
         let slot: Int64 = rv > 0 ? await finalizedSlot() : 0 // only needed for a reveal floor
-        let preview = buildPreview(src, isVideo: isVideo)
-        let sealed = await pre.finish(myCard: myCard, kind: isVideo ? "video" : "image", caption: caption,
+        let isVideo = kind == "video"
+        let preview = kind == "file" ? nil : buildPreview(src, isVideo: isVideo) // a document is no picture
+        let sealed = await pre.finish(myCard: myCard, kind: kind, caption: caption,
                                       previewPath: preview?.path ?? "", fast: fast, revealAt: rv, destroyAt: dz, slot: slot)
         if let p = preview { try? FileManager.default.removeItem(at: p) }
         guard let sealed, let sid = sealed["seal_id"] as? String else { return nil }
-        let mine = mediaDir.appendingPathComponent("sent-\(sid).\(isVideo ? "mp4" : "jpg")")
+        let mine = mediaDir.appendingPathComponent(
+            kind == "file" ? "sent-\(sid)-\(safeFileName(name))" : "sent-\(sid).\(isVideo ? "mp4" : "jpg")")
         let kept = await pre.keepSource(as: mine)
         let m = await pre.mime
         return (kept ? mine.path : "", sid, m)
+    }
+
+    /// Present something once the sheet that asked for it has gone: two can't be up at once.
+    private func afterSheet(_ f: @escaping () -> Void) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: f)
+    }
+
+    /// Seal and send a document byte for byte, no resize, no re-encode (Android: sendFile). It goes
+    /// out at once; its name travels packed in front of its caption (fileCaption, Attach.swift).
+    private func sendFile(_ src: URL, name: String, mime: String) {
+        guard real else { mediaError = "Add this person as a contact first"; return }
+        let size = ((try? FileManager.default.attributesOfItem(atPath: src.path))?[.size] as? NSNumber)?.int64Value ?? 0
+        guard size <= MAX_STREAM_BYTES else {
+            mediaError = "\(name) is over the \(MAX_STREAM_BYTES / (1024 * 1024)) MB limit for one item"
+            return
+        }
+        if isGroup {
+            groupShip(src, mime, fileCaption(name, ""), label: name, kind: "file")
+            return
+        }
+        let fast = fastMode
+        let rv = timed.revealAt(Int64(Date().timeIntervalSince1970)), burn = timed.burn
+        messages.append(Msg(text: name, incoming: false, time: nowTime(), kind: .file,
+                            state: .sealing, read: false, mode: fast ? "FAST" : "STRICT",
+                            revealAt: rv, burnAfter: burn))
+        let idx = messages.count - 1
+        timed = timed.cleared(); timerOpen = false
+        let sealCaption = BurnMark.wrap(burn, fileCaption(name, ""))
+        let pre = PreSend(peerDevicePub: chat.devicePub, myIdentitySeed: myIdentitySeed)
+        Task {
+            await pre.start()
+            await pre.attach(src, mime: mime)
+            await pre.sourceReady()
+            let result = await shipStreamed(pre, kind: "file", caption: sealCaption, fast: fast, rv: rv, dz: 0, name: name)
+            let why = await pre.failure
+            try? FileManager.default.removeItem(at: src)
+            await MainActor.run {
+                guard idx < messages.count else { return }
+                guard let r = result else {
+                    messages.remove(at: idx)
+                    mediaError = why == "too_big" ? "\(name) is over the 512 MB limit for one item"
+                        : "Couldn't send \(name) — check the server"
+                    return
+                }
+                messages[idx].state = .opened
+                messages[idx].sealedFor = chat.name
+                messages[idx].mediaPath = r.path
+                messages[idx].mediaMime = r.mime
+                messages[idx].sealId = r.sealId
+                Store.addThreadMsg(chat.identityPub, r.sealId, name, false, media: r.path, mime: r.mime,
+                                   burnAfter: burn, asFile: true)
+            }
+        }
     }
 
     /// One sealed copy of `text` for each member, each chain-anchored on its own.
@@ -3669,6 +3831,7 @@ private struct Bubble: View {
             case .image: imageContent
             case .voice: voiceContent
             case .text: textContent
+            case .file: fileContent
             }
         }
     }
@@ -3681,6 +3844,32 @@ private struct Bubble: View {
         // got the same slab as a paragraph.
         (Text(m.text).font(.system(size: 15)).foregroundColor(.dvInk) + Text("  ") + metaText)
             .fixedSize(horizontal: false, vertical: true)
+    }
+
+    /// A document: its icon, name and size. Tap to open it in another app, save it or send it on.
+    private var fileContent: some View {
+        VStack(alignment: .trailing, spacing: 4) {
+            if m.mediaPath.isEmpty {
+                fileCard
+            } else {
+                ShareLink(item: URL(fileURLWithPath: m.mediaPath)) { fileCard }.buttonStyle(.plain)
+            }
+            metaText
+        }
+    }
+
+    private var fileCard: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "doc.fill").font(.system(size: 19)).foregroundColor(.dvBlue)
+                .frame(width: 38, height: 38)
+                .background(RoundedRectangle(cornerRadius: 10).fill(Color(hex: 0xE3E9EF)))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(m.text).font(.system(size: 14)).foregroundColor(.dvInk).lineLimit(2)
+                let size = sizeLabel(((try? FileManager.default.attributesOfItem(atPath: m.mediaPath))?[.size] as? NSNumber)?.int64Value ?? 0)
+                if !size.isEmpty { Text(size).font(.system(size: 11)).foregroundColor(.dvSub) }
+            }
+        }
+        .frame(maxWidth: 240, alignment: .leading)
     }
 
     private var sealing: some View {
