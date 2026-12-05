@@ -2717,7 +2717,7 @@ struct ConversationView: View {
                 VStack(spacing: 0) {
                     TimedPanel(state: $timed, who: isGroup ? nil : chat.name, now: nowSecs,
                                onClose: { withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) { timerOpen = false } })
-                    Rectangle().fill(Color.dvHair).frame(height: 1).padding(.top, 8)
+                    Color.clear.frame(height: 4)
                 }
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }

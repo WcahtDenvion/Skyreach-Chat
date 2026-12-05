@@ -4507,7 +4507,7 @@ private fun Composer(
     ) {
         Column {
             timerPanel()
-            Box(Modifier.fillMaxWidth().padding(top = 8.dp).height(1.dp).background(Hair))
+            Spacer(Modifier.height(4.dp))
         }
     }
     // A staged photo/video slides up into the composer and waits there. Whatever is typed
