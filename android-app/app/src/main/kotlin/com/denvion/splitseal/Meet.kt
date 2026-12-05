@@ -1,0 +1,944 @@
+package com.denvion.splitseal
+
+import android.content.Context
+import android.media.AudioManager
+import android.os.SystemClock
+import android.util.Base64
+import android.util.Log
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
+import org.json.JSONObject
+import org.webrtc.Camera2Enumerator
+import org.webrtc.CameraVideoCapturer
+import org.webrtc.DataChannel
+import org.webrtc.DefaultVideoDecoderFactory
+import org.webrtc.DefaultVideoEncoderFactory
+import org.webrtc.EglBase
+import org.webrtc.FrameCryptor
+import org.webrtc.FrameCryptorAlgorithm
+import org.webrtc.FrameCryptorFactory
+import org.webrtc.FrameCryptorKeyDerivationAlgorithm
+import org.webrtc.FrameCryptorKeyProvider
+import org.webrtc.IceCandidate
+import org.webrtc.MediaConstraints
+import org.webrtc.MediaStream
+import org.webrtc.PeerConnection
+import org.webrtc.PeerConnectionFactory
+import org.webrtc.RtpReceiver
+import org.webrtc.RtpSender
+import org.webrtc.RtpTransceiver
+import org.webrtc.SdpObserver
+import org.webrtc.SessionDescription
+import org.webrtc.SurfaceTextureHelper
+import org.webrtc.VideoSource
+import org.webrtc.VideoTrack
+import org.webrtc.AudioSource
+import org.webrtc.AudioTrack
+import org.webrtc.audio.JavaAudioDeviceModule
+import java.nio.ByteBuffer
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
+
+// ───────────────────────────── Denvion Meet ──────────────────────────────────────
+//
+// Meetings: everyone talks and shows video at once, like a Teams call (a live is one person
+// showing, the rest watching: Live.kt).
+//
+//   camera + mic ──▶ WebRTC (UDP, real time) ──▶ meeting node (meet-node, our own Rust SFU)
+//   ──▶ everyone else in the same meeting, and nowhere else.
+//
+// * Every audio and video frame is encrypted on the phone (FrameCryptor, AES-GCM) with the
+//   meeting key before it leaves; the node forwards frames it cannot open. Meeting chat is
+//   encrypted with the same key (AES-GCM, below) and relayed unopened.
+// * The room id and key travel only in sealed, signed invites: the same invite as a live
+//   (seal-ffi live.rs live_invite) under the mailbox key "meet", meta kind "meet". Old apps
+//   don't know "meet" and skip it.
+// * To get in, a phone shows the node a pass signed with its identity (seal-core meet.rs), so
+//   the names on the tiles are real Denvion identities. The room id is H(host || nonce) and only
+//   the host's phone knows the nonce: the host's pass proves they made the room, which lets them
+//   remove people, ask everyone to mute and end the meeting for all. Nothing for that is stored
+//   on the node.
+// * The node adds, over one data channel (meet-node protocol.rs): the roster (verified ids,
+//   mic / camera / hand), who is speaking (from the audio level in each packet's header, which
+//   stays readable), reactions, chat, and the host's controls.
+//
+// One media thing at a time on a phone: a meeting, my live, or a live I watch.
+
+private const val TAG = "Meet"
+
+/** At most this many people in one meeting (meet-node MEET_MAX_ROOM). */
+internal const val MEET_MAX_PEOPLE = 12
+
+/** An invite older than this is not offered: the meeting is long over. */
+private const val MEET_INVITE_MAX_AGE_S = 8 * 3600L
+
+/** A new invite shows as a card ("Maya invited you", Join / Not now) for this long; after that only in the row. */
+private const val MEET_RING_S = 120L
+
+/** Longest chat message (meet-node takes 12,000 characters of ciphertext). */
+internal const val MEET_CHAT_MAX = 2000
+
+/** The salt the frame key is derived with (HKDF in libwebrtc's FrameCryptor). Same on iOS. */
+private val FRAME_SALT = "DSCP-2/meet-frames".toByteArray(Charsets.UTF_8)
+
+/** Frames starting with these bytes pass unencrypted: none of ours do (never sent). */
+private val FRAME_MAGIC = "DSCP-2/meet-none".toByteArray(Charsets.UTF_8)
+
+/** Meeting nodes. RPC2 (London) only so far (owner OK 2026-12-05); more regions, linked, later. */
+internal object MeetNodes {
+    val urls: List<String> = listOf("http://51.89.43.171:7880")
+}
+
+private fun unhex(s: String): ByteArray {
+    val t = s.trim()
+    require(t.length % 2 == 0) { "odd hex" }
+    return ByteArray(t.length / 2) { i -> t.substring(2 * i, 2 * i + 2).toInt(16).toByte() }
+}
+
+private fun randomHex(n: Int): String {
+    val b = ByteArray(n)
+    SecureRandom().nextBytes(b)
+    return b.joinToString("") { "%02x".format(it) }
+}
+
+/** POST JSON: (http code, the JSON answer if there was one). -1 when the node can't be reached. */
+private fun postJson(url: String, body: String, readTimeoutMs: Int = 8000): Pair<Int, JSONObject?> = try {
+    val bytes = body.toByteArray(Charsets.UTF_8)
+    val conn = (java.net.URL(url).openConnection() as java.net.HttpURLConnection).apply {
+        requestMethod = "POST"; doOutput = true
+        connectTimeout = 4000; readTimeout = readTimeoutMs
+        setRequestProperty("Content-Type", "application/json")
+        setFixedLengthStreamingMode(bytes.size)
+    }
+    conn.outputStream.use { it.write(bytes) }
+    val code = conn.responseCode
+    val text = runCatching { (if (code < 400) conn.inputStream else conn.errorStream)?.use { it.bufferedReader().readText() } }.getOrNull()
+    code to text?.let { runCatching { JSONObject(it) }.getOrNull() }
+} catch (_: Exception) {
+    -1 to null
+}
+
+// ───────────────────────────── invites ─────────────────────────────────────────
+
+/** A meeting a contact invited me to. */
+internal class MeetInvite(
+    val room: String,
+    val key: String,
+    val from: String,
+    val fromName: String,
+    val title: String,
+    /** When the meeting started (the inviter's clock, seconds). */
+    val started: Long,
+    /** When this invite was made (seconds): someone can be invited into a meeting that is already on. */
+    val invitedAt: Long,
+) {
+    @Volatile var ended = false
+    /** "Not now", or I joined it: no card again for this invite (it stays in the row to join). */
+    @Volatile var dismissed = false
+
+    val fresh: Boolean
+        get() = !ended && System.currentTimeMillis() / 1000 - invitedAt < MEET_INVITE_MAX_AGE_S
+
+    val ringing: Boolean
+        get() = fresh && !dismissed && System.currentTimeMillis() / 1000 - invitedAt < MEET_RING_S
+}
+
+/** One version of the invites, equal only to itself (invites change in place: see Live.kt LivesVersion). */
+private class MeetsVersion(m: Map<String, MeetInvite>) : Map<String, MeetInvite> by m {
+    override fun equals(other: Any?) = this === other
+    override fun hashCode() = System.identityHashCode(this)
+}
+
+internal object MeetInvites {
+    /** room -> the newest invite to it. Set only through [publish]. */
+    val active = MutableStateFlow<Map<String, MeetInvite>>(MeetsVersion(emptyMap()))
+    private val handled: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    /** Meetings whose end notice I've had: a late invite to one doesn't bring it back. */
+    private val endedRooms: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    private fun publish(change: (Map<String, MeetInvite>) -> Map<String, MeetInvite>) {
+        active.update { MeetsVersion(change(it)) }
+    }
+
+    /** A mailbox item with a "meet" invite or end notice. Only contacts' invites count. */
+    fun consider(item: JSONObject) {
+        val id = item.optString("seal_id")
+        if (id.isEmpty() || id in handled || LiveMe.deviceSeed.isBlank()) return
+        val m = item.optJSONObject("meet") ?: return
+        val a = runCatching { JSONObject(SealCore.liveAccept(LiveMe.deviceSeed, m.toString())) }.getOrNull() ?: return
+        if (!a.optBoolean("ok")) {
+            handled.add(id)
+            Log.w(TAG, "invite refused: ${a.optString("reason")}")
+            return
+        }
+        val meta = runCatching { JSONObject(a.optString("meta")) }.getOrDefault(JSONObject())
+        if (meta.optString("kind") != "meet") {
+            handled.add(id)
+            return
+        }
+        val from = a.optString("from")
+        // Not (yet) a contact: look again next time; the contact list may still be loading.
+        val friend = LiveMe.friends.firstOrNull { it.identityPub == from } ?: return
+        handled.add(id)
+        val room = a.optString("stream")
+        val ts = a.optLong("ts")
+        if (System.currentTimeMillis() / 1000 - ts > MEET_INVITE_MAX_AGE_S) return
+        if (meta.optBoolean("ended")) {
+            endedRooms.add(room)
+            active.value[room]?.ended = true
+            publish { it - room }
+            Log.i(TAG, "${friend.name}'s meeting ${room.take(10)} ended")
+            return
+        }
+        val key = a.optString("key")
+        if (key.isEmpty() || room in endedRooms) return
+        val inv = MeetInvite(
+            room, key, from, friend.name, meta.optString("title"),
+            started = meta.optLong("started", ts), invitedAt = ts,
+        )
+        Log.i(TAG, "invite from ${friend.name} to meeting ${room.take(10)}")
+        publish { it + (room to inv) }
+    }
+
+    fun dismiss(inv: MeetInvite) {
+        inv.dismissed = true
+        publish { it }
+    }
+
+    /** Meetings I can join now, newest invite first. */
+    fun joinable(all: Map<String, MeetInvite> = active.value): List<MeetInvite> =
+        all.values.filter { it.fresh }.sortedByDescending { it.invitedAt }
+
+    /** New invites to show as a card. */
+    fun ringing(all: Map<String, MeetInvite> = active.value): List<MeetInvite> =
+        all.values.filter { it.ringing }.sortedByDescending { it.invitedAt }
+}
+
+/** Signed invites (with the meeting key) or end notices (empty key) to these friends. */
+private fun sendMeetInvites(friends: List<LiveFriend>, room: String, key: String, meta: String) {
+    if (friends.isEmpty()) return
+    val relays = Pieces.relays()
+    for (f in friends) {
+        val inv = runCatching { JSONObject(SealCore.liveInvite(LiveMe.identitySeed, room, 0, key, f.devicePub, meta)) }.getOrNull()
+        if (inv == null || !inv.optBoolean("ok")) {
+            Log.w(TAG, "no invite for ${f.name}: ${inv?.optString("reason")}")
+            continue
+        }
+        val tag = inv.getString("mailbox_tag")
+        val item = JSONObject()
+            .put("seal_id", "meet-${room.take(16)}-${randomHex(6)}")
+            .put("meet", inv.getJSONObject("live"))
+            .toString()
+        // Every relay: the nearest copies to the others, but a meeting invite must not wait.
+        for (r in relays) httpPost("$r/inbox/$tag", item)
+    }
+}
+
+// ───────────────────────────── the meeting ─────────────────────────────────────
+
+internal sealed class MeetStatus {
+    object Connecting : MeetStatus()
+    object InMeeting : MeetStatus()
+    object Reconnecting : MeetStatus()
+    /** Over for me. `reason` null: I left. */
+    class Ended(val reason: String?) : MeetStatus()
+}
+
+/** One person in the meeting, as the node's roster says (ids are verified from their pass). */
+internal data class MeetPerson(
+    val id: String,
+    val name: String,
+    val host: Boolean,
+    val mic: Boolean,
+    val cam: Boolean,
+    val hand: Boolean,
+    val me: Boolean,
+)
+
+internal data class MeetChat(val n: Long, val from: String, val name: String, val text: String, val mine: Boolean, val at: Long)
+
+internal data class MeetReaction(val emoji: String, val at: Long)
+
+/** WebRTC set up once per app run. */
+internal object MeetRtc {
+    @Volatile private var initialized = false
+    /** The GL context every renderer and the camera share. Lives as long as the app. */
+    val egl: EglBase by lazy { EglBase.create() }
+
+    fun init(ctx: Context) = synchronized(this) {
+        if (initialized) return@synchronized
+        PeerConnectionFactory.initialize(
+            PeerConnectionFactory.InitializationOptions.builder(ctx.applicationContext).createInitializationOptions()
+        )
+        initialized = true
+    }
+}
+
+/** The meeting on this phone (mine or one I joined), or null. */
+internal object MeetHost {
+    val current = MutableStateFlow<MeetSession?>(null)
+
+    /** Start a meeting I host, and invite these friends. Null while a live is on (one at a time). */
+    fun start(ctx: Context, invitees: List<LiveFriend>, title: String): MeetSession? {
+        if (LiveHost.current.value != null || current.value != null) return null
+        val m = JSONObject(SealCore.meetNew(LiveMe.identitySeed))
+        if (!m.optBoolean("ok")) {
+            Log.w(TAG, "no meeting: ${m.optString("reason")}")
+            return null
+        }
+        val s = MeetSession(ctx, m.getString("room"), m.getString("key"), m.getString("nonce"), title, LiveMe.name)
+        current.value = s
+        Thread({ s.invite(invitees) }, "meet-invite").start()
+        return s
+    }
+
+    /** Join a meeting I was invited to. Null while a live is on. */
+    fun join(ctx: Context, inv: MeetInvite): MeetSession? {
+        current.value?.let { if (it.room == inv.room) return it }
+        if (LiveHost.current.value != null || current.value != null) return null
+        inv.dismissed = true
+        MeetInvites.dismiss(inv)
+        val s = MeetSession(ctx, inv.room, inv.key, "", inv.title, inv.fromName)
+        current.value = s
+        return s
+    }
+
+    /** The meeting's screen is done with it (after it ended). */
+    fun close(s: MeetSession) {
+        current.compareAndSet(s, null)
+    }
+}
+
+/**
+ * One meeting on this phone. Created by [MeetHost]; [begin] (from the meeting's screen, once the
+ * camera and microphone have been allowed) starts the media and joins the node.
+ */
+internal class MeetSession(
+    ctx: Context,
+    val room: String,
+    private val key: String,
+    /** "" unless I host it: proves to the node that I made the room. Only in this phone's memory. */
+    private val nonce: String,
+    val title: String,
+    /** Who started it (shown while connecting). */
+    val hostName: String,
+) {
+    private val app: Context = ctx.applicationContext
+    val isHost: Boolean get() = nonce.isNotEmpty()
+    val startedAt: Long = System.currentTimeMillis()
+
+    val status = MutableStateFlow<MeetStatus>(MeetStatus.Connecting)
+    val people = MutableStateFlow<List<MeetPerson>>(emptyList())
+    /** Whoever spoke last (id), for the highlighted tile. */
+    val speaker = MutableStateFlow<String?>(null)
+    /** id -> their video, while they send it. */
+    val videos = MutableStateFlow<Map<String, VideoTrack>>(emptyMap())
+    val mic = MutableStateFlow(true)
+    val cam = MutableStateFlow(true)
+    val hand = MutableStateFlow(false)
+    val chat = MutableStateFlow<List<MeetChat>>(emptyList())
+    val unread = MutableStateFlow(0)
+    /** id -> their latest reaction (shown on their tile for a few seconds). */
+    val reactions = MutableStateFlow<Map<String, MeetReaction>>(emptyMap())
+    /** Something to tell me once ("Maya asked everyone to mute"); the screen clears it. */
+    val notice = MutableStateFlow<String?>(null)
+    /** My own camera, for my tile. */
+    val localVideo = MutableStateFlow<VideoTrack?>(null)
+    val frontCamera = MutableStateFlow(true)
+    /** Friends invited to this meeting from this phone (they get the end notice when I end it). */
+    private val invited: MutableSet<LiveFriend> = ConcurrentHashMap.newKeySet()
+
+    @Volatile var myId: String = LiveMe.identityPub
+        private set
+
+    private val worker = Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "meet") }
+    private val begun = AtomicBoolean(false)
+    private val over = AtomicBoolean(false)
+    /** Each connection attempt's number: callbacks from an older connection are ignored. */
+    private val generation = AtomicInteger(0)
+    private var attempts = 0
+    private var chatN = 0L
+
+    // media (touched on the worker thread; the WebRTC objects are thread safe for these calls)
+    private var factory: PeerConnectionFactory? = null
+    private var keyProvider: FrameCryptorKeyProvider? = null
+    private var audioSource: AudioSource? = null
+    private var audioTrack: AudioTrack? = null
+    private var videoSource: VideoSource? = null
+    private var videoTrack: VideoTrack? = null
+    private var capturer: CameraVideoCapturer? = null
+    private var textures: SurfaceTextureHelper? = null
+    @Volatile private var pc: PeerConnection? = null
+    @Volatile private var dc: DataChannel? = null
+    /** Frame cryptors by sender / receiver id. */
+    private val cryptors = ConcurrentHashMap<String, FrameCryptor>()
+    /** receiver id -> (whose, track id), to take their video off when the node stops it. */
+    private val receivers = ConcurrentHashMap<String, Pair<String, String>>()
+    private var audioModeBefore = AudioManager.MODE_NORMAL
+    private var speakerBefore = false
+
+    // ── starting ──
+
+    /** Start the camera and microphone (those allowed) and join. Once, however often the screen asks. */
+    fun begin(micOk: Boolean, camOk: Boolean) {
+        if (!begun.compareAndSet(false, true)) return
+        // The service that keeps the meeting going outside the app: now, while the app is on screen.
+        MeetService.start(app)
+        onWorker {
+            try {
+                setUpMedia(micOk, camOk)
+                connect()
+            } catch (e: Exception) {
+                Log.w(TAG, "meeting didn't start", e)
+                end("The meeting couldn't start: ${e.message ?: "unknown error"}")
+            }
+        }
+    }
+
+    private fun setUpMedia(micOk: Boolean, camOk: Boolean) {
+        MeetRtc.init(app)
+        val eglCtx = MeetRtc.egl.eglBaseContext
+        val adm = JavaAudioDeviceModule.builder(app)
+            .setUseHardwareAcousticEchoCanceler(true)
+            .setUseHardwareNoiseSuppressor(true)
+            .createAudioDeviceModule()
+        val f = PeerConnectionFactory.builder()
+            .setAudioDeviceModule(adm)
+            .setVideoEncoderFactory(DefaultVideoEncoderFactory(eglCtx, true, true))
+            .setVideoDecoderFactory(DefaultVideoDecoderFactory(eglCtx))
+            .createPeerConnectionFactory()
+        adm.release() // the factory holds its own reference
+        factory = f
+
+        keyProvider = FrameCryptorFactory.createFrameCryptorKeyProvider(
+            true, FRAME_SALT, 0, FRAME_MAGIC, -1, 16,
+            true, // never send a frame unencrypted, even before the cryptor is ready
+            FrameCryptorKeyDerivationAlgorithm.HKDF,
+        ).also { it.setSharedKey(0, unhex(key)) }
+
+        if (micOk) {
+            audioSource = f.createAudioSource(MediaConstraints())
+            audioTrack = f.createAudioTrack("mic", audioSource)
+        } else {
+            mic.value = false
+        }
+        if (camOk) startCamera(f) else cam.value = false
+        if (videoTrack == null) cam.value = false
+
+        // Call audio: the phone's voice path (echo cancelling), out of the loudspeaker as in a video call.
+        val am = app.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        audioModeBefore = am.mode
+        @Suppress("DEPRECATION")
+        speakerBefore = am.isSpeakerphoneOn
+        am.mode = AudioManager.MODE_IN_COMMUNICATION
+        @Suppress("DEPRECATION")
+        am.isSpeakerphoneOn = true
+    }
+
+    private fun startCamera(f: PeerConnectionFactory) {
+        val en = Camera2Enumerator(app)
+        val names = en.deviceNames
+        val name = names.firstOrNull { en.isFrontFacing(it) } ?: names.firstOrNull() ?: return
+        frontCamera.value = en.isFrontFacing(name)
+        val cap = en.createCapturer(name, null) ?: return
+        val helper = SurfaceTextureHelper.create("meet-camera", MeetRtc.egl.eglBaseContext)
+        val src = f.createVideoSource(false)
+        cap.initialize(helper, app, src.capturerObserver)
+        cap.startCapture(CAPTURE_W, CAPTURE_H, CAPTURE_FPS)
+        capturer = cap
+        textures = helper
+        videoSource = src
+        videoTrack = f.createVideoTrack("camera", src).also { localVideo.value = it }
+    }
+
+    // ── joining the node ──
+
+    private fun connect() {
+        if (over.get()) return
+        val f = factory ?: return
+        val gen = generation.incrementAndGet()
+        dropConnection()
+        val cfg = PeerConnection.RTCConfiguration(emptyList()).apply {
+            sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+            bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
+            rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
+            continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_ONCE
+        }
+        val gathered = CountDownLatch(1)
+        val p = f.createPeerConnection(cfg, PcEvents(gen, gathered)) ?: throw IllegalStateException("no peer connection")
+        pc = p
+        audioTrack?.let { t ->
+            val tr = p.addTransceiver(t, RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.SEND_ONLY, listOf(myId)))
+            encrypt(tr.sender)
+        }
+        videoTrack?.let { t ->
+            val tr = p.addTransceiver(t, RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.SEND_ONLY, listOf(myId)))
+            limitVideo(tr.sender)
+            encrypt(tr.sender)
+        }
+        val ch = p.createDataChannel("meet", DataChannel.Init().apply { ordered = true })
+        ch.registerObserver(ChannelEvents(gen, ch))
+        dc = ch
+
+        val offer = makeSdp(p, offer = true)
+        applySdp(p, local = true, d = offer)
+        // The node answers with its one public address; my candidates only help, so wait a moment for them.
+        gathered.await(700, TimeUnit.MILLISECONDS)
+        val sdp = p.localDescription ?: offer
+
+        val passJson = JSONObject(SealCore.meetPass(LiveMe.identitySeed, room, nonce, LiveMe.name))
+        if (!passJson.optBoolean("ok")) throw IllegalStateException(passJson.optString("reason", "no pass"))
+        val body = JSONObject()
+            .put("pass", passJson.getJSONObject("pass"))
+            .put("offer", JSONObject().put("type", "offer").put("sdp", sdp.description))
+            .toString()
+        var answer: JSONObject? = null
+        var refused: String? = null
+        for (node in MeetNodes.urls) {
+            val (code, resp) = postJson("$node/meet/join", body)
+            if (code == 200 && resp?.optBoolean("ok") == true) {
+                answer = resp.optJSONObject("answer")
+                resp.optString("identity").takeIf { it.length == 64 }?.let { myId = it }
+                break
+            }
+            // Refused for a reason that another try won't change: ended, removed, full, bad pass.
+            if (code in 400..499) refused = resp?.optString("error")?.ifBlank { null } ?: "the meeting refused to let you in ($code)"
+            Log.w(TAG, "join at $node: $code ${resp?.optString("error")}")
+        }
+        if (gen != generation.get() || over.get()) return
+        if (answer == null) {
+            if (refused != null) end(refused.replaceFirstChar { it.uppercase() }) else retry("no meeting node answered")
+            return
+        }
+        applySdp(p, local = false, d = SessionDescription(SessionDescription.Type.ANSWER, answer.getString("sdp")))
+        Log.i(TAG, "joined ${room.take(10)}${if (isHost) " (host)" else ""}")
+    }
+
+    /** Keep the video modest: up to 11 people each get every other person's picture. */
+    private fun limitVideo(sender: RtpSender) = runCatching {
+        val params = sender.parameters
+        for (e in params.encodings) {
+            e.maxBitrateBps = VIDEO_MAX_BPS
+            e.maxFramerate = CAPTURE_FPS
+        }
+        if (!sender.setParameters(params)) Log.w(TAG, "video limit not taken")
+    }.onFailure { Log.w(TAG, "video limit not set: ${it.message}") }
+
+    private fun encrypt(sender: RtpSender) {
+        val f = factory ?: return
+        val kp = keyProvider ?: return
+        val c = FrameCryptorFactory.createFrameCryptorForRtpSender(f, sender, myId, FrameCryptorAlgorithm.AES_GCM, kp)
+        c.setKeyIndex(0)
+        c.setEnabled(true)
+        c.setObserver { who, state -> if (state != FrameCryptor.FrameCryptionState.OK) Log.w(TAG, "my frames ($who): $state") }
+        cryptors[sender.id()]?.dispose()
+        cryptors[sender.id()] = c
+    }
+
+    private fun decrypt(receiver: RtpReceiver, who: String) {
+        val f = factory ?: return
+        val kp = keyProvider ?: return
+        val c = FrameCryptorFactory.createFrameCryptorForRtpReceiver(f, receiver, who, FrameCryptorAlgorithm.AES_GCM, kp)
+        c.setKeyIndex(0)
+        c.setEnabled(true)
+        c.setObserver { id, state ->
+            if (state != FrameCryptor.FrameCryptionState.OK) Log.w(TAG, "frames from ${id.take(10)}: $state")
+        }
+        cryptors[receiver.id()]?.dispose()
+        cryptors[receiver.id()] = c
+    }
+
+    private fun makeSdp(p: PeerConnection, offer: Boolean): SessionDescription {
+        val done = CountDownLatch(1)
+        var out: SessionDescription? = null
+        var err: String? = null
+        val obs = object : SdpObserver {
+            override fun onCreateSuccess(d: SessionDescription?) { out = d; done.countDown() }
+            override fun onCreateFailure(e: String?) { err = e; done.countDown() }
+            override fun onSetSuccess() {}
+            override fun onSetFailure(e: String?) {}
+        }
+        if (offer) p.createOffer(obs, MediaConstraints()) else p.createAnswer(obs, MediaConstraints())
+        if (!done.await(5, TimeUnit.SECONDS)) throw IllegalStateException("timed out making the ${if (offer) "offer" else "answer"}")
+        return out ?: throw IllegalStateException(err ?: "no session description")
+    }
+
+    private fun applySdp(p: PeerConnection, local: Boolean, d: SessionDescription) {
+        val done = CountDownLatch(1)
+        var err: String? = null
+        val obs = object : SdpObserver {
+            override fun onCreateSuccess(d: SessionDescription?) {}
+            override fun onCreateFailure(e: String?) {}
+            override fun onSetSuccess() { done.countDown() }
+            override fun onSetFailure(e: String?) { err = e ?: "failed"; done.countDown() }
+        }
+        if (local) p.setLocalDescription(obs, d) else p.setRemoteDescription(obs, d)
+        if (!done.await(5, TimeUnit.SECONDS)) throw IllegalStateException("timed out setting the session")
+        err?.let { throw IllegalStateException(it) }
+    }
+
+    /** Lost the node (or never reached it): try again, a little later each time. */
+    private fun retry(why: String) {
+        if (over.get()) return
+        attempts++
+        if (attempts > MAX_ATTEMPTS) {
+            end("Lost the connection to the meeting")
+            return
+        }
+        Log.i(TAG, "reconnecting ($why), try $attempts")
+        status.value = MeetStatus.Reconnecting
+        val gen = generation.get()
+        later(minOf(1000L * attempts, 8000L)) {
+            if (gen == generation.get()) runCatching { connect() }.onFailure { retry(it.message ?: "error") }
+        }
+    }
+
+    /** Run on the meeting's thread; nothing once the meeting has been closed down. */
+    private fun onWorker(block: () -> Unit) {
+        try {
+            worker.execute(Runnable { block() })
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+        }
+    }
+
+    private fun later(ms: Long, block: () -> Unit) {
+        try {
+            worker.schedule(Runnable { block() }, ms, TimeUnit.MILLISECONDS)
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+        }
+    }
+
+    private inner class PcEvents(private val gen: Int, private val gathered: CountDownLatch) : PeerConnection.Observer {
+        private fun mine() = gen == generation.get() && !over.get()
+        override fun onSignalingChange(s: PeerConnection.SignalingState?) {}
+        override fun onIceConnectionChange(s: PeerConnection.IceConnectionState?) {}
+        override fun onIceConnectionReceivingChange(receiving: Boolean) {}
+        override fun onIceGatheringChange(s: PeerConnection.IceGatheringState?) {
+            if (s == PeerConnection.IceGatheringState.COMPLETE) gathered.countDown()
+        }
+        override fun onIceCandidate(c: IceCandidate?) {}
+        override fun onIceCandidatesRemoved(c: Array<out IceCandidate>?) {}
+        override fun onAddStream(s: MediaStream?) {}
+        override fun onRemoveStream(s: MediaStream?) {}
+        override fun onDataChannel(d: DataChannel?) {}
+        override fun onRenegotiationNeeded() {} // the node offers every change; this phone only answers
+
+        override fun onConnectionChange(s: PeerConnection.PeerConnectionState?) {
+            if (!mine()) return
+            when (s) {
+                PeerConnection.PeerConnectionState.CONNECTED -> {
+                    attempts = 0
+                    if (status.value !is MeetStatus.Ended) status.value = MeetStatus.InMeeting
+                }
+                PeerConnection.PeerConnectionState.DISCONNECTED -> {
+                    // A blip (a lift, Wi-Fi to mobile) often comes back by itself: give it a few seconds.
+                    status.value = MeetStatus.Reconnecting
+                    later(4000) {
+                        if (mine() && pc?.connectionState() != PeerConnection.PeerConnectionState.CONNECTED) retry("disconnected")
+                    }
+                }
+                PeerConnection.PeerConnectionState.FAILED -> onWorker { if (mine()) retry("connection failed") }
+                else -> {}
+            }
+        }
+
+        override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out MediaStream>?) {
+            if (receiver == null || !mine()) return
+            // The node names each track's stream after its owner's identity.
+            val who = streams?.firstOrNull()?.id ?: return
+            decrypt(receiver, who)
+            val track = receiver.track()
+            if (track is VideoTrack) {
+                receivers[receiver.id()] = who to track.id()
+                videos.update { it + (who to track) }
+            }
+        }
+
+        override fun onRemoveTrack(receiver: RtpReceiver?) {
+            if (receiver == null || !mine()) return
+            cryptors.remove(receiver.id())?.dispose()
+            val (who, trackId) = receivers.remove(receiver.id()) ?: return
+            videos.update { m -> if (m[who]?.id() == trackId) m - who else m }
+        }
+    }
+
+    private inner class ChannelEvents(private val gen: Int, private val ch: DataChannel) : DataChannel.Observer {
+        override fun onBufferedAmountChange(previous: Long) {}
+        override fun onStateChange() {
+            if (gen == generation.get() && ch.state() == DataChannel.State.OPEN) onWorker { sendState() }
+        }
+        override fun onMessage(b: DataChannel.Buffer?) {
+            if (b == null || gen != generation.get()) return
+            val bytes = ByteArray(b.data.remaining())
+            b.data.get(bytes)
+            val text = String(bytes, Charsets.UTF_8)
+            onWorker { if (gen == generation.get()) handle(text) }
+        }
+    }
+
+    // ── the data channel ──
+
+    private fun send(v: JSONObject): Boolean {
+        val ch = dc ?: return false
+        if (ch.state() != DataChannel.State.OPEN) return false
+        return ch.send(DataChannel.Buffer(ByteBuffer.wrap(v.toString().toByteArray(Charsets.UTF_8)), false))
+    }
+
+    private fun sendState() {
+        send(JSONObject().put("t", "state").put("mic", mic.value).put("cam", cam.value).put("hand", hand.value))
+    }
+
+    /** A contact's name as I saved it; otherwise the name in their pass. */
+    fun nameOf(id: String, given: String = ""): String = when (id) {
+        myId -> "You"
+        else -> LiveMe.friends.firstOrNull { it.identityPub == id }?.name
+            ?: people.value.firstOrNull { it.id == id }?.name
+            ?: given.ifBlank { id.take(8) }
+    }
+
+    /** One message from the node on the data channel. */
+    private fun handle(text: String) {
+        val v = runCatching { JSONObject(text) }.getOrNull() ?: return
+        when (v.optString("type")) {
+            "offer" -> {
+                // Someone's camera or microphone came or went: the node offers the change, I answer.
+                val p = pc ?: return
+                runCatching {
+                    applySdp(p, local = false, d = SessionDescription(SessionDescription.Type.OFFER, v.getString("sdp")))
+                    val answer = makeSdp(p, offer = false)
+                    applySdp(p, local = true, d = answer)
+                    send(JSONObject().put("type", "answer").put("sdp", answer.description))
+                }.onFailure {
+                    Log.w(TAG, "renegotiation failed: ${it.message}")
+                    retry("renegotiation failed")
+                }
+                return
+            }
+        }
+        val from = v.optString("from")
+        when (v.optString("t")) {
+            "roster" -> {
+                v.optString("me").takeIf { it.length == 64 }?.let { myId = it }
+                val arr = v.optJSONArray("people") ?: return
+                val list = (0 until arr.length()).mapNotNull { i ->
+                    val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                    val id = o.optString("id")
+                    MeetPerson(
+                        id, LiveMe.friends.firstOrNull { it.identityPub == id }?.name ?: o.optString("name").ifBlank { id.take(8) },
+                        o.optBoolean("host"), o.optBoolean("mic", true), o.optBoolean("cam", true), o.optBoolean("hand"),
+                        me = id == myId,
+                    )
+                }
+                people.value = list
+                if (status.value !is MeetStatus.Ended) status.value = MeetStatus.InMeeting
+            }
+            "speaker" -> speaker.value = v.optString("id").takeIf { it.length == 64 }
+            "react" -> {
+                val e = v.optString("e")
+                if (from.isNotEmpty() && e.isNotEmpty() && e.length <= 32) {
+                    reactions.update { it + (from to MeetReaction(e, SystemClock.elapsedRealtime())) }
+                }
+            }
+            "chat" -> {
+                val words = open(v.optString("c")) ?: return
+                if (from.isEmpty()) return
+                chat.update { (it + MeetChat(++chatN, from, nameOf(from), words, false, System.currentTimeMillis())).takeLast(200) }
+                unread.update { it + 1 }
+            }
+            "please_mute" -> {
+                setMic(false)
+                notice.value = "${v.optString("by").ifBlank { "The host" }} asked everyone to mute"
+            }
+            "removed" -> end("${v.optString("by").ifBlank { "The host" }} removed you from the meeting")
+            "ended" -> end("${v.optString("by").ifBlank { "The host" }} ended the meeting")
+        }
+    }
+
+    // ── chat (encrypted with the meeting key; the node relays it unopened) ──
+
+    private val chatKey: SecretKeySpec by lazy {
+        val d = MessageDigest.getInstance("SHA-256")
+        d.update("DSCP-2/meet-chat".toByteArray(Charsets.UTF_8))
+        d.update(unhex(key))
+        SecretKeySpec(d.digest(), "AES")
+    }
+
+    private fun seal(text: String): String {
+        val n = ByteArray(12).also { SecureRandom().nextBytes(it) }
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.ENCRYPT_MODE, chatKey, GCMParameterSpec(128, n))
+        c.updateAAD(unhex(room))
+        val ct = c.doFinal(JSONObject().put("x", text).toString().toByteArray(Charsets.UTF_8))
+        return Base64.encodeToString(n + ct, Base64.NO_WRAP)
+    }
+
+    private fun open(sealed: String): String? = runCatching {
+        val b = Base64.decode(sealed, Base64.NO_WRAP)
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.DECRYPT_MODE, chatKey, GCMParameterSpec(128, b, 0, 12))
+        c.updateAAD(unhex(room))
+        JSONObject(String(c.doFinal(b, 12, b.size - 12), Charsets.UTF_8)).optString("x").take(MEET_CHAT_MAX)
+    }.getOrNull()?.takeIf { it.isNotBlank() }
+
+    // ── what I can do ──
+
+    fun setMic(on: Boolean) = onWorker {
+        val t = audioTrack
+        if (t == null) {
+            mic.value = false
+            return@onWorker
+        }
+        t.setEnabled(on)
+        mic.value = on
+        sendState()
+    }
+
+    fun setCam(on: Boolean) = onWorker {
+        val t = videoTrack ?: return@onWorker
+        val cap = capturer ?: return@onWorker
+        if (on == cam.value) return@onWorker
+        if (on) {
+            runCatching { cap.startCapture(CAPTURE_W, CAPTURE_H, CAPTURE_FPS) }
+            t.setEnabled(true)
+        } else {
+            t.setEnabled(false)
+            runCatching { cap.stopCapture() } // the camera light goes off too
+        }
+        cam.value = on
+        sendState()
+    }
+
+    fun flipCamera() {
+        val cap = capturer ?: return
+        cap.switchCamera(object : CameraVideoCapturer.CameraSwitchHandler {
+            override fun onCameraSwitchDone(front: Boolean) { frontCamera.value = front }
+            override fun onCameraSwitchError(e: String?) { Log.w(TAG, "camera switch: $e") }
+        })
+    }
+
+    fun setHand(up: Boolean) = onWorker {
+        hand.value = up
+        sendState()
+    }
+
+    fun react(emoji: String) = onWorker {
+        reactions.update { it + (myId to MeetReaction(emoji, SystemClock.elapsedRealtime())) }
+        send(JSONObject().put("t", "react").put("e", emoji))
+    }
+
+    /** Say something in the meeting chat. Null when it went, else why not. */
+    fun say(text: String): String? {
+        val t = text.trim().take(MEET_CHAT_MAX)
+        if (t.isEmpty()) return null
+        if (dc?.state() != DataChannel.State.OPEN) return "Not connected yet"
+        onWorker {
+            if (send(JSONObject().put("t", "chat").put("c", seal(t)))) {
+                chat.update { (it + MeetChat(++chatN, myId, "You", t, true, System.currentTimeMillis())).takeLast(200) }
+            } else {
+                notice.value = "Your message didn't go: not connected"
+            }
+        }
+        return null
+    }
+
+    fun chatSeen() {
+        unread.value = 0
+    }
+
+    /** Invite more people (anyone in the meeting may: they hold the key). */
+    fun invite(friends: List<LiveFriend>) {
+        val fresh = friends.filter { f -> invited.none { it.identityPub == f.identityPub } }
+        if (fresh.isEmpty()) return
+        invited.addAll(fresh)
+        sendMeetInvites(fresh, room, key, meta())
+        Log.i(TAG, "invited ${fresh.joinToString { it.name }} to ${room.take(10)}")
+    }
+
+    private fun meta(ended: Boolean = false): String =
+        JSONObject().put("kind", "meet").put("title", title).put("name", LiveMe.name.take(48))
+            .put("started", startedAt / 1000).apply { if (ended) put("ended", true) }.toString()
+
+    /** Host: out of this meeting, and they can't come back into it. */
+    fun remove(id: String) = onWorker { if (isHost) send(JSONObject().put("t", "remove").put("id", id)) }
+
+    /** Host: ask everyone else to mute. */
+    fun muteAll() = onWorker { if (isHost) send(JSONObject().put("t", "mute_all")) }
+
+    /** Leave; the host can end the meeting for everyone instead. */
+    fun leave(endForAll: Boolean = false) {
+        if (endForAll && isHost) {
+            onWorker {
+                send(JSONObject().put("t", "end"))
+                val all = invited.toList()
+                Thread({ sendMeetInvites(all, room, "", meta(ended = true)) }, "meet-ended").start()
+            }
+        }
+        // a moment for "end" to leave before the connection closes
+        later(if (endForAll) 400L else 0L) { end(null) }
+    }
+
+    /** Over for me (left, removed, ended, or lost). The screen shows why, then closes it. */
+    fun end(reason: String?) {
+        if (!over.compareAndSet(false, true)) return
+        Log.i(TAG, "meeting ${room.take(10)} over for me: ${reason ?: "left"}")
+        status.value = MeetStatus.Ended(reason)
+        MeetService.stop(app)
+        // The screen lets go of the video first; then everything is closed.
+        later(500) { teardown() }
+        if (reason == null) MeetHost.close(this)
+    }
+
+    private fun dropConnection() {
+        videos.value = emptyMap()
+        receivers.clear()
+        for (c in cryptors.values) runCatching { c.dispose() }
+        cryptors.clear()
+        dc?.let { runCatching { it.unregisterObserver(); it.close(); it.dispose() } }
+        dc = null
+        pc?.let { runCatching { it.close(); it.dispose() } }
+        pc = null
+    }
+
+    private fun teardown() {
+        generation.incrementAndGet()
+        dropConnection()
+        runCatching { capturer?.stopCapture() }
+        runCatching { capturer?.dispose() }
+        capturer = null
+        localVideo.value = null
+        runCatching { videoTrack?.dispose() }
+        runCatching { videoSource?.dispose() }
+        runCatching { textures?.dispose() }
+        runCatching { audioTrack?.dispose() }
+        runCatching { audioSource?.dispose() }
+        videoTrack = null; videoSource = null; textures = null; audioTrack = null; audioSource = null
+        runCatching { keyProvider?.dispose() }
+        keyProvider = null
+        runCatching { factory?.dispose() }
+        factory = null
+        val am = app.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        runCatching {
+            am.mode = audioModeBefore
+            @Suppress("DEPRECATION")
+            am.isSpeakerphoneOn = speakerBefore
+        }
+        worker.shutdown()
+    }
+
+    private companion object {
+        const val CAPTURE_W = 960
+        const val CAPTURE_H = 540
+        const val CAPTURE_FPS = 24
+        const val VIDEO_MAX_BPS = 700_000
+        const val MAX_ATTEMPTS = 8
+    }
+}

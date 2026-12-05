@@ -155,6 +155,9 @@ internal fun LiveBanner(inv: LiveInvite, onWatch: () -> Unit) {
     }
 }
 
+/** A meeting I can join: a calm blue ring, so it never reads as a live. */
+private val MeetRing = Brush.linearGradient(listOf(Color(0xFF2F9BF0), Color(0xFF5AC8FA)))
+
 /** The live ring: red into orange, the look people know a live by (steady, no blinking). */
 private val LiveRing = Brush.linearGradient(listOf(Color(0xFFFF2D55), Color(0xFFFF7A2F)))
 
@@ -170,13 +173,30 @@ internal fun LiveStrip(
     publicCount: Int,
     onWatch: (LiveInvite) -> Unit,
     onPublic: () -> Unit,
+    /** Meetings I was invited to and can join (Meet.kt): a blue ring instead of the live one. */
+    meetings: List<MeetInvite> = emptyList(),
+    onJoinMeeting: (MeetInvite) -> Unit = {},
 ) {
-    if (lives.isEmpty() && publicCount == 0) return
+    if (lives.isEmpty() && publicCount == 0 && meetings.isEmpty()) return
     LazyRow(
         Modifier.fillMaxWidth().padding(top = 14.dp, bottom = 2.dp),
         contentPadding = PaddingValues(horizontal = 10.dp),
         horizontalArrangement = Arrangement.spacedBy(2.dp),
     ) {
+        items(meetings, key = { "meet-" + it.room }) { inv ->
+            StripItem("Join ${inv.fromName}", onClick = { onJoinMeeting(inv) }) {
+                Box(contentAlignment = Alignment.BottomCenter) {
+                    Box(
+                        Modifier.size(64.dp).border(2.dp, MeetRing, CircleShape).padding(3.dp),
+                        contentAlignment = Alignment.Center,
+                    ) { Avatar(inv.fromName, 54.dp) }
+                    Box(
+                        Modifier.offset(y = 8.dp).clip(RoundedCornerShape(5.dp)).background(Color.White).padding(2.dp)
+                            .clip(RoundedCornerShape(4.dp)).background(MeetRing).padding(horizontal = 5.dp, vertical = 1.dp),
+                    ) { Icon(Icons.Filled.Videocam, "Meeting", tint = Color.White, modifier = Modifier.size(11.dp)) }
+                }
+            }
+        }
         items(lives, key = { it.stream }) { inv ->
             StripItem(inv.fromName, onClick = { onWatch(inv) }) { LiveAvatar(inv.fromName, 64.dp, live = true) }
         }
@@ -327,6 +347,8 @@ internal fun LiveSetupScreen(
     friends: List<LiveFriend>,
     preselected: Set<String>,
     onCancel: () -> Unit,
+    /** Switch this screen to starting a meeting instead (MeetScreens.kt); null: lives only. */
+    onMeeting: (() -> Unit)? = null,
     onStart: (List<LiveFriend>, String, LiveMode, Boolean) -> Unit,
 ) {
     var showBanned by remember { mutableStateOf(false) }
@@ -347,7 +369,8 @@ internal fun LiveSetupScreen(
     Column(Modifier.fillMaxSize().background(Color.White)) {
         Row(Modifier.fillMaxWidth().padding(top = 36.dp, start = 8.dp, end = 16.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onCancel) { Icon(Icons.Filled.Close, "Cancel", tint = LiveInk) }
-            Text("Go live", color = LiveInk, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            if (onMeeting != null) LiveMeetToggle(meeting = false, onLive = {}, onMeeting = onMeeting)
+            else Text("Go live", color = LiveInk, fontSize = 20.sp, fontWeight = FontWeight.Bold)
         }
         Column(Modifier.padding(horizontal = 20.dp)) {
             Spacer(Modifier.height(8.dp))

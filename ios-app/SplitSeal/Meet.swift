@@ -1,0 +1,1086 @@
+import AVFoundation
+import CoreMedia
+import CryptoKit
+import Foundation
+import Security
+import WebRTC
+
+// ───────────────────────────── Denvion Meet ──────────────────────────────────────
+//
+// Mirrors android-app/.../Meet.kt (same invites, same node, same data channel messages, same
+// encryption: an iPhone and an Android phone sit in the same meeting).
+//
+// Meetings: everyone talks and shows video at once, like a Teams call (a live is one person
+// showing, the rest watching: Live.swift).
+//
+//   camera + mic ──▶ WebRTC (UDP, real time) ──▶ meeting node (meet-node, our own Rust SFU)
+//   ──▶ everyone else in the same meeting, and nowhere else.
+//
+// * Every audio and video frame is encrypted on the phone (RTCFrameCryptor, AES-GCM) with the
+//   meeting key before it leaves; the node forwards frames it cannot open. Meeting chat is
+//   encrypted with the same key (AES-GCM, below) and relayed unopened.
+// * The room id and key travel only in sealed, signed invites: the same invite as a live
+//   (seal-ffi live.rs live_invite) under the mailbox key "meet", meta kind "meet". Old apps
+//   don't know "meet" and skip it.
+// * To get in, a phone shows the node a pass signed with its identity (seal-core meet.rs), so
+//   the names on the tiles are real Denvion identities. The room id is H(host || nonce) and only
+//   the host's phone knows the nonce: the host's pass proves they made the room, which lets them
+//   remove people, ask everyone to mute and end the meeting for all. Nothing for that is stored
+//   on the node.
+// * The node adds, over one data channel (meet-node protocol.rs): the roster (verified ids,
+//   mic / camera / hand), who is speaking (from the audio level in each packet's header, which
+//   stays readable), reactions, chat, and the host's controls.
+//
+// Leaving the app: the camera stops (iOS allows no camera in the background), the meeting goes
+// on with my voice (audio background mode), and the picture comes back when I do.
+//
+// One media thing at a time on a phone: a meeting, my live, or a live I watch.
+
+/// At most this many people in one meeting (meet-node MEET_MAX_ROOM).
+let MEET_MAX_PEOPLE = 12
+/// Longest chat message (meet-node takes 12,000 characters of ciphertext).
+let MEET_CHAT_MAX = 2000
+/// An invite older than this is not offered: the meeting is long over.
+private let MEET_INVITE_MAX_AGE_S: Int64 = 8 * 3600
+/// A new invite shows as a card ("Maya invited you", Join / Not now) for this long; after that only in the row.
+private let MEET_RING_S: Int64 = 120
+/// The salt the frame key is derived with (HKDF in libwebrtc's FrameCryptor). Same on Android.
+private let FRAME_SALT = Data("DSCP-2/meet-frames".utf8)
+/// Frames starting with these bytes pass unencrypted: none of ours do (never sent).
+private let FRAME_MAGIC = Data("DSCP-2/meet-none".utf8)
+
+private let CAPTURE_W: Int32 = 960
+private let CAPTURE_H: Int32 = 540
+private let CAPTURE_FPS = 24
+private let VIDEO_MAX_BPS = 700_000
+private let MAX_ATTEMPTS = 8
+
+/// Meeting nodes. RPC2 (London) only so far (owner OK 2026-12-05); more regions, linked, later.
+enum MeetNodes {
+    static let urls = ["http://51.89.43.171:7880"]
+}
+
+private func mtParse(_ s: String) -> [String: Any]? {
+    (try? JSONSerialization.jsonObject(with: Data(s.utf8))) as? [String: Any]
+}
+
+private func mtString(_ o: Any) -> String? {
+    (try? JSONSerialization.data(withJSONObject: o)).flatMap { String(data: $0, encoding: .utf8) }
+}
+
+private func unhex(_ s: String) -> Data? {
+    let t = Array(s.trimmingCharacters(in: .whitespaces).utf8)
+    guard t.count % 2 == 0 else { return nil }
+    var out = Data(capacity: t.count / 2)
+    var i = 0
+    while i < t.count {
+        guard let b = UInt8(String(bytes: t[i..<i + 2], encoding: .ascii) ?? "", radix: 16) else { return nil }
+        out.append(b)
+        i += 2
+    }
+    return out
+}
+
+private func randomHex(_ n: Int) -> String {
+    var b = [UInt8](repeating: 0, count: n)
+    _ = SecRandomCopyBytes(kSecRandomDefault, b.count, &b)
+    return b.map { String(format: "%02x", $0) }.joined()
+}
+
+private final class MeetBox<T>: @unchecked Sendable {
+    var v: T
+    init(_ v: T) { self.v = v }
+}
+
+private struct MeetError: Error, CustomStringConvertible {
+    let description: String
+    init(_ d: String) { description = d }
+}
+
+private let meetHTTP: URLSession = {
+    let c = URLSessionConfiguration.ephemeral
+    c.timeoutIntervalForRequest = 8
+    return URLSession(configuration: c)
+}()
+
+/// POST JSON from the meeting's thread (never the main thread): (http code, the JSON answer if
+/// there was one). -1 when the node can't be reached.
+private func meetPost(_ urlStr: String, _ body: String, timeout: TimeInterval = 8) -> (Int, [String: Any]?) {
+    guard let url = URL(string: urlStr) else { return (-1, nil) }
+    var req = URLRequest(url: url)
+    req.httpMethod = "POST"
+    req.timeoutInterval = timeout
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    req.httpBody = Data(body.utf8)
+    let out = MeetBox<(Int, [String: Any]?)>((-1, nil))
+    let done = DispatchSemaphore(value: 0)
+    meetHTTP.dataTask(with: req) { data, resp, _ in
+        let json = data.flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
+        out.v = ((resp as? HTTPURLResponse)?.statusCode ?? -1, json)
+        done.signal()
+    }.resume()
+    done.wait()
+    return out.v
+}
+
+// ───────────────────────────── invites ─────────────────────────────────────────
+
+/// A meeting a contact invited me to. Touched on the main thread only (MeetInvites, the screens).
+final class MeetInvite: Identifiable, @unchecked Sendable {
+    let room: String
+    let key: String
+    let from: String
+    let fromName: String
+    let title: String
+    /// When the meeting started (the inviter's clock, seconds).
+    let started: Int64
+    /// When this invite was made (seconds): someone can be invited into a meeting that is already on.
+    let invitedAt: Int64
+    var ended = false
+    /// "Not now", or I joined it: no card again for this invite (it stays in the row to join).
+    var dismissed = false
+    var id: String { room }
+
+    init(room: String, key: String, from: String, fromName: String, title: String, started: Int64, invitedAt: Int64) {
+        self.room = room
+        self.key = key
+        self.from = from
+        self.fromName = fromName
+        self.title = title
+        self.started = started
+        self.invitedAt = invitedAt
+    }
+
+    private var age: Int64 { Int64(Date().timeIntervalSince1970) - invitedAt }
+    var fresh: Bool { !ended && age < MEET_INVITE_MAX_AGE_S }
+    var ringing: Bool { fresh && !dismissed && age < MEET_RING_S }
+}
+
+@MainActor final class MeetInvites: ObservableObject {
+    static let shared = MeetInvites()
+    /// room -> the newest invite to it.
+    @Published private(set) var active: [String: MeetInvite] = [:]
+    private var handled = Set<String>()
+    /// Meetings whose end notice I've had: a late invite to one doesn't bring it back.
+    private var endedRooms = Set<String>()
+
+    /// A mailbox item with a "meet" invite or end notice. Only contacts' invites count.
+    func consider(_ item: [String: Any]) {
+        guard let id = item["seal_id"] as? String, !id.isEmpty, !handled.contains(id) else { return }
+        let me = LiveMe.current
+        guard !me.deviceSeed.isEmpty, let m = item["meet"], let mStr = mtString(m),
+              let a = mtParse(SealCore.liveAccept(me.deviceSeed, mStr)) else { return }
+        guard (a["ok"] as? Bool) == true else {
+            handled.insert(id)
+            print("Meet: invite refused: \(a["reason"] as? String ?? "")")
+            return
+        }
+        let meta = (a["meta"] as? [String: Any]) ?? mtParse(a["meta"] as? String ?? "") ?? [:]
+        guard (meta["kind"] as? String) == "meet" else {
+            handled.insert(id)
+            return
+        }
+        let from = a["from"] as? String ?? ""
+        // Not (yet) a contact: look again next time; the contact list may still be loading.
+        guard let friend = me.friends.first(where: { $0.identityPub == from }) else { return }
+        handled.insert(id)
+        let room = a["stream"] as? String ?? ""
+        guard !room.isEmpty else { return }
+        let ts = (a["ts"] as? NSNumber)?.int64Value ?? 0
+        if Int64(Date().timeIntervalSince1970) - ts > MEET_INVITE_MAX_AGE_S { return }
+        if (meta["ended"] as? Bool) == true {
+            endedRooms.insert(room)
+            active[room]?.ended = true
+            var next = active
+            next[room] = nil
+            active = next
+            print("Meet: \(friend.name)'s meeting \(room.prefix(10)) ended")
+            return
+        }
+        let key = a["key"] as? String ?? ""
+        if key.isEmpty || endedRooms.contains(room) { return }
+        let inv = MeetInvite(room: room, key: key, from: from, fromName: friend.name,
+                             title: meta["title"] as? String ?? "",
+                             started: (meta["started"] as? NSNumber)?.int64Value ?? ts, invitedAt: ts)
+        print("Meet: invite from \(friend.name) to meeting \(room.prefix(10))")
+        var next = active
+        next[room] = inv
+        active = next
+    }
+
+    func dismiss(_ inv: MeetInvite) {
+        inv.dismissed = true
+        let same = active
+        active = same // the screens look again
+    }
+
+    /// Meetings I can join now, newest invite first.
+    var joinable: [MeetInvite] { active.values.filter { $0.fresh }.sorted { $0.invitedAt > $1.invitedAt } }
+
+    /// New invites to show as a card.
+    var ringing: [MeetInvite] { active.values.filter { $0.ringing }.sorted { $0.invitedAt > $1.invitedAt } }
+}
+
+/// Signed invites (with the meeting key) or end notices (empty key) to these friends.
+private func sendMeetInvites(_ friends: [LiveFriend], room: String, key: String, meta: String) async {
+    guard !friends.isEmpty else { return }
+    let me = LiveMe.current
+    let relays = await Pieces.relays()
+    for f in friends {
+        guard let inv = mtParse(SealCore.liveInvite(me.identitySeed, room, 0, key, f.devicePub, meta)),
+              (inv["ok"] as? Bool) == true, let tag = inv["mailbox_tag"] as? String, let live = inv["live"],
+              let body = mtString(["seal_id": "meet-\(room.prefix(16))-\(randomHex(6))", "meet": live] as [String: Any])
+        else {
+            print("Meet: no invite for \(f.name)")
+            continue
+        }
+        // Every relay: the nearest copies to the others, but a meeting invite must not wait.
+        for r in relays { _ = await httpPost("\(r)/inbox/\(tag)", body) }
+    }
+}
+
+// ───────────────────────────── the meeting ─────────────────────────────────────
+
+enum MeetStatus: Equatable {
+    case connecting
+    case inMeeting
+    case reconnecting
+    /// Over for me. `nil`: I left.
+    case ended(String?)
+}
+
+/// One person in the meeting, as the node's roster says (ids are verified from their pass).
+struct MeetPerson: Identifiable, Equatable {
+    let id: String
+    let name: String
+    let host: Bool
+    var mic: Bool
+    var cam: Bool
+    var hand: Bool
+    let me: Bool
+}
+
+struct MeetChat: Identifiable, Equatable {
+    let n: Int
+    let from: String
+    let name: String
+    let text: String
+    let mine: Bool
+    let at: Date
+    var id: Int { n }
+}
+
+struct MeetReaction: Equatable {
+    let emoji: String
+    let at: Date
+}
+
+/// WebRTC set up once per app run.
+enum MeetRtc {
+    private static let lock = NSLock()
+    private static var ready = false
+
+    static func initialize() {
+        lock.withLock {
+            if ready { return }
+            RTCInitializeSSL()
+            // Call audio: the voice path (echo cancelling), out of the loudspeaker as in a video call.
+            let c = RTCAudioSessionConfiguration.webRTC()
+            c.category = AVAudioSession.Category.playAndRecord.rawValue
+            c.mode = AVAudioSession.Mode.videoChat.rawValue
+            c.categoryOptions = [.defaultToSpeaker, .allowBluetooth]
+            RTCAudioSessionConfiguration.setWebRTC(c)
+            ready = true
+        }
+    }
+}
+
+/// The meeting on this phone (mine or one I joined), or nil.
+@MainActor final class MeetHost: ObservableObject {
+    static let shared = MeetHost()
+    @Published private(set) var current: MeetSession?
+
+    /// Start a meeting I host, and invite these friends. Nil while a live is on (one at a time).
+    func start(invitees: [LiveFriend], title: String) -> MeetSession? {
+        guard LiveHost.shared.current == nil, current == nil else { return nil }
+        let me = LiveMe.current
+        guard let m = mtParse(SealCore.meetNew(me.identitySeed)), (m["ok"] as? Bool) == true,
+              let room = m["room"] as? String, let key = m["key"] as? String, let nonce = m["nonce"] as? String
+        else {
+            print("Meet: no meeting")
+            return nil
+        }
+        let s = MeetSession(room: room, key: key, nonce: nonce, title: title, hostName: me.name)
+        current = s
+        s.invite(invitees)
+        return s
+    }
+
+    /// Join a meeting I was invited to. Nil while a live is on.
+    func join(_ inv: MeetInvite) -> MeetSession? {
+        if let c = current, c.room == inv.room { return c }
+        guard LiveHost.shared.current == nil, current == nil else { return nil }
+        MeetInvites.shared.dismiss(inv)
+        let s = MeetSession(room: inv.room, key: inv.key, nonce: "", title: inv.title, hostName: inv.fromName)
+        current = s
+        return s
+    }
+
+    /// The meeting's screen is done with it (after it ended).
+    func close(_ s: MeetSession) {
+        if current === s { current = nil }
+    }
+}
+
+/// One meeting on this phone. Created by MeetHost; `begin` (from the meeting's screen, once the
+/// camera and microphone have been asked for) starts the media and joins the node.
+///
+/// The work runs on one serial queue (`q`) with blocking HTTP, like the Android version; what the
+/// screens show is published on the main thread.
+final class MeetSession: ObservableObject, @unchecked Sendable {
+    let room: String
+    private let key: String
+    /// "" unless I host it: proves to the node that I made the room. Only in this phone's memory.
+    private let nonce: String
+    let title: String
+    /// Who started it (shown while connecting).
+    let hostName: String
+    var isHost: Bool { !nonce.isEmpty }
+    let startedAt = Date()
+
+    @Published private(set) var status: MeetStatus = .connecting
+    @Published private(set) var people: [MeetPerson] = []
+    /// Whoever spoke last (id), for the highlighted tile.
+    @Published private(set) var speaker: String?
+    /// id -> their video, while they send it.
+    @Published private(set) var videos: [String: RTCVideoTrack] = [:]
+    @Published private(set) var mic = true
+    @Published private(set) var cam = true
+    @Published private(set) var hand = false
+    @Published private(set) var chat: [MeetChat] = []
+    @Published private(set) var unread = 0
+    /// id -> their latest reaction (shown on their tile for a few seconds).
+    @Published private(set) var reactions: [String: MeetReaction] = [:]
+    /// Something to tell me once ("Maya asked everyone to mute"); the screen clears it.
+    @Published var notice: String?
+    /// My own camera, for my tile.
+    @Published private(set) var localVideo: RTCVideoTrack?
+    @Published private(set) var frontCamera = true
+
+    private let q = DispatchQueue(label: "meet", qos: .userInitiated)
+    private let lock = NSLock()
+    private var meId: String
+    private var begun = false
+    private var over = false
+    /// Each connection attempt's number: callbacks from an older connection are ignored.
+    private var gen = 0
+    /// Friends invited to this meeting from this phone (they get the end notice when I end it).
+    private var invited: [LiveFriend] = []
+    /// Frame cryptors by sender / receiver id; receiver id -> (whose, track id).
+    private var cryptors: [String: RTCFrameCryptor] = [:]
+    private var receivers: [String: (who: String, track: String)] = [:]
+
+    // on `q` only
+    private var attempts = 0
+    private var chatN = 0
+    private var micOn = true
+    private var camOn = true
+    private var handUp = false
+    private var factory: RTCPeerConnectionFactory?
+    private var keyProvider: RTCFrameCryptorKeyProvider?
+    private var audioTrack: RTCAudioTrack?
+    private var videoSource: RTCVideoSource?
+    private var videoTrack: RTCVideoTrack?
+    private var capturer: RTCCameraVideoCapturer?
+    private var cameraDevice: AVCaptureDevice?
+    private var pc: RTCPeerConnection?
+    private var dc: RTCDataChannel?
+    private var pcEvents: MeetPcEvents?
+    private var dcEvents: MeetChannelEvents?
+    private let cryptorEvents = MeetCryptorEvents()
+
+    init(room: String, key: String, nonce: String, title: String, hostName: String) {
+        self.room = room
+        self.key = key
+        self.nonce = nonce
+        self.title = title
+        self.hostName = hostName
+        meId = LiveMe.current.identityPub
+    }
+
+    /// My id as the node knows it (verified from my pass).
+    var myId: String { lock.withLock { meId } }
+    private var generation: Int { lock.withLock { gen } }
+    private var isOver: Bool { lock.withLock { over } }
+    private func ui(_ change: @escaping () -> Void) { DispatchQueue.main.async(execute: change) }
+    private func onWorker(_ block: @escaping () -> Void) { q.async(execute: block) }
+    private func later(_ ms: Int, _ block: @escaping () -> Void) { q.asyncAfter(deadline: .now() + .milliseconds(ms), execute: block) }
+
+    // ── starting ──
+
+    /// Start the camera and microphone (those allowed) and join. Once, however often the screen asks.
+    func begin(micOk: Bool, camOk: Bool) {
+        let first = lock.withLock { () -> Bool in
+            if begun { return false }
+            begun = true
+            return true
+        }
+        guard first else { return }
+        onWorker { [self] in
+            setUpMedia(micOk: micOk, camOk: camOk)
+            do {
+                try connect()
+            } catch {
+                print("Meet: didn't connect: \(error)")
+                retry("\(error)")
+            }
+        }
+    }
+
+    private func setUpMedia(micOk: Bool, camOk: Bool) {
+        MeetRtc.initialize()
+        let f = RTCPeerConnectionFactory(encoderFactory: RTCDefaultVideoEncoderFactory(),
+                                         decoderFactory: RTCDefaultVideoDecoderFactory())
+        factory = f
+        let kp = RTCFrameCryptorKeyProvider(
+            ratchetSalt: FRAME_SALT, ratchetWindowSize: 0, sharedKeyMode: true, uncryptedMagicBytes: FRAME_MAGIC,
+            failureTolerance: -1, keyRingSize: 16,
+            discardFrameWhenCryptorNotReady: true, // never send a frame unencrypted, even before the cryptor is ready
+            keyDerivationAlgorithm: .HKDF
+        )
+        kp.setSharedKey(unhex(key) ?? Data(), with: 0)
+        keyProvider = kp
+
+        if micOk {
+            let src = f.audioSource(with: RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil))
+            audioTrack = f.audioTrack(with: src, trackId: "mic")
+        } else {
+            micOn = false
+        }
+        if camOk { startCamera(f) }
+        if videoTrack == nil { camOn = false }
+        let (m, c) = (micOn, camOn)
+        ui { self.mic = m; self.cam = c }
+
+        let s = RTCAudioSession.sharedInstance()
+        s.lockForConfiguration()
+        do {
+            try s.setCategory(.playAndRecord, mode: .videoChat, options: [.defaultToSpeaker, .allowBluetooth])
+        } catch {
+            print("Meet: audio session: \(error)")
+        }
+        s.unlockForConfiguration()
+    }
+
+    /// The camera format nearest 960 x 540 that does 24 frames a second.
+    private func pickFormat(_ dev: AVCaptureDevice) -> AVCaptureDeviceFormat? {
+        let all = RTCCameraVideoCapturer.supportedFormats(for: dev)
+        var best: AVCaptureDeviceFormat?
+        var bestGap = Int32.max
+        for fmt in all {
+            let d = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription)
+            let fps = fmt.videoSupportedFrameRateRanges.map { $0.maxFrameRate }.max() ?? 0
+            if fps < Double(CAPTURE_FPS) { continue }
+            let gap = abs(d.width - CAPTURE_W) + abs(d.height - CAPTURE_H)
+            if gap < bestGap {
+                best = fmt
+                bestGap = gap
+            }
+        }
+        return best ?? all.first
+    }
+
+    private func startCamera(_ f: RTCPeerConnectionFactory) {
+        let devices = RTCCameraVideoCapturer.captureDevices()
+        guard let dev = devices.first(where: { $0.position == .front }) ?? devices.first,
+              let fmt = pickFormat(dev) else { return }
+        let src = f.videoSource()
+        src.adaptOutputFormat(toWidth: CAPTURE_W, height: CAPTURE_H, fps: Int32(CAPTURE_FPS))
+        let cap = RTCCameraVideoCapturer(delegate: src)
+        cap.startCapture(with: dev, format: fmt, fps: CAPTURE_FPS)
+        capturer = cap
+        cameraDevice = dev
+        videoSource = src
+        let t = f.videoTrack(with: src, trackId: "camera")
+        videoTrack = t
+        let front = dev.position == .front
+        ui { self.localVideo = t; self.frontCamera = front }
+    }
+
+    // ── joining the node ──
+
+    private func connect() throws {
+        if isOver { return }
+        guard let f = factory else { return }
+        let g = lock.withLock { () -> Int in
+            gen += 1
+            return gen
+        }
+        dropConnection()
+        let cfg = RTCConfiguration()
+        cfg.iceServers = []
+        cfg.sdpSemantics = .unifiedPlan
+        cfg.bundlePolicy = .maxBundle
+        cfg.rtcpMuxPolicy = .require
+        cfg.continualGatheringPolicy = .gatherOnce
+        let gathered = DispatchSemaphore(value: 0)
+        let events = MeetPcEvents(self, g, gathered)
+        guard let p = f.peerConnection(with: cfg, constraints: RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil),
+                                       delegate: events) else { throw MeetError("no peer connection") }
+        pc = p
+        pcEvents = events
+        let me = myId
+        if let t = audioTrack {
+            let ti = RTCRtpTransceiverInit()
+            ti.direction = .sendOnly
+            ti.streamIds = [me]
+            if let tr = p.addTransceiver(with: t, init: ti) { encrypt(tr.sender) }
+        }
+        if let t = videoTrack {
+            let ti = RTCRtpTransceiverInit()
+            ti.direction = .sendOnly
+            ti.streamIds = [me]
+            if let tr = p.addTransceiver(with: t, init: ti) {
+                limitVideo(tr.sender)
+                encrypt(tr.sender)
+            }
+        }
+        let dcc = RTCDataChannelConfiguration()
+        dcc.isOrdered = true
+        guard let ch = p.dataChannel(forLabel: "meet", configuration: dcc) else { throw MeetError("no data channel") }
+        let chEvents = MeetChannelEvents(self, g)
+        ch.delegate = chEvents
+        dc = ch
+        dcEvents = chEvents
+
+        let offer = try makeSdp(p, offer: true)
+        try applySdp(p, local: true, offer)
+        // The node answers with its one public address; my candidates only help, so wait a moment for them.
+        _ = gathered.wait(timeout: .now() + .milliseconds(700))
+        let sdp = p.localDescription?.sdp ?? offer.sdp
+
+        let id = LiveMe.current
+        guard let passJson = mtParse(SealCore.meetPass(id.identitySeed, room, nonce, id.name)),
+              (passJson["ok"] as? Bool) == true, let pass = passJson["pass"] else {
+            throw MeetError("no pass")
+        }
+        guard let body = mtString(["pass": pass, "offer": ["type": "offer", "sdp": sdp]] as [String: Any]) else {
+            throw MeetError("no request")
+        }
+        var answer: String?
+        var refused: String?
+        for node in MeetNodes.urls {
+            let (code, resp) = meetPost("\(node)/meet/join", body)
+            if code == 200, (resp?["ok"] as? Bool) == true {
+                answer = (resp?["answer"] as? [String: Any])?["sdp"] as? String
+                if let ident = resp?["identity"] as? String, ident.count == 64 { lock.withLock { meId = ident } }
+                break
+            }
+            // Refused for a reason that another try won't change: ended, removed, full, bad pass.
+            if (400...499).contains(code) {
+                let e = (resp?["error"] as? String ?? "").trimmingCharacters(in: .whitespaces)
+                refused = e.isEmpty ? "the meeting refused to let you in (\(code))" : e
+            }
+            print("Meet: join at \(node): \(code) \(resp?["error"] as? String ?? "")")
+        }
+        if g != generation || isOver { return }
+        guard let answer else {
+            if let refused { end(refused.prefix(1).uppercased() + refused.dropFirst()) } else { retry("no meeting node answered") }
+            return
+        }
+        try applySdp(p, local: false, RTCSessionDescription(type: .answer, sdp: answer))
+        print("Meet: joined \(room.prefix(10))\(isHost ? " (host)" : "")")
+    }
+
+    /// Keep the video modest: up to 11 people each get every other person's picture.
+    private func limitVideo(_ sender: RTCRtpSender) {
+        let params = sender.parameters
+        for e in params.encodings {
+            e.maxBitrateBps = NSNumber(value: VIDEO_MAX_BPS)
+            e.maxFramerate = NSNumber(value: CAPTURE_FPS)
+        }
+        sender.parameters = params
+    }
+
+    private func encrypt(_ sender: RTCRtpSender) {
+        guard let f = factory, let kp = keyProvider,
+              let c = RTCFrameCryptor(factory: f, rtpSender: sender, participantId: myId, algorithm: .aesGcm, keyProvider: kp)
+        else {
+            print("Meet: no frame encryption for my \(sender.track?.kind ?? "track")")
+            return
+        }
+        c.keyIndex = 0
+        c.enabled = true
+        c.delegate = cryptorEvents
+        lock.withLock {
+            cryptors[sender.senderId]?.enabled = false
+            cryptors[sender.senderId] = c
+        }
+    }
+
+    private func decrypt(_ receiver: RTCRtpReceiver, _ who: String) {
+        guard let f = factory, let kp = keyProvider,
+              let c = RTCFrameCryptor(factory: f, rtpReceiver: receiver, participantId: who, algorithm: .aesGcm, keyProvider: kp)
+        else { return }
+        c.keyIndex = 0
+        c.enabled = true
+        c.delegate = cryptorEvents
+        lock.withLock {
+            cryptors[receiver.receiverId]?.enabled = false
+            cryptors[receiver.receiverId] = c
+        }
+    }
+
+    private func makeSdp(_ p: RTCPeerConnection, offer: Bool) throws -> RTCSessionDescription {
+        let done = DispatchSemaphore(value: 0)
+        let out = MeetBox<(RTCSessionDescription?, String?)>((nil, nil))
+        let handler: (RTCSessionDescription?, Error?) -> Void = { d, e in
+            out.v = (d, e?.localizedDescription)
+            done.signal()
+        }
+        let c = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
+        if offer { p.offer(for: c, completionHandler: handler) } else { p.answer(for: c, completionHandler: handler) }
+        if done.wait(timeout: .now() + 5) == .timedOut { throw MeetError("timed out making the \(offer ? "offer" : "answer")") }
+        guard let d = out.v.0 else { throw MeetError(out.v.1 ?? "no session description") }
+        return d
+    }
+
+    private func applySdp(_ p: RTCPeerConnection, local: Bool, _ d: RTCSessionDescription) throws {
+        let done = DispatchSemaphore(value: 0)
+        let err = MeetBox<String?>(nil)
+        let handler: (Error?) -> Void = { e in
+            err.v = e?.localizedDescription
+            done.signal()
+        }
+        if local { p.setLocalDescription(d, completionHandler: handler) } else { p.setRemoteDescription(d, completionHandler: handler) }
+        if done.wait(timeout: .now() + 5) == .timedOut { throw MeetError("timed out setting the session") }
+        if let e = err.v { throw MeetError(e) }
+    }
+
+    /// Lost the node (or never reached it): try again, a little later each time.
+    private func retry(_ why: String) {
+        if isOver { return }
+        attempts += 1
+        if attempts > MAX_ATTEMPTS {
+            end("Lost the connection to the meeting")
+            return
+        }
+        print("Meet: reconnecting (\(why)), try \(attempts)")
+        ui { if case .ended = self.status {} else { self.status = .reconnecting } }
+        let g = generation
+        later(min(1000 * attempts, 8000)) { [self] in
+            guard g == generation else { return }
+            do { try connect() } catch { retry("\(error)") }
+        }
+    }
+
+    // ── what WebRTC tells me (on its own threads) ──
+
+    fileprivate func onConnection(_ g: Int, _ state: RTCPeerConnectionState) {
+        onWorker { [self] in
+            guard g == generation, !isOver else { return }
+            switch state {
+            case .connected:
+                attempts = 0
+                ui { if case .ended = self.status {} else { self.status = .inMeeting } }
+            case .disconnected:
+                // A blip (a lift, Wi-Fi to mobile) often comes back by itself: give it a few seconds.
+                ui { if case .ended = self.status {} else { self.status = .reconnecting } }
+                later(4000) { [self] in
+                    if g == generation, !isOver, pc?.connectionState != .connected { retry("disconnected") }
+                }
+            case .failed:
+                retry("connection failed")
+            default:
+                break
+            }
+        }
+    }
+
+    fileprivate func onAddTrack(_ g: Int, _ receiver: RTCRtpReceiver, _ streams: [RTCMediaStream]) {
+        guard g == generation, !isOver else { return }
+        // The node names each track's stream after its owner's identity.
+        guard let who = streams.first?.streamId, !who.isEmpty else { return }
+        decrypt(receiver, who)
+        if let track = receiver.track as? RTCVideoTrack {
+            let tid = track.trackId
+            lock.withLock { receivers[receiver.receiverId] = (who, tid) }
+            ui { self.videos[who] = track }
+        }
+    }
+
+    fileprivate func onRemoveTrack(_ g: Int, _ receiver: RTCRtpReceiver) {
+        guard g == generation, !isOver else { return }
+        let gone = lock.withLock { () -> (who: String, track: String)? in
+            cryptors.removeValue(forKey: receiver.receiverId)?.enabled = false
+            return receivers.removeValue(forKey: receiver.receiverId)
+        }
+        guard let gone else { return }
+        ui { if self.videos[gone.who]?.trackId == gone.track { self.videos[gone.who] = nil } }
+    }
+
+    fileprivate func onChannelOpen(_ g: Int) {
+        onWorker { [self] in if g == generation { sendState() } }
+    }
+
+    fileprivate func onChannelMessage(_ g: Int, _ data: Data) {
+        guard let text = String(data: data, encoding: .utf8) else { return }
+        onWorker { [self] in if g == generation { handle(text) } }
+    }
+
+    // ── the data channel ──
+
+    @discardableResult
+    private func send(_ v: [String: Any]) -> Bool {
+        guard let ch = dc, ch.readyState == .open, let s = mtString(v) else { return false }
+        return ch.sendData(RTCDataBuffer(data: Data(s.utf8), isBinary: false))
+    }
+
+    private func sendState() {
+        send(["t": "state", "mic": micOn, "cam": camOn, "hand": handUp])
+    }
+
+    /// A contact's name as I saved it; otherwise the name in their pass.
+    private func nameOf(_ id: String, _ given: String = "") -> String {
+        if id == myId { return "You" }
+        if let f = LiveMe.current.friends.first(where: { $0.identityPub == id }) { return f.name }
+        return given.isEmpty ? String(id.prefix(8)) : given
+    }
+
+    /// One message from the node on the data channel (on `q`).
+    private func handle(_ text: String) {
+        guard let v = mtParse(text) else { return }
+        if (v["type"] as? String) == "offer" {
+            // Someone's camera or microphone came or went: the node offers the change, I answer.
+            guard let p = pc, let sdp = v["sdp"] as? String else { return }
+            do {
+                try applySdp(p, local: false, RTCSessionDescription(type: .offer, sdp: sdp))
+                let answer = try makeSdp(p, offer: false)
+                try applySdp(p, local: true, answer)
+                send(["type": "answer", "sdp": answer.sdp])
+            } catch {
+                print("Meet: renegotiation failed: \(error)")
+                retry("renegotiation failed")
+            }
+            return
+        }
+        let from = v["from"] as? String ?? ""
+        let by = (v["by"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "The host"
+        switch v["t"] as? String ?? "" {
+        case "roster":
+            if let me = v["me"] as? String, me.count == 64 { lock.withLock { meId = me } }
+            guard let arr = v["people"] as? [[String: Any]] else { return }
+            let me = myId
+            let friends = LiveMe.current.friends
+            let list = arr.compactMap { o -> MeetPerson? in
+                guard let id = o["id"] as? String, !id.isEmpty else { return nil }
+                let given = o["name"] as? String ?? ""
+                return MeetPerson(id: id,
+                                  name: friends.first { $0.identityPub == id }?.name ?? (given.isEmpty ? String(id.prefix(8)) : given),
+                                  host: (o["host"] as? Bool) == true, mic: (o["mic"] as? Bool) ?? true,
+                                  cam: (o["cam"] as? Bool) ?? true, hand: (o["hand"] as? Bool) == true, me: id == me)
+            }
+            ui {
+                self.people = list
+                if case .ended = self.status {} else { self.status = .inMeeting }
+            }
+        case "speaker":
+            let id = v["id"] as? String ?? ""
+            ui { self.speaker = id.count == 64 ? id : nil }
+        case "react":
+            let e = v["e"] as? String ?? ""
+            if !from.isEmpty, !e.isEmpty, e.count <= 32 {
+                ui { self.reactions[from] = MeetReaction(emoji: e, at: Date()) }
+            }
+        case "chat":
+            guard !from.isEmpty, let words = open(v["c"] as? String ?? "") else { return }
+            chatN += 1
+            let m = MeetChat(n: chatN, from: from, name: nameOf(from), text: words, mine: false, at: Date())
+            ui {
+                self.chat = Array((self.chat + [m]).suffix(200))
+                self.unread += 1
+            }
+        case "please_mute":
+            setMic(false)
+            ui { self.notice = "\(by) asked everyone to mute" }
+        case "removed":
+            end("\(by) removed you from the meeting")
+        case "ended":
+            end("\(by) ended the meeting")
+        default:
+            break
+        }
+    }
+
+    // ── chat (encrypted with the meeting key; the node relays it unopened) ──
+
+    private lazy var chatKey: SymmetricKey = {
+        var d = SHA256()
+        d.update(data: Data("DSCP-2/meet-chat".utf8))
+        d.update(data: unhex(key) ?? Data())
+        return SymmetricKey(data: Data(d.finalize()))
+    }()
+
+    private func seal(_ text: String) -> String? {
+        guard let plain = mtString(["x": text]), let roomBytes = unhex(room),
+              let box = try? AES.GCM.seal(Data(plain.utf8), using: chatKey, nonce: AES.GCM.Nonce(), authenticating: roomBytes),
+              let joined = box.combined // nonce (12) || ciphertext || tag (16): the Android layout
+        else { return nil }
+        return joined.base64EncodedString()
+    }
+
+    private func open(_ sealed: String) -> String? {
+        guard let b = Data(base64Encoded: sealed), b.count > 28, let roomBytes = unhex(room),
+              let box = try? AES.GCM.SealedBox(combined: b),
+              let plain = try? AES.GCM.open(box, using: chatKey, authenticating: roomBytes),
+              let s = String(data: plain, encoding: .utf8), let x = mtParse(s)?["x"] as? String
+        else { return nil }
+        let t = String(x.prefix(MEET_CHAT_MAX))
+        return t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : t
+    }
+
+    // ── what I can do ──
+
+    func setMic(_ on: Bool) {
+        onWorker { [self] in
+            guard let t = audioTrack else {
+                micOn = false
+                ui { self.mic = false }
+                return
+            }
+            t.isEnabled = on
+            micOn = on
+            ui { self.mic = on }
+            sendState()
+        }
+    }
+
+    func setCam(_ on: Bool) {
+        onWorker { [self] in
+            guard let t = videoTrack, let cap = capturer, let dev = cameraDevice, on != camOn else { return }
+            if on {
+                if let fmt = pickFormat(dev) { cap.startCapture(with: dev, format: fmt, fps: CAPTURE_FPS) }
+                t.isEnabled = true
+            } else {
+                t.isEnabled = false
+                cap.stopCapture() // the camera light goes off too
+            }
+            camOn = on
+            ui { self.cam = on }
+            sendState()
+        }
+    }
+
+    func flipCamera() {
+        onWorker { [self] in
+            guard let cap = capturer, camOn, let now = cameraDevice else { return }
+            let want: AVCaptureDevice.Position = now.position == .front ? .back : .front
+            guard let dev = RTCCameraVideoCapturer.captureDevices().first(where: { $0.position == want }),
+                  let fmt = pickFormat(dev) else { return }
+            cap.startCapture(with: dev, format: fmt, fps: CAPTURE_FPS)
+            cameraDevice = dev
+            ui { self.frontCamera = want == .front }
+        }
+    }
+
+    func setHand(_ up: Bool) {
+        onWorker { [self] in
+            handUp = up
+            ui { self.hand = up }
+            sendState()
+        }
+    }
+
+    func react(_ emoji: String) {
+        onWorker { [self] in
+            let me = myId
+            ui { self.reactions[me] = MeetReaction(emoji: emoji, at: Date()) }
+            send(["t": "react", "e": emoji])
+        }
+    }
+
+    /// Say something in the meeting chat. Nil when it went, else why not.
+    func say(_ text: String) -> String? {
+        let t = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(MEET_CHAT_MAX))
+        if t.isEmpty { return nil }
+        if status == .connecting { return "Not connected yet" }
+        onWorker { [self] in
+            if let c = seal(t), send(["t": "chat", "c": c]) {
+                chatN += 1
+                let m = MeetChat(n: chatN, from: myId, name: "You", text: t, mine: true, at: Date())
+                ui { self.chat = Array((self.chat + [m]).suffix(200)) }
+            } else {
+                ui { self.notice = "Your message didn't go: not connected" }
+            }
+        }
+        return nil
+    }
+
+    func chatSeen() { unread = 0 }
+
+    func clearNotice() { notice = nil }
+
+    /// Invite more people (anyone in the meeting may: they hold the key).
+    func invite(_ friends: [LiveFriend]) {
+        let fresh = lock.withLock { () -> [LiveFriend] in
+            let f = friends.filter { x in !invited.contains { $0.identityPub == x.identityPub } }
+            invited += f
+            return f
+        }
+        guard !fresh.isEmpty else { return }
+        let (r, k, m) = (room, key, meta())
+        Task.detached { await sendMeetInvites(fresh, room: r, key: k, meta: m) }
+        print("Meet: invited \(fresh.map { $0.name }.joined(separator: ", ")) to \(room.prefix(10))")
+    }
+
+    private func meta(ended: Bool = false) -> String {
+        var m: [String: Any] = [
+            "kind": "meet", "title": title, "name": String(LiveMe.current.name.prefix(48)),
+            "started": Int64(startedAt.timeIntervalSince1970),
+        ]
+        if ended { m["ended"] = true }
+        return mtString(m) ?? "{}"
+    }
+
+    /// Host: out of this meeting, and they can't come back into it.
+    func remove(_ id: String) {
+        onWorker { [self] in if isHost { send(["t": "remove", "id": id]) } }
+    }
+
+    /// Host: ask everyone else to mute.
+    func muteAll() {
+        onWorker { [self] in if isHost { send(["t": "mute_all"]) } }
+    }
+
+    /// Leave; the host can end the meeting for everyone instead.
+    func leave(endForAll: Bool = false) {
+        if endForAll && isHost {
+            onWorker { [self] in
+                send(["t": "end"])
+                let all = lock.withLock { invited }
+                let (r, m) = (room, meta(ended: true))
+                Task.detached { await sendMeetInvites(all, room: r, key: "", meta: m) }
+            }
+        }
+        // a moment for "end" to leave before the connection closes
+        later(endForAll ? 400 : 0) { [self] in end(nil) }
+    }
+
+    /// Over for me (left, removed, ended, or lost). The screen shows why, then closes it.
+    func end(_ reason: String?) {
+        let first = lock.withLock { () -> Bool in
+            if over { return false }
+            over = true
+            return true
+        }
+        guard first else { return }
+        print("Meet: meeting \(room.prefix(10)) over for me: \(reason ?? "left")")
+        ui { self.status = .ended(reason) }
+        // The screen lets go of the video first; then everything is closed.
+        later(500) { [self] in teardown() }
+        if reason == nil { Task { @MainActor in MeetHost.shared.close(self) } }
+    }
+
+    private func dropConnection() {
+        ui { self.videos = [:] }
+        let old = lock.withLock { () -> [RTCFrameCryptor] in
+            let all = Array(cryptors.values)
+            cryptors.removeAll()
+            receivers.removeAll()
+            return all
+        }
+        for c in old { c.enabled = false }
+        if let ch = dc {
+            ch.delegate = nil
+            ch.close()
+        }
+        dc = nil
+        dcEvents = nil
+        pc?.close()
+        pc = nil
+        pcEvents = nil
+    }
+
+    private func teardown() {
+        lock.withLock { gen += 1 }
+        dropConnection()
+        capturer?.stopCapture()
+        capturer = nil
+        cameraDevice = nil
+        ui { self.localVideo = nil }
+        videoTrack = nil
+        videoSource = nil
+        audioTrack = nil
+        keyProvider = nil
+        factory = nil
+    }
+}
+
+// ───────────────────────────── WebRTC callbacks ─────────────────────────────────────
+//
+// Separate small objects, each tied to one connection attempt (`gen`): a late callback from an
+// older connection is ignored.
+
+private final class MeetPcEvents: NSObject, RTCPeerConnectionDelegate {
+    private weak var s: MeetSession?
+    private let gen: Int
+    private let gathered: DispatchSemaphore
+
+    init(_ s: MeetSession, _ gen: Int, _ gathered: DispatchSemaphore) {
+        self.s = s
+        self.gen = gen
+        self.gathered = gathered
+    }
+
+    func peerConnection(_ peerConnection: RTCPeerConnection, didChange stateChanged: RTCSignalingState) {}
+    func peerConnection(_ peerConnection: RTCPeerConnection, didAdd stream: RTCMediaStream) {}
+    func peerConnection(_ peerConnection: RTCPeerConnection, didRemove stream: RTCMediaStream) {}
+    /// The node offers every change; this phone only answers.
+    func peerConnectionShouldNegotiate(_ peerConnection: RTCPeerConnection) {}
+    func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCIceConnectionState) {}
+    func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCIceGatheringState) {
+        if newState == .complete { gathered.signal() }
+    }
+    func peerConnection(_ peerConnection: RTCPeerConnection, didGenerate candidate: RTCIceCandidate) {}
+    func peerConnection(_ peerConnection: RTCPeerConnection, didRemove candidates: [RTCIceCandidate]) {}
+    func peerConnection(_ peerConnection: RTCPeerConnection, didOpen dataChannel: RTCDataChannel) {}
+
+    func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCPeerConnectionState) {
+        s?.onConnection(gen, newState)
+    }
+
+    func peerConnection(_ peerConnection: RTCPeerConnection, didAdd rtpReceiver: RTCRtpReceiver, streams mediaStreams: [RTCMediaStream]) {
+        s?.onAddTrack(gen, rtpReceiver, mediaStreams)
+    }
+
+    func peerConnection(_ peerConnection: RTCPeerConnection, didRemove rtpReceiver: RTCRtpReceiver) {
+        s?.onRemoveTrack(gen, rtpReceiver)
+    }
+}
+
+private final class MeetChannelEvents: NSObject, RTCDataChannelDelegate {
+    private weak var s: MeetSession?
+    private let gen: Int
+
+    init(_ s: MeetSession, _ gen: Int) {
+        self.s = s
+        self.gen = gen
+    }
+
+    func dataChannelDidChangeState(_ dataChannel: RTCDataChannel) {
+        if dataChannel.readyState == .open { s?.onChannelOpen(gen) }
+    }
+
+    func dataChannel(_ dataChannel: RTCDataChannel, didReceiveMessageWith buffer: RTCDataBuffer) {
+        s?.onChannelMessage(gen, buffer.data)
+    }
+}
+
+private final class MeetCryptorEvents: NSObject, RTCFrameCryptorDelegate {
+    func frameCryptor(_ frameCryptor: RTCFrameCryptor, didStateChangeWithParticipantId participantId: String,
+                      with stateChanged: RTCFrameCryptorState) {
+        if stateChanged != .ok && stateChanged != .new {
+            print("Meet: frames of \(participantId.prefix(10)): state \(stateChanged.rawValue)")
+        }
+    }
+}

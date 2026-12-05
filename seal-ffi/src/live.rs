@@ -818,12 +818,112 @@ pub extern "system" fn Java_com_denvion_splitseal_SealCore_nativeLiveCheckPublic
     ret(env, live_check_public_json(&c))
 }
 
+// ── meetings ("Start a meeting"; seal_core::meet) ──────────────────────────────
+//
+// A meeting's media goes through a real-time meeting server that forwards frames it cannot open:
+// every frame is encrypted on the phone with the meeting key. The room id and key reach the others
+// in the same sealed, signed invites as a live (`live_invite_json`, meta kind "meet"). To join, a
+// person shows the meeting service a pass signed with their identity (the host's pass also proves
+// they made the room).
+
+/// A new meeting I host: `{ok, room, nonce, key}` (nonce: keep it, it proves I made the room;
+/// key: the frame key everyone in the meeting uses).
+pub(crate) fn meet_new_json(identity_seed_hex: &str) -> String {
+    let me = sc::SignId::from_seed(&seed_from_hex(identity_seed_hex));
+    let nonce = sc::random_32();
+    let room = seal_core::meet::room_id(&me.public(), &nonce);
+    json!({
+        "ok": true,
+        "room": hex::encode(room),
+        "nonce": hex::encode(nonce),
+        "key": hex::encode(sc::random_32()),
+    })
+    .to_string()
+}
+
+/// My pass for a meeting, for the meeting service: `{ok, pass}`. `nonce_hex` only when I host it.
+pub(crate) fn meet_pass_json(identity_seed_hex: &str, room_hex: &str, nonce_hex: &str, name: &str) -> String {
+    let Some(room) = hex32(room_hex) else { return bad("bad room") };
+    let nonce = match nonce_hex.trim() {
+        "" => None,
+        n => match hex32(n) {
+            Some(n) => Some(n),
+            None => return bad("bad nonce"),
+        },
+    };
+    let me = sc::SignId::from_seed(&seed_from_hex(identity_seed_hex));
+    let pass = seal_core::meet::sign_pass(&me, &room, name, nonce.as_ref(), now_unix());
+    json!({ "ok": true, "pass": pass }).to_string()
+}
+
+/// # Safety
+/// `identity_seed` must be null or a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn ss_meet_new(identity_seed: *const c_char) -> *mut c_char {
+    to_c(meet_new_json(&cstr(identity_seed)))
+}
+
+/// # Safety
+/// All pointer arguments must be null or valid NUL-terminated C strings.
+#[no_mangle]
+pub unsafe extern "C" fn ss_meet_pass(
+    identity_seed: *const c_char,
+    room: *const c_char,
+    nonce: *const c_char,
+    name: *const c_char,
+) -> *mut c_char {
+    to_c(meet_pass_json(&cstr(identity_seed), &cstr(room), &cstr(nonce), &cstr(name)))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_denvion_splitseal_SealCore_nativeMeetNew<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    identity_seed: JString<'local>,
+) -> jstring {
+    let is = jstr(&mut env, &identity_seed);
+    ret(env, meet_new_json(&is))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_denvion_splitseal_SealCore_nativeMeetPass<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    identity_seed: JString<'local>,
+    room: JString<'local>,
+    nonce: JString<'local>,
+    name: JString<'local>,
+) -> jstring {
+    let is = jstr(&mut env, &identity_seed);
+    let r = jstr(&mut env, &room);
+    let n = jstr(&mut env, &nonce);
+    let nm = jstr(&mut env, &name);
+    ret(env, meet_pass_json(&is, &r, &n, &nm))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn j(s: &str) -> Value {
         serde_json::from_str(s).unwrap()
+    }
+
+    #[test]
+    fn meet_new_and_passes_round_trip() {
+        let (is, ipub, _, _) = person();
+        let m = j(&meet_new_json(&is));
+        assert_eq!(m["ok"], true);
+        let room = m["room"].as_str().unwrap();
+        let nonce = m["nonce"].as_str().unwrap();
+        assert_eq!(m["key"].as_str().unwrap().len(), 64);
+        let host = j(&meet_pass_json(&is, room, nonce, "Maya"));
+        let checked = seal_core::meet::check_pass(&host["pass"]).expect("host pass");
+        assert!(checked.host);
+        assert_eq!(hex::encode(checked.from), ipub);
+        let guest = j(&meet_pass_json(&is, room, "", "Maya"));
+        assert!(!seal_core::meet::check_pass(&guest["pass"]).unwrap().host);
+        assert_eq!(j(&meet_pass_json(&is, "zz", "", "x"))["ok"], false);
     }
 
     /// (identity_seed, identity_pub, device_seed, device_pub) for a test person.

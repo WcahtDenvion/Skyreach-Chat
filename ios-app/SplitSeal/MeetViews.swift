@@ -1,0 +1,791 @@
+import AVFoundation
+import SwiftUI
+import UIKit
+import WebRTC
+
+// Denvion Meet screens (mirror android-app/.../MeetScreens.kt): starting a meeting (the Meeting
+// side of the Go live screen), the invite card, the meeting itself (everyone's picture, my
+// controls, chat, people, invite), and the pill while the app is used underneath. The work itself
+// is in Meet.swift.
+
+private let meetBg = Color(hex: 0x0F1318)
+private let tileBg = Color(hex: 0x1E242C)
+private let meetSub = Color(hex: 0x9AA5B1)
+private let meetBlue = Color(hex: 0x2F9BF0)
+private let joinGreen = Color(hex: 0x2FB463)
+private let meetRed = Color(red: 0.89, green: 0.22, blue: 0.21)
+private let handYellow = Color(hex: 0xFFC233)
+private let fieldBg = Color(hex: 0xF1F4F7)
+
+/// Reactions offered in a meeting.
+private let REACTIONS = ["👍", "❤️", "😂", "👏", "🎉", "😮"]
+/// A reaction stays on the tile this long.
+private let REACTION_S: TimeInterval = 3
+
+private func meetClock(_ s: Int) -> String {
+    s >= 3600 ? String(format: "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60) : String(format: "%d:%02d", s / 60, s % 60)
+}
+
+// ───────────────────────────── starting one ─────────────────────────────────────
+
+/// "Go live" or "Meeting": the two things the Go live button starts, side by side at the top.
+struct LiveMeetToggle: View {
+    let meeting: Bool
+    let onLive: () -> Void
+    let onMeeting: () -> Void
+    var body: some View {
+        HStack(spacing: 0) {
+            segment("Go live", !meeting, onLive)
+            segment("Meeting", meeting, onMeeting)
+        }
+        .padding(3).background(fieldBg).clipShape(RoundedRectangle(cornerRadius: 20))
+    }
+
+    private func segment(_ text: String, _ on: Bool, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(text).font(.system(size: 15, weight: .semibold)).foregroundColor(on ? .dvInk : .dvSub)
+                .padding(.horizontal, 16).padding(.vertical, 7)
+                .background(on ? Color.white : Color.clear).clipShape(RoundedRectangle(cornerRadius: 17))
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// A name (optional) and who to invite, then start the meeting. Nobody picked is fine: invite later.
+struct MeetSetupView: View {
+    let friends: [LiveFriend]
+    let onCancel: () -> Void
+    let onLive: () -> Void
+    let onStart: ([LiveFriend], String) -> Void
+    @State private var picked: Set<String>
+    @State private var title = ""
+
+    init(friends: [LiveFriend], preselected: Set<String>, onCancel: @escaping () -> Void, onLive: @escaping () -> Void,
+         onStart: @escaping ([LiveFriend], String) -> Void) {
+        self.friends = friends
+        self.onCancel = onCancel
+        self.onLive = onLive
+        self.onStart = onStart
+        _picked = State(initialValue: preselected)
+    }
+
+    var body: some View {
+        let room = MEET_MAX_PEOPLE - 1
+        let squad = friends.filter { picked.contains($0.identityPub) }
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                Button(action: onCancel) { Image(systemName: "xmark").font(.system(size: 20, weight: .semibold)).foregroundColor(.dvInk) }
+                    .accessibilityLabel("Cancel")
+                LiveMeetToggle(meeting: true, onLive: onLive, onMeeting: {})
+                Spacer()
+            }
+            .padding(.horizontal, 16).padding(.vertical, 12)
+
+            TextField("Meeting name (optional)", text: $title)
+                .font(.system(size: 16)).foregroundColor(.dvInk)
+                .padding(14).background(fieldBg).clipShape(RoundedRectangle(cornerRadius: 12))
+                .padding(.horizontal, 20)
+                .onChange(of: title) { _, v in if v.count > 60 { title = String(v.prefix(60)) } }
+
+            Text("INVITE").font(.system(size: 12, weight: .semibold)).foregroundColor(.dvSub)
+                .padding(.horizontal, 20).padding(.top, 18).padding(.bottom, 4)
+            if friends.isEmpty {
+                Text("No contacts yet. Start it and share later, once you've added someone.")
+                    .font(.system(size: 13)).foregroundColor(.dvSub).padding(.horizontal, 20).padding(.top, 4)
+            }
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(friends, id: \.identityPub) { f in
+                        let on = picked.contains(f.identityPub)
+                        let full = !on && picked.count >= room
+                        HStack(spacing: 12) {
+                            Avatar(f.name, 40)
+                            Text(f.name).font(.system(size: 16)).foregroundColor(full ? .dvSub : .dvInk).lineLimit(1)
+                            Spacer()
+                            Image(systemName: on ? "checkmark.circle.fill" : "circle")
+                                .font(.system(size: 24)).foregroundColor(on ? meetBlue : .dvSub)
+                        }
+                        .padding(.horizontal, 20).padding(.vertical, 10)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            if on { picked.remove(f.identityPub) } else if !full { picked.insert(f.identityPub) }
+                        }
+                    }
+                }
+            }
+            .padding(.top, 6)
+
+            VStack(spacing: 12) {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "lock.fill").font(.system(size: 12)).foregroundColor(.dvSub)
+                    Text("Only the people invited can join, up to \(MEET_MAX_PEOPLE). Voices, video and chat are encrypted end to end: our servers pass them on but can't see or hear them.")
+                        .font(.system(size: 12)).foregroundColor(.dvSub)
+                }
+                Button(action: { onStart(squad, title.trimmingCharacters(in: .whitespaces)) }) {
+                    Text(squad.isEmpty ? "Start meeting" : "Start meeting with \(squad.count)")
+                        .font(.system(size: 16, weight: .semibold)).foregroundColor(.white)
+                        .frame(maxWidth: .infinity).padding(.vertical, 14)
+                        .background(meetBlue).clipShape(Capsule())
+                }
+            }
+            .padding(20)
+        }
+        .background(Color.white)
+    }
+}
+
+/// "Maya invited you to a meeting": Join, or Not now (it stays in the row at the top of Chats to join later).
+struct MeetInviteCard: View {
+    let inv: MeetInvite
+    let onJoin: () -> Void
+    let onDismiss: () -> Void
+    var body: some View {
+        HStack(spacing: 12) {
+            Avatar(inv.fromName, 44)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("\(inv.fromName) invited you to a meeting").font(.system(size: 15, weight: .semibold)).foregroundColor(.dvInk).lineLimit(2)
+                Text(inv.title.isEmpty ? "Video meeting · encrypted end to end" : inv.title)
+                    .font(.system(size: 12)).foregroundColor(.dvSub).lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            Button(action: onDismiss) {
+                Text("Not now").font(.system(size: 14)).foregroundColor(.dvSub).padding(.horizontal, 8).padding(.vertical, 6)
+            }
+            .buttonStyle(.plain)
+            Button(action: onJoin) {
+                Text("Join").font(.system(size: 14, weight: .semibold)).foregroundColor(.white)
+                    .padding(.horizontal, 16).padding(.vertical, 7).background(joinGreen).clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14).padding(.vertical, 12)
+        .background(Color.white).clipShape(RoundedRectangle(cornerRadius: 18))
+        .shadow(color: .black.opacity(0.18), radius: 12, y: 4)
+        .padding(.horizontal, 12)
+    }
+}
+
+/// A joinable meeting in the "who is live" row: a blue ring with a camera tag.
+struct MeetRingAvatar: View {
+    let name: String
+    let size: CGFloat
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            Avatar(name, size - 10)
+                .frame(width: size, height: size)
+                .overlay(Circle().strokeBorder(LinearGradient(colors: [Color(hex: 0x2F9BF0), Color(hex: 0x2FB4A0)],
+                                                              startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 2))
+            Image(systemName: "video.fill").font(.system(size: 8, weight: .bold)).foregroundColor(.white)
+                .padding(.horizontal, 6).padding(.vertical, 2)
+                .background(meetBlue).clipShape(RoundedRectangle(cornerRadius: 4))
+                .padding(2).background(Color.white).clipShape(RoundedRectangle(cornerRadius: 5))
+                .offset(y: 8)
+        }
+    }
+}
+
+// ───────────────────────────── in the meeting ─────────────────────────────────────
+
+/// The meeting: everyone's picture, my controls, chat and people. Full screen, or a small pill at
+/// the top while the app is used underneath (`full` false).
+struct MeetView: View {
+    @ObservedObject var session: MeetSession
+    let full: Bool
+    let onMinimize: () -> Void
+    let onExpand: () -> Void
+    @State private var toast: String?
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            if case .ended(let reason) = session.status {
+                if let reason { MeetEndedView(reason: reason) { MeetHost.shared.close(session) } }
+            } else if full {
+                MeetFullView(session: session, onMinimize: onMinimize)
+            } else {
+                MeetPill(session: session, onExpand: onExpand)
+            }
+            if let t = toast {
+                Text(t).font(.system(size: 14, weight: .semibold)).foregroundColor(.white).multilineTextAlignment(.center)
+                    .padding(.horizontal, 16).padding(.vertical, 10)
+                    .background(Color.black.opacity(0.8)).clipShape(Capsule())
+                    .padding(.top, full ? 90 : 96).padding(.horizontal, 24)
+                    .allowsHitTesting(false)
+            }
+        }
+        .task { await askAndBegin() }
+        .onChange(of: session.notice) { _, n in
+            guard let n else { return }
+            session.clearNotice()
+            toast = n
+            Task {
+                try? await Task.sleep(nanoseconds: 3_500_000_000)
+                if toast == n { toast = nil }
+            }
+        }
+    }
+
+    /// The camera and the microphone, asked for once; then the meeting starts with what was allowed.
+    private func askAndBegin() async {
+        let cam = await allowed(.video)
+        let mic = await allowed(.audio)
+        session.begin(micOk: mic, camOk: cam)
+    }
+
+    private func allowed(_ type: AVMediaType) async -> Bool {
+        switch AVCaptureDevice.authorizationStatus(for: type) {
+        case .authorized: return true
+        case .notDetermined: return await AVCaptureDevice.requestAccess(for: type)
+        default: return false
+        }
+    }
+}
+
+private struct MeetEndedView: View {
+    let reason: String
+    let onClose: () -> Void
+    var body: some View {
+        VStack(spacing: 0) {
+            Spacer()
+            Image(systemName: "phone.down.fill").font(.system(size: 40)).foregroundColor(meetSub)
+            Text(reason).font(.system(size: 18, weight: .semibold)).foregroundColor(.white).multilineTextAlignment(.center)
+                .padding(.top, 16)
+            Button(action: onClose) {
+                Text("Close").font(.system(size: 16, weight: .semibold)).foregroundColor(.dvInk)
+                    .padding(.horizontal, 36).padding(.vertical, 12).background(Color.white).clipShape(Capsule())
+            }
+            .padding(.top, 28)
+            Spacer()
+        }
+        .padding(32)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(meetBg.ignoresSafeArea())
+    }
+}
+
+/// Minimised: a small pill at the top; tap to go back in.
+private struct MeetPill: View {
+    @ObservedObject var session: MeetSession
+    let onExpand: () -> Void
+    var body: some View {
+        HStack {
+            Spacer()
+            Button(action: onExpand) {
+                HStack(spacing: 8) {
+                    Circle().fill(joinGreen).frame(width: 8, height: 8)
+                    Text("Meeting · \(max(1, session.people.count))").font(.system(size: 14, weight: .semibold)).foregroundColor(.white)
+                    if !session.mic {
+                        Image(systemName: "mic.slash.fill").font(.system(size: 13)).foregroundColor(meetSub)
+                    }
+                }
+                .padding(.horizontal, 14).padding(.vertical, 9)
+                .background(meetBg).clipShape(Capsule())
+                .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Back to the meeting")
+        }
+        .padding(.top, 6).padding(.trailing, 12)
+    }
+}
+
+private enum MeetSheet: String, Identifiable {
+    case chat, people, invite
+    var id: String { rawValue }
+}
+
+private struct MeetFullView: View {
+    @ObservedObject var session: MeetSession
+    let onMinimize: () -> Void
+    @State private var now = Date()
+    @State private var sheet: MeetSheet?
+    @State private var reacting = false
+    @State private var confirmLeave = false
+    @State private var removing: MeetPerson?
+    private let tick = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
+
+    var body: some View {
+        let people = session.people
+        // Until the node's roster arrives, I'm the only one I know of.
+        let me = people.first { $0.me } ?? MeetPerson(id: session.myId, name: "You", host: session.isHost, mic: session.mic,
+                                                       cam: session.cam, hand: session.hand, me: true)
+        let others = people.filter { !$0.me }
+        VStack(spacing: 0) {
+            header(people)
+            ZStack(alignment: .bottomTrailing) {
+                if others.isEmpty {
+                    tile(me, others)
+                    waiting.frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if others.count == 1 {
+                    tile(others[0], others)
+                    tile(me, others, overlay: true).frame(width: 104, height: 156).padding(10)
+                } else if people.count <= 6 {
+                    let cols = people.count <= 2 ? 1 : 2
+                    let all = others + [me]
+                    VStack(spacing: 6) {
+                        ForEach(Array(stride(from: 0, to: all.count, by: cols)), id: \.self) { start in
+                            HStack(spacing: 6) {
+                                ForEach(all[start..<min(start + cols, all.count)]) { p in tile(p, others) }
+                            }
+                        }
+                    }
+                } else {
+                    ScrollView {
+                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], spacing: 6) {
+                            ForEach(others + [me]) { p in tile(p, others).frame(height: 210) }
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(.horizontal, 8).padding(.vertical, 6)
+
+            if reacting {
+                HStack(spacing: 0) {
+                    ForEach(REACTIONS, id: \.self) { e in
+                        Button(action: { session.react(e); reacting = false }) { Text(e).font(.system(size: 28)).padding(6) }
+                            .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 8).padding(.vertical, 4).background(tileBg).clipShape(Capsule())
+                .padding(.bottom, 6)
+            }
+            controls(others)
+        }
+        .background(meetBg.ignoresSafeArea())
+        .onReceive(tick) { now = $0 }
+        // a video meeting keeps the screen on
+        .onAppear { UIApplication.shared.isIdleTimerDisabled = true }
+        .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
+        .sheet(item: $sheet) { s in
+            switch s {
+            case .chat: MeetChatSheet(session: session)
+            case .people:
+                MeetPeopleSheet(session: session, onInvite: { sheet = .invite }, onRemove: { p in
+                    sheet = nil
+                    // the question comes once the sheet has gone
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { removing = p }
+                })
+            case .invite: MeetInviteSheet(session: session) { sheet = nil }
+            }
+        }
+        .alert("Leave the meeting?", isPresented: $confirmLeave) {
+            Button("End for everyone", role: .destructive) { session.leave(endForAll: true) }
+            Button("Leave") { session.leave() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("End it for everyone, or leave and let the others carry on without you.")
+        }
+        .alert(removing.map { "Remove \($0.name)?" } ?? "", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } })) {
+            Button("Remove", role: .destructive) {
+                if let p = removing { session.remove(p.id) }
+                removing = nil
+            }
+            Button("Cancel", role: .cancel) { removing = nil }
+        } message: {
+            Text("They leave the meeting at once and can't come back into it.")
+        }
+    }
+
+    // top: minimise, name and time, flip camera, people
+    private func header(_ people: [MeetPerson]) -> some View {
+        HStack(spacing: 4) {
+            Button(action: onMinimize) {
+                Image(systemName: "chevron.down").font(.system(size: 18, weight: .semibold)).foregroundColor(.white).frame(width: 44, height: 44)
+            }
+            .accessibilityLabel("Minimise")
+            VStack(alignment: .leading, spacing: 2) {
+                Text(session.title.isEmpty ? (session.isHost ? "Your meeting" : "\(session.hostName)'s meeting") : session.title)
+                    .font(.system(size: 16, weight: .semibold)).foregroundColor(.white).lineLimit(1)
+                HStack(spacing: 4) {
+                    Image(systemName: "lock.fill").font(.system(size: 10)).foregroundColor(meetSub)
+                    Text(statusText).font(.system(size: 12)).foregroundColor(meetSub).monospacedDigit()
+                }
+            }
+            Spacer()
+            if session.cam && session.localVideo != nil {
+                Button(action: { session.flipCamera() }) {
+                    Image(systemName: "arrow.triangle.2.circlepath.camera").font(.system(size: 18)).foregroundColor(.white).frame(width: 44, height: 44)
+                }
+                .accessibilityLabel("Switch camera")
+            }
+            Button(action: { sheet = .people }) {
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: "person.2.fill").font(.system(size: 17)).foregroundColor(.white).frame(width: 44, height: 44)
+                    if people.count > 1 {
+                        Text("\(people.count)").font(.system(size: 10, weight: .bold)).foregroundColor(.white)
+                            .padding(.horizontal, 5).padding(.vertical, 1).background(meetBlue).clipShape(Capsule())
+                            .offset(x: -2, y: 6)
+                    }
+                }
+            }
+            .accessibilityLabel("People")
+        }
+        .padding(.horizontal, 4).padding(.top, 4)
+    }
+
+    private var statusText: String {
+        switch session.status {
+        case .connecting: return "Joining…"
+        case .reconnecting: return "Reconnecting…"
+        default: return meetClock(max(0, Int(now.timeIntervalSince(session.startedAt))))
+        }
+    }
+
+    private var waiting: some View {
+        VStack(spacing: 12) {
+            Text("Waiting for others to join").font(.system(size: 15, weight: .semibold)).foregroundColor(.white)
+            Button(action: { sheet = .invite }) {
+                HStack(spacing: 6) {
+                    Image(systemName: "person.badge.plus").font(.system(size: 15))
+                    Text("Invite people").font(.system(size: 14, weight: .semibold))
+                }
+                .foregroundColor(.dvInk).padding(.horizontal, 16).padding(.vertical, 8).background(Color.white).clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 22).padding(.vertical, 16)
+        .background(meetBg.opacity(0.7)).clipShape(RoundedRectangle(cornerRadius: 16))
+    }
+
+    private func tile(_ p: MeetPerson, _ others: [MeetPerson], overlay: Bool = false) -> some View {
+        var shown = p
+        if p.me {
+            shown.mic = session.mic
+            shown.cam = session.cam
+            shown.hand = session.hand
+        }
+        let reaction = session.reactions[p.id].flatMap { now.timeIntervalSince($0.at) < REACTION_S ? $0 : nil }
+        return MeetTile(p: shown, track: p.me ? session.localVideo : session.videos[p.id],
+                        mirror: p.me && session.frontCamera, speaking: session.speaker == p.id && !others.isEmpty,
+                        reaction: reaction, overlay: overlay)
+    }
+
+    // my controls
+    private func controls(_ others: [MeetPerson]) -> some View {
+        HStack {
+            MeetControl(icon: session.mic ? "mic.fill" : "mic.slash.fill", label: session.mic ? "Mute" : "Unmute", on: session.mic) {
+                session.setMic(!session.mic)
+            }
+            Spacer()
+            MeetControl(icon: session.cam ? "video.fill" : "video.slash.fill", label: session.cam ? "Camera off" : "Camera on",
+                        on: session.cam, enabled: session.localVideo != nil || session.cam) {
+                session.setCam(!session.cam)
+            }
+            Spacer()
+            MeetControl(icon: "face.smiling", label: "React", on: !reacting) { reacting.toggle() }
+            Spacer()
+            MeetControl(icon: "hand.raised.fill", label: session.hand ? "Lower hand" : "Raise hand", on: !session.hand, lit: session.hand) {
+                session.setHand(!session.hand)
+            }
+            Spacer()
+            MeetControl(icon: "bubble.left.fill", label: "Chat", on: true, badge: session.unread) { sheet = .chat }
+            Spacer()
+            Button(action: {
+                if session.isHost {
+                    // the host alone: nobody to carry on, so it ends (invites stop showing)
+                    if others.isEmpty { session.leave(endForAll: true) } else { confirmLeave = true }
+                } else {
+                    session.leave()
+                }
+            }) {
+                Image(systemName: "phone.down.fill").font(.system(size: 22)).foregroundColor(.white)
+                    .frame(width: 52, height: 52).background(meetRed).clipShape(Circle())
+            }
+            .accessibilityLabel("Leave")
+        }
+        .padding(.horizontal, 16).padding(.top, 6).padding(.bottom, 16)
+    }
+}
+
+/// One round control under the pictures: dark when on, white when off.
+private struct MeetControl: View {
+    let icon: String
+    let label: String
+    let on: Bool
+    var enabled = true
+    var lit = false
+    var badge = 0
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: icon).font(.system(size: 19))
+                    .foregroundColor(!enabled ? meetSub : (lit ? .dvInk : (on ? .white : .dvInk)))
+                    .frame(width: 48, height: 48)
+                    .background(lit ? handYellow : (on ? tileBg : Color.white)).clipShape(Circle())
+                if badge > 0 {
+                    Text(badge > 9 ? "9+" : "\(badge)").font(.system(size: 10, weight: .bold)).foregroundColor(.white)
+                        .padding(.horizontal, 5).padding(.vertical, 1).background(meetBlue).clipShape(Capsule())
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .accessibilityLabel(label)
+    }
+}
+
+/// One person's picture (or their initials while their camera is off), name, mic, hand, reaction.
+private struct MeetTile: View {
+    let p: MeetPerson
+    let track: RTCVideoTrack?
+    let mirror: Bool
+    let speaking: Bool
+    let reaction: MeetReaction?
+    let overlay: Bool
+    var body: some View {
+        ZStack {
+            tileBg
+            if let track, p.cam {
+                MeetVideo(track: track, mirror: mirror)
+            } else {
+                Avatar(p.name, overlay ? 48 : 72)
+            }
+            VStack {
+                if p.hand {
+                    HStack {
+                        Image(systemName: "hand.raised.fill").font(.system(size: 14)).foregroundColor(.dvInk)
+                            .padding(6).background(handYellow).clipShape(Circle())
+                        Spacer()
+                    }
+                }
+                Spacer()
+                HStack {
+                    HStack(spacing: 4) {
+                        if !p.mic { Image(systemName: "mic.slash.fill").font(.system(size: 11)).foregroundColor(.white) }
+                        if !overlay {
+                            Text(p.name + (p.host && !p.me ? " · host" : "")).font(.system(size: 12)).foregroundColor(.white).lineLimit(1)
+                        } else if p.mic {
+                            Text("You").font(.system(size: 11)).foregroundColor(.white)
+                        }
+                    }
+                    .padding(.horizontal, 8).padding(.vertical, 4).background(Color.black.opacity(0.6))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    Spacer()
+                }
+            }
+            .padding(8)
+            if let reaction { Text(reaction.emoji).font(.system(size: overlay ? 30 : 48)) }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(speaking ? meetBlue : Color.clear, lineWidth: 2))
+    }
+}
+
+/// A person's video, drawn by WebRTC straight into a Metal view (no copies through SwiftUI).
+private struct MeetVideo: UIViewRepresentable {
+    let track: RTCVideoTrack
+    let mirror: Bool
+
+    final class Coordinator {
+        var track: RTCVideoTrack?
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> RTCMTLVideoView {
+        let v = RTCMTLVideoView(frame: .zero)
+        v.videoContentMode = .scaleAspectFill
+        v.clipsToBounds = true
+        track.add(v)
+        context.coordinator.track = track
+        return v
+    }
+
+    func updateUIView(_ v: RTCMTLVideoView, context: Context) {
+        if context.coordinator.track !== track {
+            context.coordinator.track?.remove(v)
+            track.add(v)
+            context.coordinator.track = track
+        }
+        v.transform = mirror ? CGAffineTransform(scaleX: -1, y: 1) : .identity
+    }
+
+    static func dismantleUIView(_ v: RTCMTLVideoView, coordinator: Coordinator) {
+        coordinator.track?.remove(v)
+        coordinator.track = nil
+    }
+}
+
+// ───────────────────────────── sheets ─────────────────────────────────────
+
+private struct MeetChatSheet: View {
+    @ObservedObject var session: MeetSession
+    @Environment(\.dismiss) private var dismiss
+    @State private var draft = ""
+    @State private var why: String?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            sheetHeader("Chat") { dismiss() }
+            if session.chat.isEmpty {
+                Spacer()
+                Text("Messages here are only for the people in this meeting, encrypted end to end.")
+                    .font(.system(size: 13)).foregroundColor(.dvSub).multilineTextAlignment(.center).padding(32)
+                Spacer()
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(spacing: 8) {
+                            ForEach(session.chat) { m in
+                                VStack(alignment: m.mine ? .trailing : .leading, spacing: 2) {
+                                    if !m.mine { Text(m.name).font(.system(size: 11)).foregroundColor(.dvSub).padding(.leading, 4) }
+                                    Text(m.text).font(.system(size: 15)).foregroundColor(m.mine ? .white : .dvInk)
+                                        .padding(.horizontal, 12).padding(.vertical, 8)
+                                        .background(m.mine ? meetBlue : fieldBg).clipShape(RoundedRectangle(cornerRadius: 16))
+                                }
+                                .frame(maxWidth: .infinity, alignment: m.mine ? .trailing : .leading)
+                                .id(m.n)
+                            }
+                        }
+                        .padding(.horizontal, 16).padding(.vertical, 8)
+                    }
+                    .onAppear { if let last = session.chat.last { proxy.scrollTo(last.n, anchor: .bottom) } }
+                    .onChange(of: session.chat.count) { _, _ in
+                        if let last = session.chat.last { withAnimation { proxy.scrollTo(last.n, anchor: .bottom) } }
+                    }
+                }
+            }
+            if let why { Text(why).font(.system(size: 12)).foregroundColor(meetRed).padding(.top, 4) }
+            HStack(spacing: 8) {
+                TextField("Message everyone", text: $draft, axis: .vertical)
+                    .lineLimit(1...4).font(.system(size: 15))
+                    .padding(.horizontal, 14).padding(.vertical, 10).background(fieldBg).clipShape(RoundedRectangle(cornerRadius: 20))
+                    .onChange(of: draft) { _, v in if v.count > MEET_CHAT_MAX { draft = String(v.prefix(MEET_CHAT_MAX)) } }
+                    .onSubmit(send)
+                Button(action: send) {
+                    Image(systemName: "paperplane.fill").font(.system(size: 20))
+                        .foregroundColor(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .dvSub : meetBlue)
+                }
+                .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .accessibilityLabel("Send")
+            }
+            .padding(.horizontal, 16).padding(.top, 6).padding(.bottom, 12)
+        }
+        .onAppear { session.chatSeen() }
+        .onChange(of: session.chat.count) { _, _ in session.chatSeen() }
+        .presentationDetents([.fraction(0.72), .large])
+    }
+
+    private func send() {
+        if let w = session.say(draft) { why = w } else { draft = ""; why = nil }
+    }
+}
+
+private struct MeetPeopleSheet: View {
+    @ObservedObject var session: MeetSession
+    let onInvite: () -> Void
+    let onRemove: (MeetPerson) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        let people = session.people
+        // raised hands first, then me, then everyone else
+        let sorted = people.sorted { a, b in a.hand != b.hand ? a.hand : (a.me != b.me ? a.me : false) }
+        VStack(spacing: 0) {
+            sheetHeader("People · \(people.count)", { dismiss() }) {
+                if session.isHost && people.count > 1 {
+                    Button("Mute all") { session.muteAll() }.font(.system(size: 15)).foregroundColor(.dvInk)
+                }
+                if people.count < MEET_MAX_PEOPLE {
+                    Button("Invite", action: onInvite).font(.system(size: 15, weight: .semibold)).foregroundColor(meetBlue)
+                }
+            }
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(sorted) { p in
+                        HStack(spacing: 12) {
+                            Avatar(p.name, 40)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(p.name).font(.system(size: 16)).foregroundColor(.dvInk).lineLimit(1)
+                                if p.host { Text("Host").font(.system(size: 12)).foregroundColor(.dvSub) }
+                            }
+                            Spacer()
+                            if p.hand { Image(systemName: "hand.raised.fill").font(.system(size: 15)).foregroundColor(Color(hex: 0xE0A200)) }
+                            Image(systemName: p.mic ? "mic.fill" : "mic.slash.fill").font(.system(size: 15)).foregroundColor(p.mic ? .dvInk : .dvSub)
+                            Image(systemName: p.cam ? "video.fill" : "video.slash.fill").font(.system(size: 14)).foregroundColor(p.cam ? .dvInk : .dvSub)
+                            if session.isHost && !p.me {
+                                Button(action: { onRemove(p) }) {
+                                    Text("Remove").font(.system(size: 13)).foregroundColor(meetRed).padding(.horizontal, 8).padding(.vertical, 5)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 20).padding(.vertical, 10)
+                    }
+                }
+            }
+        }
+        .presentationDetents([.fraction(0.72), .large])
+    }
+}
+
+private struct MeetInviteSheet: View {
+    @ObservedObject var session: MeetSession
+    let onClose: () -> Void
+    @State private var picked = Set<String>()
+
+    var body: some View {
+        let inMeeting = Set(session.people.map { $0.id })
+        let open = LiveMe.current.friends.filter { !inMeeting.contains($0.identityPub) }
+        let room = max(0, MEET_MAX_PEOPLE - max(1, session.people.count))
+        let chosen = open.filter { picked.contains($0.identityPub) }
+        VStack(spacing: 0) {
+            sheetHeader("Invite to the meeting", onClose)
+            if open.isEmpty {
+                Spacer()
+                Text("Everyone in your contacts is here already.").font(.system(size: 14)).foregroundColor(.dvSub).padding(32)
+                Spacer()
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(open, id: \.identityPub) { f in
+                            let on = picked.contains(f.identityPub)
+                            let full = !on && picked.count >= room
+                            HStack(spacing: 12) {
+                                Avatar(f.name, 40)
+                                Text(f.name).font(.system(size: 16)).foregroundColor(full ? .dvSub : .dvInk).lineLimit(1)
+                                Spacer()
+                                Image(systemName: on ? "checkmark.circle.fill" : "circle").font(.system(size: 24)).foregroundColor(on ? meetBlue : .dvSub)
+                            }
+                            .padding(.horizontal, 20).padding(.vertical, 10)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                if on { picked.remove(f.identityPub) } else if !full { picked.insert(f.identityPub) }
+                            }
+                        }
+                    }
+                }
+            }
+            Button(action: {
+                session.invite(chosen)
+                onClose()
+            }) {
+                Text(chosen.isEmpty ? "Pick who to invite" : "Send \(chosen.count) invite\(chosen.count == 1 ? "" : "s")")
+                    .font(.system(size: 16, weight: .semibold)).foregroundColor(.white)
+                    .frame(maxWidth: .infinity).padding(.vertical, 14)
+                    .background(chosen.isEmpty ? Color.dvSub : meetBlue).clipShape(Capsule())
+            }
+            .disabled(chosen.isEmpty)
+            .padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 16)
+        }
+        .presentationDetents([.fraction(0.72), .large])
+    }
+}
+
+private func sheetHeader(_ title: String, _ onClose: @escaping () -> Void) -> some View {
+    sheetHeader(title, onClose) { EmptyView() }
+}
+
+private func sheetHeader<Actions: View>(_ title: String, _ onClose: @escaping () -> Void, @ViewBuilder actions: () -> Actions) -> some View {
+    HStack(spacing: 12) {
+        Text(title).font(.system(size: 18, weight: .bold)).foregroundColor(.dvInk)
+        Spacer()
+        actions()
+        Button(action: onClose) {
+            Image(systemName: "xmark").font(.system(size: 16, weight: .semibold)).foregroundColor(.dvInk).frame(width: 36, height: 36)
+        }
+        .accessibilityLabel("Close")
+    }
+    .padding(.leading, 20).padding(.trailing, 8).padding(.top, 14).padding(.bottom, 4)
+}

@@ -14,8 +14,10 @@ android {
         versionCode = 1
         versionName = "0.1.0"
         ndk {
-            // Which ABIs the app ships; must match what cargo-ndk builds into jniLibs.
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+            // Which ABIs the app ships; must match what cargo-ndk builds into jniLibs (arm64-v8a + x86_64).
+            // WebRTC (meetings) brings an armeabi-v7a library too; shipping it without our own core for
+            // that ABI would let a 32-bit phone install the app and crash when it loads seal_ffi.
+            abiFilters += listOf("arm64-v8a", "x86_64")
         }
     }
 
@@ -67,5 +69,9 @@ dependencies {
     implementation("androidx.media3:media3-transformer:$media3")
     implementation("androidx.media3:media3-effect:$media3")
     implementation("androidx.media3:media3-common:$media3")
+    // Meetings (Meet.kt): WebRTC for the phone side of a call (echo cancelling, noise suppression,
+    // jitter buffer, hardware video codecs) and FrameCryptor, which encrypts every frame end to end
+    // with the meeting key. The meeting node is our own (meet-node, Rust). AAR sha1 9bb8c31b.
+    implementation("io.github.webrtc-sdk:android:150.7871.09")
     testImplementation("junit:junit:4.13.2")
 }

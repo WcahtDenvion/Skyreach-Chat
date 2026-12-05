@@ -1,0 +1,18 @@
+[package]
+name = "meet-node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Denvion Meet: the meeting media node. Forwards each person's end-to-end encrypted audio and video to the others in their meeting (an SFU), checks signed meeting passes, carries the roster, speaker and host controls."
+
+[dependencies]
+seal-core = { path = "../seal-core" }
+# WebRTC in pure Rust (sans-IO): no C toolchain on the hosts.
+str0m = { version = "0.26", default-features = false, features = ["rust-crypto"] }
+tiny_http = "0.12"
+serde_json = "1"
+hex = "0.4"
+
+[[bin]]
+name = "denvion-meet"
+path = "src/main.rs"

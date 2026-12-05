@@ -260,6 +260,21 @@ enum SealCore {
         card.withCString { copy(ss_live_check_public($0)) }
     }
 
+    // ── meetings (Denvion Meet) ──
+
+    /// A new meeting I host: `{ok, room, nonce, key}`. Room = H(my identity || nonce); the
+    /// nonce stays on this phone (it proves I'm the host); the key goes in the invites.
+    static func meetNew(_ identitySeed: String) -> String {
+        identitySeed.withCString { copy(ss_meet_new($0)) }
+    }
+
+    /// My signed pass for the meeting node: `{ok, pass}`. `nonce` "" unless I host the meeting.
+    static func meetPass(_ identitySeed: String, _ room: String, _ nonce: String, _ name: String) -> String {
+        identitySeed.withCString { i in room.withCString { r in nonce.withCString { n in
+            name.withCString { m in copy(ss_meet_pass(i, r, n, m)) }
+        } } }
+    }
+
     /// Copy a Rust-owned C string into a Swift String and free the original.
     private static func copy(_ ptr: UnsafeMutablePointer<CChar>?) -> String {
         guard let ptr = ptr else { return "{}" }

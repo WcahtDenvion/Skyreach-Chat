@@ -21,6 +21,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <!-- Meetings: the call's voice path (echo cancelling) and the loudspeaker. -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 
     <application
@@ -44,6 +46,12 @@
             android:name=".LiveService"
             android:exported="false"
             android:foregroundServiceType="camera|microphone|mediaProjection" />
+
+        <!-- "In a meeting": keeps a meeting's microphone and camera going outside the app. -->
+        <service
+            android:name=".MeetService"
+            android:exported="false"
+            android:foregroundServiceType="camera|microphone" />
 
         <!-- Hands a DECRYPTED video to an external player. Scoped to files/media only, so
              seeds, transcripts and ciphertext chunks are never grantable. -->

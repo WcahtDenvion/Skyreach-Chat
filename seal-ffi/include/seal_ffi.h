@@ -176,6 +176,12 @@ char *ss_live_check_comment(const char *stream, const char *comment_json);
 char *ss_live_public_card(const char *identity_seed, const char *stream, const char *device_pub,
                           uint32_t epoch, const char *key, uint32_t ended, const char *meta);
 char *ss_live_check_public(const char *card);
+/* Meetings (Denvion Meet). ss_meet_new -> {ok, room, nonce, key}: a new meeting I host
+ * (room = H(my identity || nonce); key = the meeting's media + chat key, sent in invites).
+ * ss_meet_pass -> {ok, pass}: my signed pass for the meeting node; nonce "" unless I host it. */
+char *ss_meet_new(const char *identity_seed);
+char *ss_meet_pass(const char *identity_seed, const char *room, const char *nonce,
+                   const char *name);
 
 /* Free a string returned by any ss_* function. Safe on NULL. */
 void ss_free(char *ptr);

@@ -1090,6 +1090,15 @@ struct ContentView: View {
     @State private var liveFull = true
     /// "Live now": every public live on right now, anyone's.
     @State private var showLiveNow = false
+    // ── Meetings (Meet.swift) ──
+    /// The meeting I'm in, full screen or a pill over the app; the setup screen's Meeting side.
+    @ObservedObject private var meetHost = MeetHost.shared
+    @ObservedObject private var meetInvites = MeetInvites.shared
+    @State private var meetFull = true
+    @State private var meetSetup = false
+    /// Moves every 10 s, so an invite card goes away once it has rung long enough.
+    @State private var ringTick = 0
+    @State private var meetNote: String? = nil
     // ── Chats list + groups (ChatScreens.swift, Groups.swift) ──
     /// Bumped whenever a message or a group changes, so the chat list reads the store again.
     @State private var listTick = 0
@@ -1108,21 +1117,42 @@ struct ContentView: View {
 
     private var myIdentityPub: String { identity["identity_pub"] as? String ?? "" }
 
-    /// One live at a time on this phone: while I stream, Watch does nothing.
+    /// One live at a time on this phone: while I stream or I'm in a meeting, Watch does nothing.
     private func startWatching(_ inv: LiveInvite) {
-        guard liveHost.current == nil else { return }
+        guard liveHost.current == nil, meetHost.current == nil else { return }
         watchingLive = inv
         showLiveNow = false
         liveFull = true
     }
 
-    /// While I stream, Go live opens my live again instead of starting another.
+    /// While I stream (or I'm in a meeting), Go live opens it again instead of starting another.
     private func goLive(_ picked: Set<String>) {
-        if liveHost.current != nil {
+        if meetHost.current != nil {
+            meetFull = true
+        } else if liveHost.current != nil {
             liveFull = true
         } else {
             syncLiveMe()
             liveSetup = picked
+        }
+    }
+
+    /// Join a meeting I was invited to (the card, or its circle in the top row). Watching a live stops.
+    private func joinMeeting(_ inv: MeetInvite) {
+        syncLiveMe()
+        watchingLive = nil
+        if meetHost.join(inv) == nil {
+            showMeetNote("End your live first")
+        } else {
+            meetFull = true
+        }
+    }
+
+    private func showMeetNote(_ text: String) {
+        meetNote = text
+        Task {
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            if meetNote == text { meetNote = nil }
         }
     }
 
@@ -1325,6 +1355,11 @@ struct ContentView: View {
                     LiveInvites.shared.consider(item)
                     continue
                 }
+                // A meeting invite, or its end: Meet.swift
+                if item["meet"] != nil {
+                    MeetInvites.shared.consider(item)
+                    continue
+                }
                 // "A video is on its way": start pulling its locked pieces down now.
                 if item["prefetch"] != nil {
                     Prefetch.consider(item, myDevicePub: identity["device_pub"] as? String ?? "",
@@ -1377,11 +1412,22 @@ struct ContentView: View {
 
     var body: some View {
         // Under a full-screen live the app keeps its state but isn't drawn.
-        let liveCovers = liveFull && (liveHost.current != nil || watchingLive != nil)
+        let liveCovers = (liveFull && (liveHost.current != nil || watchingLive != nil)) || (meetFull && meetHost.current != nil)
         ZStack {
             Group {
-                if let setup = liveSetup {
-                    LiveSetupView(friends: LiveMe.current.friends, preselected: setup, onCancel: { liveSetup = nil }) { squad, title, mode in
+                if let setup = liveSetup, meetSetup {
+                    MeetSetupView(friends: LiveMe.current.friends, preselected: setup,
+                                  onCancel: { liveSetup = nil; meetSetup = false },
+                                  onLive: { meetSetup = false }) { invitees, title in
+                        liveSetup = nil
+                        meetSetup = false
+                        watchingLive = nil
+                        meetFull = true
+                        if meetHost.start(invitees: invitees, title: title) == nil { showMeetNote("End your live first") }
+                    }
+                } else if let setup = liveSetup {
+                    LiveSetupView(friends: LiveMe.current.friends, preselected: setup, onCancel: { liveSetup = nil },
+                                  onMeeting: { meetSetup = true }) { squad, title, mode in
                         liveSetup = nil
                         watchingLive = nil
                         liveFull = true
@@ -1496,15 +1542,19 @@ struct ContentView: View {
                         onReadAll: { for r in rows { Store.markThreadSeen(r.identityPub) }; listTick += 1 },
                         onGoLive: { goLive([]) },
                         onWatchLive: { startWatching($0) },
-                        onLiveNow: { showLiveNow = true }
+                        onLiveNow: { showLiveNow = true },
+                        onJoinMeeting: { joinMeeting($0) }
                     )
                 }
             }
             .opacity(liveCovers ? 0 : 1)
             .accessibilityHidden(liveCovers)
 
-            // The live on top: full screen, or floating while the app is used underneath.
-            if let host = liveHost.current {
+            // The meeting, or the live, on top: full screen, or floating while the app is used underneath.
+            if let meeting = meetHost.current {
+                MeetView(session: meeting, full: meetFull, onMinimize: { meetFull = false }, onExpand: { meetFull = true })
+                    .id(meeting.room)
+            } else if let host = liveHost.current {
                 LiveHostView(session: host, full: liveFull, onMinimize: { liveFull = false }, onExpand: { liveFull = true }) { summary in
                     liveHost.current = nil
                     liveFull = true
@@ -1518,6 +1568,27 @@ struct ContentView: View {
                     liveFull = true
                 }
                 .id(watch.stream)
+            }
+
+            // "Maya invited you to a meeting": while I'm not in one or streaming.
+            let _ = ringTick
+            if meetHost.current == nil, liveHost.current == nil, let ring = meetInvites.ringing.first {
+                VStack {
+                    MeetInviteCard(inv: ring, onJoin: { joinMeeting(ring) }, onDismiss: { meetInvites.dismiss(ring) })
+                        .padding(.top, 8)
+                    Spacer()
+                }
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+            if let note = meetNote {
+                VStack {
+                    Spacer()
+                    Text(note).font(.system(size: 14, weight: .semibold)).foregroundColor(.white)
+                        .padding(.horizontal, 16).padding(.vertical, 10)
+                        .background(Color.black.opacity(0.8)).clipShape(Capsule())
+                        .padding(.bottom, 110)
+                }
+                .allowsHitTesting(false)
             }
         }
         .fullScreenCover(isPresented: $showScanner) {
@@ -1547,6 +1618,15 @@ struct ContentView: View {
                 try? await Task.sleep(nanoseconds: 6_000_000_000)
             }
         }
+        // A meeting invite rings (the card) for two minutes: look again every 10 s.
+        .task {
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
+                ringTick += 1
+            }
+        }
+        // A new meeting (mine, or one I joined) opens full screen.
+        .onChange(of: meetHost.current?.room) { _, room in if room != nil { meetFull = true } }
     }
 }
 
@@ -1591,7 +1671,10 @@ struct ChatListView: View {
     var onGoLive: () -> Void = {}
     var onWatchLive: (LiveInvite) -> Void = { _ in }
     var onLiveNow: () -> Void = {}
+    var onJoinMeeting: (MeetInvite) -> Void = { _ in }
     @ObservedObject private var lives = LiveInvites.shared
+    @ObservedObject private var meets = MeetInvites.shared
+    @ObservedObject private var meetHost = MeetHost.shared
     @State private var filter = ListFilter.all
     @State private var query = ""
     @State private var confirm: Chat? = nil
@@ -1685,7 +1768,10 @@ struct ChatListView: View {
                         // not a banner each and no second bar (owner 2026-12-05).
                         LiveStrip(lives: lives.current, publicCount: lives.publicNow.count,
                                   onWatch: { inv in hideKeyboard(); onWatchLive(inv) },
-                                  onPublic: { hideKeyboard(); onLiveNow() })
+                                  onPublic: { hideKeyboard(); onLiveNow() },
+                                  // meetings I can join (not the one I'm in): first, with a blue ring
+                                  meetings: meets.joinable.filter { $0.room != meetHost.current?.room },
+                                  onJoinMeeting: { inv in hideKeyboard(); onJoinMeeting(inv) })
                         ForEach(rows.indices, id: \.self) { i in
                             let c = rows[i]
                             // Someone on the list who is live right now shows it on their row (owner 2026-12-05).
@@ -2614,6 +2700,11 @@ struct ConversationView: View {
             // A friend went live (or changed its key, or ended it): Live.swift
             if item["live"] != nil {
                 LiveInvites.shared.consider(item)
+                continue
+            }
+            // A meeting invite, or its end: Meet.swift
+            if item["meet"] != nil {
+                MeetInvites.shared.consider(item)
                 continue
             }
             // "A video is on its way": start pulling its locked pieces down now.

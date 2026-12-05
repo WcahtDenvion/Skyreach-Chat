@@ -188,6 +188,8 @@ internal fun ChatListScreen(
     var pressed by remember { mutableStateOf<Chat?>(null) }
     var confirm by remember { mutableStateOf<Chat?>(null) }
     val lives by LiveInvites.active.collectAsState()
+    val meets by MeetInvites.active.collectAsState()
+    val joinCtx = androidx.compose.ui.platform.LocalContext.current
     val focus = LocalFocusManager.current
     var searching by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
@@ -311,6 +313,13 @@ internal fun ChatListScreen(
                             LiveInvites.current(lives), LiveInvites.publicNow(lives).size,
                             onWatch = { focus.clearFocus(); onWatchLive(it) },
                             onPublic = { focus.clearFocus(); onLiveNow() },
+                            meetings = MeetInvites.joinable(meets).filter { MeetHost.current.value?.room != it.room },
+                            onJoinMeeting = { inv ->
+                                focus.clearFocus()
+                                if (MeetHost.join(joinCtx, inv) == null) android.widget.Toast.makeText(
+                                    joinCtx, "End your live or meeting first", android.widget.Toast.LENGTH_SHORT,
+                                ).show()
+                            },
                         )
                     }
                 }

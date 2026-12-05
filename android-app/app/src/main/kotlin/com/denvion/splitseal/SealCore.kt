@@ -55,6 +55,8 @@ object SealCore {
     private external fun nativeLiveCheckComment(stream: String, commentJson: String): String
     private external fun nativeLivePublicCard(identitySeed: String, stream: String, devicePub: String, epoch: Int, key: String, ended: Int, meta: String): String
     private external fun nativeLiveCheckPublic(card: String): String
+    private external fun nativeMeetNew(identitySeed: String): String
+    private external fun nativeMeetPass(identitySeed: String, room: String, nonce: String, name: String): String
 
     // ── Squad live (Live.kt; seal-ffi/src/live.rs) ──
 
@@ -99,6 +101,15 @@ object SealCore {
 
     /** Check a card from /lives -> {ok, stream, from, device, epoch, key, ts, ended, meta}. */
     fun liveCheckPublic(card: String): String = nativeLiveCheckPublic(card)
+
+    // ── Meetings (Meet.kt; seal-ffi/src/live.rs "meetings"; seal-core/src/meet.rs) ──
+
+    /** A meeting I host: `{ok, room, nonce, key}`. Keep the nonce: it proves I made the room. */
+    fun meetNew(identitySeed: String): String = nativeMeetNew(identitySeed)
+
+    /** My signed pass for the meeting node: `{ok, pass}`. `nonce` "" unless I host the meeting. */
+    fun meetPass(identitySeed: String, room: String, nonce: String, name: String): String =
+        nativeMeetPass(identitySeed, room, nonce, name)
 
     /** `{ "protocol":"DSCP-2", "version":2, "chain_id":7789 }` */
     fun version(): String = nativeVersion()

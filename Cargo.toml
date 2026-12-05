@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["seal-crypto", "seal-core", "seal-ffi", "wcaht-seal-sdk"]
+members = ["seal-crypto", "seal-core", "seal-ffi", "wcaht-seal-sdk", "meet-node"]
 
 [workspace.package]
 version = "0.1.0"
@@ -24,3 +24,10 @@ license = "Apache-2.0"
 opt-level = "z"
 lto = true
 codegen-units = 1
+
+# The meeting node forwards media in real time: optimise it for speed, not size.
+[profile.release.package.meet-node]
+opt-level = 3
+
+[profile.release.package.str0m]
+opt-level = 3

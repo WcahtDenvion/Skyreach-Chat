@@ -1366,6 +1366,20 @@ private fun App(proto: String) {
     val chatOnScreen = openChat != null && liveSetup == null && !showLiveNow &&
         naming == null && pickingFor == null && groupInfo == null
     val hosting by LiveHost.current.collectAsState()
+    /** The meeting I'm in (Meet.kt), full screen or a pill over the app; the setup screen's Meeting side. */
+    val meeting by MeetHost.current.collectAsState()
+    var meetFull by remember { mutableStateOf(true) }
+    var meetSetup by remember { mutableStateOf(false) }
+    LaunchedEffect(meeting) { if (meeting != null) meetFull = true }
+    val meetInvites by MeetInvites.active.collectAsState()
+    // a new invite shows as a card for two minutes: look again now and then
+    var ringTick by remember { mutableStateOf(0) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(10_000)
+            ringTick++
+        }
+    }
     // Public lives (anyone's, listed on the relays): checked every few seconds while the app is open.
     LaunchedEffect(Unit) {
         while (true) {
@@ -1388,13 +1402,17 @@ private fun App(proto: String) {
     }
     // One live at a time on this phone: while I stream, Watch does nothing; Go live opens mine.
     val startWatching: (LiveInvite) -> Unit = { inv ->
-        if (LiveHost.current.value == null) {
+        if (LiveHost.current.value == null && MeetHost.current.value == null) {
             watchingLive = inv
             liveFull = true
         }
     }
     val goLive: (Set<String>) -> Unit = { picked ->
-        if (LiveHost.current.value != null) liveFull = true else liveSetup = picked
+        when {
+            MeetHost.current.value != null -> meetFull = true
+            LiveHost.current.value != null -> liveFull = true
+            else -> liveSetup = picked
+        }
     }
 
     // ── Always-on inbox poll (whenever no chat is on screen) ──
@@ -1429,6 +1447,11 @@ private fun App(proto: String) {
                         ctx, item, identity.optString("device_pub"),
                         contacts.map { it.identityPub }.toSet(),
                     ) { it in seenGlobal }
+                    continue
+                }
+                // A meeting invite, or its end: Meet.kt
+                if (item.has("meet")) {
+                    MeetInvites.consider(item)
                     continue
                 }
                 // A friend went live (or changed the key, or ended): Live.kt
@@ -1690,14 +1713,28 @@ private fun App(proto: String) {
     val setup = liveSetup
     // Under a full-screen live the app keeps its state but isn't drawn: each video frame
     // would otherwise redraw the whole screen beneath it.
-    val liveCovers = liveFull && (host != null || watch != null)
+    val liveCovers = (liveFull && (host != null || watch != null)) || (meetFull && meeting != null)
     Box(Modifier.fillMaxSize()) {
         Box(Modifier.fillMaxSize().graphicsLayer { alpha = if (liveCovers) 0f else 1f }) {
             when {
+                setup != null && meetSetup -> MeetSetupScreen(
+                    friends = LiveMe.friends,
+                    preselected = setup,
+                    onCancel = { liveSetup = null; meetSetup = false },
+                    onLive = { meetSetup = false },
+                ) { invitees, title ->
+                    liveSetup = null
+                    meetSetup = false
+                    watchingLive = null
+                    if (MeetHost.start(ctx, invitees, title) == null) {
+                        android.widget.Toast.makeText(ctx, "End your live first", android.widget.Toast.LENGTH_SHORT).show()
+                    }
+                }
                 setup != null -> LiveSetupScreen(
                     friends = LiveMe.friends,
                     preselected = setup,
                     onCancel = { liveSetup = null },
+                    onMeeting = { meetSetup = true },
                 ) { squad, title, mode, screen ->
                     liveSetup = null
                     watchingLive = null
@@ -1884,6 +1921,24 @@ private fun App(proto: String) {
                 liveFull = true
             }
         }
+        meeting?.let { m ->
+            MeetScreen(m, full = meetFull, onMinimize = { meetFull = false }, onExpand = { meetFull = true })
+        }
+        // "Maya invited you to a meeting": while I'm not in one or streaming
+        val ringing = remember(meetInvites, ringTick, meeting, host) {
+            if (meeting == null && host == null) MeetInvites.ringing(meetInvites).firstOrNull() else null
+        }
+        if (ringing != null) MeetInviteCard(
+            ringing,
+            onJoin = {
+                watchingLive = null
+                if (MeetHost.join(ctx, ringing) == null) {
+                    android.widget.Toast.makeText(ctx, "End your live first", android.widget.Toast.LENGTH_SHORT).show()
+                }
+            },
+            onDismiss = { MeetInvites.dismiss(ringing) },
+            modifier = Modifier.align(Alignment.TopCenter).padding(top = 44.dp),
+        )
     }
 }
 
@@ -2554,6 +2609,10 @@ private fun ConversationScreen(
                         ctx, item, myDevicePub,
                         loadContacts(store).map { it.identityPub }.toSet(),
                     ) { it in seen }
+                    continue
+                }
+                if (item.has("meet")) {
+                    MeetInvites.consider(item) // a meeting invite: Meet.kt
                     continue
                 }
                 if (item.has("live")) {

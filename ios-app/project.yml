@@ -2,6 +2,13 @@ name: SplitSeal
 options:
   deploymentTarget:
     iOS: "18.1"
+packages:
+  # Denvion Meet (Meet.swift): libwebrtc for meetings (echo cancelling, jitter buffer, encrypted
+  # frames with RTCFrameCryptor). The same WebRTC build (150.7871.09) as the Android app, from the
+  # webrtc-sdk project. It talks only to our own meeting node (meet-node), not to any service.
+  WebRTC:
+    url: https://github.com/webrtc-sdk/Specs
+    exactVersion: 150.7871.09
 settings:
   base:
     PRODUCT_BUNDLE_IDENTIFIER: com.denvion.splitseal
@@ -15,6 +22,8 @@ targets:
     platform: iOS
     sources:
       - path: SplitSeal
+    dependencies:
+      - package: WebRTC
     # The five backend services (relay/gateways/directory) are plain http on a raw IP and the
     # host is user-configurable in Settings, so no NSExceptionDomains entry can cover it.
     # Without this, ATS silently kills every URLSession call: sends hang on "Sealing…" and the
@@ -24,7 +33,7 @@ targets:
       properties:
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
-        # A live keeps going (microphone, chat, uploads) when the streamer leaves the app:
+        # A live or a meeting keeps going (microphone, chat, uploads) when I leave the app:
         # recording sound in the background keeps the app running. The camera still stops.
         UIBackgroundModes:
           - audio
@@ -32,8 +41,8 @@ targets:
       base:
         PRODUCT_NAME: SplitSeal
         GENERATE_INFOPLIST_FILE: true
-        INFOPLIST_KEY_NSCameraUsageDescription: "Take photos and record videos to send, go live to the friends you pick, and scan a contact's Denvion QR code to add them."
-        INFOPLIST_KEY_NSMicrophoneUsageDescription: "Record sound with the videos you send and when you go live."
+        INFOPLIST_KEY_NSCameraUsageDescription: "Take photos and record videos to send, go live to the friends you pick, show your video in meetings, and scan a contact's Denvion QR code to add them."
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: "Record sound with the videos you send, when you go live, and to talk in meetings."
         INFOPLIST_KEY_NSContactsUsageDescription: "Save a Denvion contact to your phone's address book."
         INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: "Save a photo or video a streamer lets you keep from their live."
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: true

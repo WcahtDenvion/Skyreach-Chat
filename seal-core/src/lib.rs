@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
 /// Public lives: the signed card on the relays' `/lives` list.
+pub mod meet;
 pub mod public_live;
 
 pub const CHAIN_ID: u64 = 7789;

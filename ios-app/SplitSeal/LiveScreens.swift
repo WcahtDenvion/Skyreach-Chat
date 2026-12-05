@@ -63,10 +63,18 @@ struct LiveStrip: View {
     let publicCount: Int
     let onWatch: (LiveInvite) -> Void
     let onPublic: () -> Void
+    /// Meetings I'm invited to and can join now (Meet.swift): first, with a blue ring.
+    var meetings: [MeetInvite] = []
+    var onJoinMeeting: (MeetInvite) -> Void = { _ in }
     var body: some View {
-        if !lives.isEmpty || publicCount > 0 {
+        if !lives.isEmpty || publicCount > 0 || !meetings.isEmpty {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 2) {
+                    ForEach(meetings) { inv in
+                        LiveStripItem(label: "Join \(inv.fromName)", action: { onJoinMeeting(inv) }) {
+                            MeetRingAvatar(name: inv.fromName, size: 64)
+                        }
+                    }
                     ForEach(lives) { inv in
                         LiveStripItem(label: inv.fromName, action: { onWatch(inv) }) {
                             LiveAvatar(name: inv.fromName, size: 64, live: true)
@@ -180,6 +188,8 @@ private struct LiveModeRow: View {
 struct LiveSetupView: View {
     private let allFriends: [LiveFriend]
     let onCancel: () -> Void
+    /// Set: the header offers "Go live | Meeting" (Meet.swift), and this switches to the meeting side.
+    let onMeeting: (() -> Void)?
     let onStart: ([LiveFriend], String, LiveMode) -> Void
     @ObservedObject private var bans = LiveBans.shared
     @State private var picked: Set<String>
@@ -194,9 +204,11 @@ struct LiveSetupView: View {
     }
 
     init(friends: [LiveFriend], preselected: Set<String>, onCancel: @escaping () -> Void,
+         onMeeting: (() -> Void)? = nil,
          onStart: @escaping ([LiveFriend], String, LiveMode) -> Void) {
         self.allFriends = friends
         self.onCancel = onCancel
+        self.onMeeting = onMeeting
         self.onStart = onStart
         _picked = State(initialValue: preselected)
     }
@@ -224,7 +236,11 @@ struct LiveSetupView: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
                 Button(action: onCancel) { Image(systemName: "xmark").font(.system(size: 20, weight: .semibold)).foregroundColor(.dvInk) }
-                Text("Go live").font(.system(size: 20, weight: .bold)).foregroundColor(.dvInk)
+                if let onMeeting {
+                    LiveMeetToggle(meeting: false, onLive: {}, onMeeting: onMeeting)
+                } else {
+                    Text("Go live").font(.system(size: 20, weight: .bold)).foregroundColor(.dvInk)
+                }
                 Spacer()
             }
             .padding(.horizontal, 16).padding(.vertical, 12)

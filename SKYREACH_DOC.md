@@ -492,6 +492,57 @@ all public lives, replacing the old "Live now · N public lives · See all" bar.
   on the phone, nothing fetched, self-destructed items gone. Code: ChatFiles.kt / ChatFiles.swift.
 - The demo chats (Maya, Ethan...) and the sample conversation were removed the same day.
 
+### Meetings: Denvion Meet (2026-12-05; written, not yet tested)
+The owner wants two ways to be on video together: a live (one person shows, friends watch) and a
+meeting where everyone talks and shows video at once, like Microsoft Teams. He also wants it fast
+("super fast meeting no lag") and running on our own servers. So meetings run on our own engine,
+with no outside service:
+
+    camera + mic -> WebRTC in the app (UDP, real time) -> our meeting node (meet-node, Rust, str0m)
+    -> everyone else in the same meeting
+
+- **Starting one:** Go live opens a "Go live | Meeting" switch at the top. The Meeting side asks for
+  a name (optional) and who to invite (up to 12 people in a meeting), then "Start meeting".
+  Inviting more people later works from inside the meeting, and anyone in it can do it.
+- **Invites:** the same sealed, signed invite a live uses (`live_invite`), under the mailbox key
+  `meet` with meta `kind: "meet"`, so older apps skip it. A new invite shows as a card for two
+  minutes ("Maya invited you to a meeting": Join / Not now). After that it stays as a blue ring
+  with a camera tag at the front of the top row, until the meeting ends (the host's end notice
+  removes it) or 8 hours pass.
+- **Getting in:** the phone shows the node a pass signed by its identity (seal-core `meet.rs`).
+  The room id is H(host identity || nonce), and only the host's phone knows the nonce. The host's
+  pass therefore proves they made the room, which lets them remove people, ask everyone to mute,
+  and end the meeting for all. The node stores nothing about it.
+- **Privacy:** every audio and video frame is encrypted on the phone with the meeting key
+  (libwebrtc FrameCryptor, AES-GCM, key derived with HKDF, salt `DSCP-2/meet-frames`). The node
+  forwards frames it cannot open. Meeting chat is AES-GCM under SHA-256("DSCP-2/meet-chat" || key),
+  bound to the room id, and the node relays it unopened. The key exists only in the invites.
+- **In the meeting:**
+  - Layout: alone, you see yourself and an Invite button. With one other person, they fill the
+    screen and you sit small in the corner. Up to 6 people share a grid; more people scroll in
+    two columns.
+  - Tiles: the person speaking gets a blue border.
+  - Controls: mic, camera, react (6 emoji), raise hand, chat (with an unread count), leave.
+  - The host's Leave asks "End for everyone" or "Leave". A host alone ends the meeting.
+  - The People list has Mute all and Remove (host only).
+  - Minimise turns the meeting into a pill at the top while you use the app.
+  - The screen stays on during a meeting.
+- **Outside the app:** on Android, a foreground service (camera | microphone) keeps the meeting
+  going, with an "In a meeting" notification. On iOS, the audio background mode keeps your voice
+  going while the camera pauses.
+- **Server:** `meet-node`, binary `denvion-meet`, on RPC2 (London) `http://51.89.43.171:7880`
+  (joins: `POST /meet/join`, `GET /meet/health`) and UDP 7882 (media). It runs in its own capped
+  slice (1 GB, 2 cores, low priority: the chain node on that host comes first). Install scripts:
+  `wcaht-ops/meet-20261205/`.
+- **Code:**
+  - Android: Meet.kt, MeetScreens.kt, MeetService.kt, plus `io.github.webrtc-sdk:android:150.7871.09`.
+  - iOS: Meet.swift, MeetViews.swift, plus the SPM package `https://github.com/webrtc-sdk/Specs`
+    150.7871.09 (product `WebRTC`, declared in `project.yml`).
+  - Both apps use the same WebRTC 150 build, so an iPhone and an Android phone sit in the same
+    meeting.
+- **iOS build note:** `xcodegen generate` adds the WebRTC package. The first Xcode build downloads
+  its xcframework (~700 MB). `seal_ffi.h` now declares `ss_meet_new` / `ss_meet_pass`.
+
 ### Configurable backend in the app
 Both apps default their server host to **N6** (`51.79.176.134`) — nothing to set up to use the
 live backend. To point elsewhere (e.g. `10.0.2.2` for services on the emulator's own machine,
