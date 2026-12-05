@@ -1,7 +1,9 @@
 //! The data-channel messages between a phone and its meeting node (JSON, field "t").
 //!
 //! Phone -> node:
-//!   {"t":"state","mic":bool,"cam":bool,"hand":bool}   my mic / camera / raised hand
+//!   {"t":"state","mic":bool,"cam":bool,"hand":bool,"share":kind}   my mic / camera / raised hand;
+//!                                                     the host's "share" = what they present
+//!                                                     ("", "photo", "video", "doc", "screen")
 //!   {"t":"react","e":"👍"}                              a reaction (everyone sees it on my tile)
 //!   {"t":"chat","c":"<ciphertext>"}                     meeting chat, encrypted with the meeting key
 //!   {"t":"remove","id":"<identity hex>"}                host: out of this meeting, can't come back
@@ -9,10 +11,12 @@
 //!   SDP {"type":"offer"|"answer","sdp"}                 renegotiation
 //!
 //! Node -> phone:
-//!   {"t":"roster","me","people":[{"id","name","host","mic","cam","hand"}]}
+//!   {"t":"roster","me","people":[{"id","name","host","mic","cam","hand","share"}]}
 //!   {"t":"speaker","id"}  {"t":"react","from","e"}  {"t":"chat","from","c"}
 //!   {"t":"please_mute","by"}  {"t":"removed","by"}  {"t":"ended","by"}
-//!   SDP offers when someone's tracks come or go (each track's stream id = its owner's identity)
+//!   SDP offers when someone's tracks come or go (each track's stream id = its owner's identity;
+//!   its track id = the owner's own name for it + "-" + the first 10 of their identity, e.g.
+//!   "share-2cd9aa3d26" for a host's presented content)
 
 use serde_json::{json, Value};
 
@@ -20,11 +24,13 @@ use serde_json::{json, Value};
 pub const MAX_REACTION: usize = 32;
 /// Longest chat ciphertext (a few thousand characters of text, base64 + overhead).
 pub const MAX_CHAT: usize = 12_000;
+/// Longest "share" kind (what the host presents).
+pub const MAX_SHARE: usize = 16;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Control {
     /// From the phone: its new state (the node keeps it and sends everyone the roster).
-    StateOf { mic: bool, cam: bool, hand: bool },
+    StateOf { mic: bool, cam: bool, hand: bool, share: String },
     /// Inside the node: someone's state changed, send the roster.
     State,
     /// To everyone else in the room, with "from" added.
@@ -39,7 +45,12 @@ impl Control {
         let s = |k: &str| v.get(k).and_then(Value::as_str);
         let b = |k: &str, d: bool| v.get(k).and_then(Value::as_bool).unwrap_or(d);
         match s("t")? {
-            "state" => Some(Control::StateOf { mic: b("mic", true), cam: b("cam", true), hand: b("hand", false) }),
+            "state" => {
+                // A kind is a short lowercase word ("photo", "video", "doc", "screen"); anything else = not presenting.
+                let share = s("share").unwrap_or("");
+                let share = if share.len() <= MAX_SHARE && share.bytes().all(|c| c.is_ascii_lowercase()) { share } else { "" };
+                Some(Control::StateOf { mic: b("mic", true), cam: b("cam", true), hand: b("hand", false), share: share.to_string() })
+            }
             "react" => {
                 let e = s("e")?;
                 (!e.is_empty() && e.len() <= MAX_REACTION).then(|| Control::Relay(json!({"t": "react", "e": e})))
@@ -72,10 +83,18 @@ mod tests {
     fn controls_parse_and_unknown_or_oversized_ones_are_dropped() {
         assert_eq!(
             Control::parse(&json!({"t": "state", "mic": false, "cam": true, "hand": true})),
-            Some(Control::StateOf { mic: false, cam: true, hand: true })
+            Some(Control::StateOf { mic: false, cam: true, hand: true, share: String::new() })
         );
-        // missing fields: mic and camera on, hand down
-        assert_eq!(Control::parse(&json!({"t": "state"})), Some(Control::StateOf { mic: true, cam: true, hand: false }));
+        // missing fields: mic and camera on, hand down, not presenting
+        assert_eq!(Control::parse(&json!({"t": "state"})), Some(Control::StateOf { mic: true, cam: true, hand: false, share: String::new() }));
+        // what the host presents: a short lowercase kind, anything else is "not presenting"
+        for (kind, want) in [("doc", "doc"), ("screen", "screen"), ("", ""), ("PHOTO", ""), ("x".repeat(MAX_SHARE + 1).as_str(), ""), ("vid eo", "")] {
+            assert_eq!(
+                Control::parse(&json!({"t": "state", "share": kind})),
+                Some(Control::StateOf { mic: true, cam: true, hand: false, share: want.to_string() }),
+                "{kind}"
+            );
+        }
         assert_eq!(Control::parse(&json!({"t": "react", "e": "👍"})), Some(Control::Relay(json!({"t": "react", "e": "👍"}))));
         assert_eq!(Control::parse(&json!({"t": "react", "e": "x".repeat(MAX_REACTION + 1)})), None);
         assert_eq!(Control::parse(&json!({"t": "chat", "c": ""})), None);

@@ -315,7 +315,7 @@ fn send_roster(clients: &mut [Client], room: &str) {
     let people: Vec<Value> = clients
         .iter()
         .filter(|c| c.room == room && c.rtc.is_alive())
-        .map(|c| json!({"id": c.ident, "name": c.name, "host": c.host, "mic": c.mic, "cam": c.cam, "hand": c.hand}))
+        .map(|c| json!({"id": c.ident, "name": c.name, "host": c.host, "mic": c.mic, "cam": c.cam, "hand": c.hand, "share": c.share}))
         .collect();
     for c in clients.iter_mut().filter(|c| c.room == room && c.rtc.is_alive()) {
         let msg = roster_json(&c.ident, &people);
@@ -471,6 +471,10 @@ struct TrackIn {
     kind: MediaKind,
     /// The sender's identity: the stream id the others see, so they know whose tile it is.
     ident: String,
+    /// The sender's own name for the track ("mic", "camera", "share"): the forwarded track is
+    /// named "<this>-<sender id first 10>", so a phone can tell a host's shared content from
+    /// their camera.
+    track_id: String,
 }
 
 #[derive(Debug)]
@@ -518,6 +522,8 @@ struct Client {
     mic: bool,
     cam: bool,
     hand: bool,
+    /// What the host is presenting ("", "photo", "video", "doc", "screen"); always "" for others.
+    share: String,
     /// Smoothed audio level, dBov (-127 silent .. 0 loudest), and when it last showed speech.
     level: f32,
     loud_at: Option<Instant>,
@@ -550,6 +556,7 @@ impl Client {
             mic: true,
             cam: true,
             hand: false,
+            share: String::new(),
             level: -127.0,
             loud_at: None,
             outbox: VecDeque::new(),
@@ -641,8 +648,12 @@ impl Client {
     }
 
     fn handle_media_added(&mut self, mid: Mid, kind: MediaKind) -> Propagated {
-        log(format!("{} sends {kind:?} on mid {mid}", short(&self.ident)));
-        let entry = TrackInEntry { id: Arc::new(TrackIn { origin: self.id, mid, kind, ident: self.ident.clone() }), last_keyframe_request: None };
+        let track_id = self.rtc.media(mid).map(|m| m.track_id().to_string()).unwrap_or_default();
+        log(format!("{} sends {kind:?} on mid {mid} (track {track_id:?})", short(&self.ident)));
+        let entry = TrackInEntry {
+            id: Arc::new(TrackIn { origin: self.id, mid, kind, ident: self.ident.clone(), track_id }),
+            last_keyframe_request: None,
+        };
         let weak = Arc::downgrade(&entry.id);
         self.tracks_in.push(entry);
         Propagated::TrackOpen(self.id, weak)
@@ -701,7 +712,8 @@ impl Client {
                 TrackOutState::ToOpen => {
                     if let Some(tin) = t.track_in.upgrade() {
                         // stream id = whose track this is: the phone puts it on that person's tile
-                        let mid = change.add_media(tin.kind, Direction::SendOnly, Some(tin.ident.clone()), None, None);
+                        let name = format!("{}-{}", tin.track_id, short(&tin.ident));
+                        let mid = change.add_media(tin.kind, Direction::SendOnly, Some(tin.ident.clone()), Some(name), None);
                         t.state = TrackOutState::Negotiating(mid);
                     }
                 }
@@ -744,10 +756,12 @@ impl Client {
         };
         if v.get("t").is_some() {
             return match Control::parse(&v) {
-                Some(Control::StateOf { mic, cam, hand }) => {
+                Some(Control::StateOf { mic, cam, hand, share }) => {
                     self.mic = mic;
                     self.cam = cam;
                     self.hand = hand;
+                    // Presenting is the host's: anyone else's claim is ignored.
+                    self.share = if self.host { share } else { String::new() };
                     Propagated::Control(self.id, Control::State)
                 }
                 Some(ctl) => Propagated::Control(self.id, ctl),
