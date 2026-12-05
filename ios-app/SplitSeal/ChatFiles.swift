@@ -133,12 +133,15 @@ struct ChatFilesView: View {
             // One line, like the clock's strip: the two kinds as icons (the one shown in blue, the
             // other grey), then the month the newest of them is from. Older months follow below.
             HStack(spacing: 2) {
-                kindButton("photo.on.rectangle", "Photos and videos, \(media.count)", 0)
-                kindButton("doc.text", "Files, \(docs.count)", 1)
-                Rectangle().fill(Color(hex: 0xDDE2E8)).frame(width: 1, height: 22)
-                    .padding(.leading, 4).padding(.trailing, 10)
-                Text(folderByMonth(tab == 0 ? media : docs).first?.0 ?? "")
-                    .font(.system(size: 13, weight: .semibold)).foregroundColor(.dvSub)
+                // thin outline symbols: a photo, a page
+                kindButton("photo", "Photos and videos, \(media.count)", 0)
+                kindButton("doc", "Files, \(docs.count)", 1)
+                // the month, when there is something to date (an empty chat shows just the two icons)
+                if let month = folderByMonth(tab == 0 ? media : docs).first?.0 {
+                    Rectangle().fill(Color(hex: 0xDDE2E8)).frame(width: 1, height: 22)
+                        .padding(.leading, 4).padding(.trailing, 10)
+                    Text(month).font(.system(size: 13, weight: .semibold)).foregroundColor(.dvSub)
+                }
                 Spacer()
             }
             .padding(.leading, 8)
@@ -158,7 +161,7 @@ struct ChatFilesView: View {
     /// One of the two kinds: blue when it is the one shown, grey when not.
     private func kindButton(_ icon: String, _ label: String, _ t: Int) -> some View {
         Button(action: { tab = t }) {
-            Image(systemName: icon).font(.system(size: 21, weight: .medium))
+            Image(systemName: icon).font(.system(size: 20, weight: .regular))
                 .foregroundColor(tab == t ? .dvBlue : Color(hex: 0xA3ADB8))
                 .frame(width: 44, height: 44)
                 .contentShape(Rectangle())

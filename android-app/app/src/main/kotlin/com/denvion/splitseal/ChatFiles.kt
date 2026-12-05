@@ -20,6 +20,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.outlined.Description as OutlinedDoc
+import androidx.compose.material.icons.outlined.Photo as OutlinedPhoto
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -148,10 +150,14 @@ internal fun ChatFilesPanel(
             Modifier.fillMaxWidth().padding(start = 8.dp, end = 16.dp).height(46.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            FolderKind(Icons.Filled.PhotoLibrary, "Photos and videos, ${media.size}", tab == 0) { tab = 0 }
-            FolderKind(Icons.Filled.Description, "Files, ${docs.size}", tab == 1) { tab = 1 }
-            Box(Modifier.padding(start = 4.dp, end = 12.dp).width(1.dp).height(22.dp).background(Color(0xFFDDE2E8)))
-            Text(sections.firstOrNull()?.first.orEmpty(), color = Sub, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            // thin outline icons: a photo, a page (the filled set looked heavy)
+            FolderKind(Icons.Outlined.OutlinedPhoto, "Photos and videos, ${media.size}", tab == 0) { tab = 0 }
+            FolderKind(Icons.Outlined.OutlinedDoc, "Files, ${docs.size}", tab == 1) { tab = 1 }
+            // the month, when there is something to date (an empty chat shows just the two icons)
+            sections.firstOrNull()?.first?.let { month ->
+                Box(Modifier.padding(start = 4.dp, end = 12.dp).width(1.dp).height(22.dp).background(Color(0xFFDDE2E8)))
+                Text(month, color = Sub, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            }
         }
         if (tab == 0) {
             if (media.isEmpty()) {
@@ -199,7 +205,7 @@ private fun FolderKind(icon: androidx.compose.ui.graphics.vector.ImageVector, la
     Box(
         Modifier.size(44.dp).clip(RoundedCornerShape(12.dp)).clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
-    ) { Icon(icon, label, tint = if (on) Blue else Color(0xFFA3ADB8), modifier = Modifier.size(25.dp)) }
+    ) { Icon(icon, label, tint = if (on) Blue else Color(0xFFA3ADB8), modifier = Modifier.size(24.dp)) }
 }
 
 @Composable
