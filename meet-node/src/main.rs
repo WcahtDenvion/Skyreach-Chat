@@ -45,6 +45,10 @@ const ENDED_FOR: Duration = Duration::from_secs(3600);
 /// phone's checks get through again within this, they carry on as if nothing happened, and the
 /// others never see them leave and come back.
 const ICE_GRACE: Duration = Duration::from_secs(10);
+/// A person's audio and video arrive a moment apart: wait this long after the last new track before
+/// offering them to the others, so one offer carries both (one round trip to see and hear someone,
+/// not two).
+const NEGOTIATE_DEBOUNCE: Duration = Duration::from_millis(40);
 
 fn log(msg: impl AsRef<str>) {
     let t = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -97,6 +101,8 @@ fn main() {
 struct Stats {
     rooms: AtomicU64,
     people: AtomicU64,
+    /// People per live room (room id hex -> count), for GET /meet/room/<id>.
+    occupancy: std::sync::Mutex<HashMap<String, usize>>,
 }
 
 fn serve(mut req: tiny_http::Request, cfg: &Config, tx: &SyncSender<Join>, stats: &Stats) {
@@ -105,6 +111,16 @@ fn serve(mut req: tiny_http::Request, cfg: &Config, tx: &SyncSender<Join>, stats
             200,
             json!({"ok": true, "node": cfg.node, "rooms": stats.rooms.load(Ordering::Relaxed), "people": stats.people.load(Ordering::Relaxed)}),
         ),
+        // Is this meeting still on? Lets the app drop invites to meetings everyone has left.
+        (tiny_http::Method::Get, url) if url.starts_with("/meet/room/") => {
+            let id = url["/meet/room/".len()..].to_ascii_lowercase();
+            if id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                let n = stats.occupancy.lock().map(|m| m.get(&id).copied().unwrap_or(0)).unwrap_or(0);
+                (200, json!({"ok": true, "live": n > 0, "people": n}))
+            } else {
+                (400, json!({"ok": false, "error": "bad room id"}))
+            }
+        }
         (tiny_http::Method::Post, "/meet/join") => {
             let mut raw = String::new();
             match req.as_reader().take(64 * 1024).read_to_string(&mut raw) {
@@ -208,6 +224,10 @@ fn run(socket: UdpSocket, rx: Receiver<Join>, cfg: Arc<Config>, stats: Arc<Stats
         let mut timeout = Instant::now() + Duration::from_millis(100);
         for c in clients.iter_mut() {
             timeout = timeout.min(poll_until_timeout(c, &mut queue, &socket));
+            // Wake for a debounced offer that is still ahead; one already due waits on an answer.
+            if let Some(t) = c.negotiate_at.filter(|t| *t > Instant::now()) {
+                timeout = timeout.min(t);
+            }
         }
         if let Some(p) = queue.pop_front() {
             propagate(p, &mut clients, &mut rooms);
@@ -339,6 +359,9 @@ fn tick(clients: &mut [Client], rooms: &mut HashMap<String, Room>, stats: &Stats
         (None, None) => true,
     });
     stats.rooms.store(live_rooms.len() as u64, Ordering::Relaxed);
+    if let Ok(mut m) = stats.occupancy.lock() {
+        *m = live_rooms.clone();
+    }
     stats.people.store(live_rooms.values().sum::<usize>() as u64, Ordering::Relaxed);
 }
 
@@ -503,6 +526,10 @@ struct Client {
     close_after_flush: bool,
     /// When the connection was lost (ICE disconnected), if it hasn't come back yet.
     ice_lost_at: Option<Instant>,
+    /// What has been logged once already for this person (first media in, first forward, why not).
+    noted: HashSet<String>,
+    /// Offer new tracks to this person no earlier than this (NEGOTIATE_DEBOUNCE after the last one).
+    negotiate_at: Option<Instant>,
 }
 
 impl Client {
@@ -528,6 +555,15 @@ impl Client {
             outbox: VecDeque::new(),
             close_after_flush: false,
             ice_lost_at: None,
+            noted: HashSet::new(),
+            negotiate_at: None,
+        }
+    }
+
+    /// Log `what` once per person (`key` says which kind of event it is).
+    fn note(&mut self, key: String, what: impl FnOnce() -> String) {
+        if self.noted.len() < 200 && self.noted.insert(key) {
+            log(format!("{} {}", short(&self.ident), what()));
         }
     }
 
@@ -589,7 +625,8 @@ impl Client {
                 Event::MediaAdded(e) => self.handle_media_added(e.mid, e.kind),
                 Event::MediaData(d) => self.handle_media_data_in(d),
                 Event::KeyframeRequest(r) => self.handle_incoming_keyframe_req(r),
-                Event::ChannelOpen(cid, _) => {
+                Event::ChannelOpen(cid, label) => {
+                    log(format!("{} data channel open ({label})", short(&self.ident)));
                     self.cid = Some(cid);
                     Propagated::Noop
                 }
@@ -604,6 +641,7 @@ impl Client {
     }
 
     fn handle_media_added(&mut self, mid: Mid, kind: MediaKind) -> Propagated {
+        log(format!("{} sends {kind:?} on mid {mid}", short(&self.ident)));
         let entry = TrackInEntry { id: Arc::new(TrackIn { origin: self.id, mid, kind, ident: self.ident.clone() }), last_keyframe_request: None };
         let weak = Arc::downgrade(&entry.id);
         self.tracks_in.push(entry);
@@ -611,6 +649,7 @@ impl Client {
     }
 
     fn handle_media_data_in(&mut self, data: MediaData) -> Propagated {
+        self.note(format!("in-{}", data.mid), || format!("first media in on mid {} pt {} rid {:?}", data.mid, data.pt, data.rid));
         if let Some(lvl) = data.ext_vals.audio_level {
             // RFC 6464: -lvl dBov. Fast attack, slow release.
             let l = f32::from(lvl);
@@ -646,6 +685,9 @@ impl Client {
         if self.cid.is_none() || self.pending.is_some() {
             return false;
         }
+        if self.negotiate_at.is_some_and(|t| Instant::now() < t) {
+            return false;
+        }
         for t in &mut self.tracks_out {
             if let TrackOutState::Open(m) = t.state {
                 if t.track_in.upgrade().is_none() {
@@ -676,15 +718,30 @@ impl Client {
         let Some((offer, pending)) = change.apply() else { return false };
         let Some(mut ch) = self.cid.and_then(|id| self.rtc.channel(id)) else { return false };
         let json = serde_json::to_string(&offer).unwrap_or_default();
-        if ch.write(false, json.as_bytes()).is_err() {
+        if let Err(e) = ch.write(false, json.as_bytes()) {
+            log(format!("{} offer not sent: {e:?}", short(&self.ident)));
             return false;
         }
+        let (adding, stopping) = self.tracks_out.iter().fold((0, 0), |(a, s), t| match t.state {
+            TrackOutState::Negotiating(_) => (a + 1, s),
+            TrackOutState::NegotiatingStop(_) => (a, s + 1),
+            _ => (a, s),
+        });
+        log(format!("{} offer sent ({} bytes): adding {adding}, stopping {stopping}", short(&self.ident), json.len()));
         self.pending = Some(pending);
+        self.negotiate_at = None;
         true
     }
 
     fn handle_channel_data(&mut self, d: ChannelData) -> Propagated {
-        let Ok(v) = serde_json::from_slice::<Value>(&d.data) else { return Propagated::Noop };
+        let v = match serde_json::from_slice::<Value>(&d.data) {
+            Ok(v) => v,
+            Err(e) => {
+                let head = String::from_utf8_lossy(&d.data[..d.data.len().min(60)]).to_string();
+                log(format!("{} unreadable channel message ({} bytes, binary={}): {e}; starts {head:?}", short(&self.ident), d.data.len(), d.binary));
+                return Propagated::Noop;
+            }
+        };
         if v.get("t").is_some() {
             return match Control::parse(&v) {
                 Some(Control::StateOf { mic, cam, hand }) => {
@@ -698,26 +755,29 @@ impl Client {
             };
         }
         match v.get("type").and_then(Value::as_str) {
-            Some("offer") => {
-                if let Ok(offer) = serde_json::from_value::<SdpOffer>(v) {
-                    self.handle_offer(offer);
-                }
-            }
-            Some("answer") => {
-                if let Ok(answer) = serde_json::from_value::<SdpAnswer>(v) {
-                    self.handle_answer(answer);
-                }
-            }
-            _ => {}
+            Some("offer") => match serde_json::from_value::<SdpOffer>(v) {
+                Ok(offer) => self.handle_offer(offer),
+                Err(e) => log(format!("{} offer unreadable: {e}", short(&self.ident))),
+            },
+            Some("answer") => match serde_json::from_value::<SdpAnswer>(v) {
+                Ok(answer) => self.handle_answer(answer),
+                Err(e) => log(format!("{} answer unreadable: {e}", short(&self.ident))),
+            },
+            other => log(format!("{} channel message without t or a known type ({other:?}, {} bytes)", short(&self.ident), d.data.len())),
         }
         Propagated::Noop
     }
 
     fn handle_offer(&mut self, offer: SdpOffer) {
-        let Ok(answer) = self.rtc.sdp_api().accept_offer(offer) else {
-            self.rtc.disconnect();
-            return;
+        let answer = match self.rtc.sdp_api().accept_offer(offer) {
+            Ok(a) => a,
+            Err(e) => {
+                log(format!("{} offer refused, disconnecting: {e:?}", short(&self.ident)));
+                self.rtc.disconnect();
+                return;
+            }
         };
+        log(format!("{} offer accepted (pending own offer: {})", short(&self.ident), self.pending.is_some()));
         for t in &mut self.tracks_out {
             match t.state {
                 TrackOutState::Negotiating(_) => t.state = TrackOutState::ToOpen,
@@ -731,8 +791,13 @@ impl Client {
     }
 
     fn handle_answer(&mut self, answer: SdpAnswer) {
-        if let Some(pending) = self.pending.take() {
-            if self.rtc.sdp_api().accept_answer(pending, answer).is_err() {
+        let Some(pending) = self.pending.take() else {
+            log(format!("{} answer with no offer of mine pending: ignored", short(&self.ident)));
+            return;
+        };
+        {
+            if let Err(e) = self.rtc.sdp_api().accept_answer(pending, answer) {
+                log(format!("{} answer refused, disconnecting: {e:?}", short(&self.ident)));
                 self.rtc.disconnect();
                 return;
             }
@@ -742,34 +807,58 @@ impl Client {
                 }
             }
             self.tracks_out.retain(|t| !matches!(t.state, TrackOutState::NegotiatingStop(_)));
+            let open: Vec<String> = self.tracks_out.iter().filter_map(|t| match t.state {
+                TrackOutState::Open(m) => Some(m.to_string()),
+                _ => None,
+            }).collect();
+            log(format!("{} answer accepted: sending on mids [{}]", short(&self.ident), open.join(",")));
         }
     }
 
     fn handle_track_open(&mut self, track_in: Weak<TrackIn>) {
         self.tracks_out.push(TrackOut { track_in, state: TrackOutState::ToOpen });
+        self.negotiate_at = Some(Instant::now() + NEGOTIATE_DEBOUNCE);
     }
 
     fn handle_media_data_out(&mut self, origin: ClientId, data: &MediaData) {
-        let Some(mid) = self
+        let src = format!("{}/{}", origin.0, data.mid);
+        let Some(out) = self
             .tracks_out
             .iter()
             .find(|o| o.track_in.upgrade().is_some_and(|i| i.origin == origin && i.mid == data.mid))
-            .and_then(|o| o.mid())
         else {
+            self.note(format!("x-notrack-{src}"), || format!("drops media from {src}: no outgoing track for it"));
+            return;
+        };
+        let state = out.state;
+        let Some(mid) = out.mid() else {
+            self.note(format!("x-unneg-{src}"), || format!("drops media from {src}: its track is not negotiated yet ({state:?})"));
             return;
         };
         // Simulcast: until per-viewer layer choice lands, the top layer (or the only one).
         if data.rid.is_some() && data.rid != Some("h".into()) {
+            let rid = data.rid;
+            self.note(format!("x-rid-{src}-{rid:?}"), || format!("skips simulcast layer {rid:?} from {src}"));
             return;
         }
         if self.chosen_rid != data.rid {
             self.chosen_rid = data.rid;
         }
-        let Some(writer) = self.rtc.writer(mid) else { return };
-        let Some(pt) = writer.match_params(data.params) else { return };
-        if writer.write(pt, data.network_time, data.time, data.data.clone()).is_err() {
+        let Some(writer) = self.rtc.writer(mid) else {
+            self.note(format!("x-nowriter-{src}"), || format!("drops media from {src}: no writer on mid {mid} ({state:?})"));
+            return;
+        };
+        let Some(pt) = writer.match_params(data.params) else {
+            let params = data.params;
+            self.note(format!("x-nopt-{src}"), || format!("drops media from {src}: no payload type on mid {mid} matches {params:?}"));
+            return;
+        };
+        if let Err(e) = writer.write(pt, data.network_time, data.time, data.data.clone()) {
+            log(format!("{} write on mid {mid} failed, disconnecting: {e:?}", short(&self.ident)));
             self.rtc.disconnect();
+            return;
         }
+        self.note(format!("ok-{src}"), || format!("first media forwarded from {src} on mid {mid} pt {pt}"));
     }
 
     fn handle_keyframe_request(&mut self, req: KeyframeRequest, mid_in: Mid) {
