@@ -45,6 +45,7 @@ targets:
         INFOPLIST_KEY_NSMicrophoneUsageDescription: "Record sound with the videos you send, when you go live, and to talk in meetings."
         INFOPLIST_KEY_NSContactsUsageDescription: "Save a Denvion contact to your phone's address book."
         INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: "Save a photo or video a streamer lets you keep from their live."
+        INFOPLIST_KEY_NSPhotoLibraryUsageDescription: "Show your newest photos and videos under the + in a chat, so one tap sends one."
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: true
         INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: true
         INFOPLIST_KEY_UILaunchScreen_Generation: true
