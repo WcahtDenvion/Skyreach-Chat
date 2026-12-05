@@ -2,11 +2,11 @@ package com.denvion.splitseal
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -26,7 +26,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CalendarMonth
 import androidx.compose.material.icons.outlined.LockClock
-import androidx.compose.material.icons.filled.WbSunny
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
@@ -48,8 +47,10 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -59,6 +60,10 @@ import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.min
+import kotlin.math.sin
 import kotlinx.coroutines.flow.first
 
 // ───────────────────── timed messages: opens later, or self-destructs after it's opened ─────────────────────
@@ -178,9 +183,7 @@ private val LaterPresets = listOf(
 private val BurnPresets = listOf(BURN_VIEW_ONCE, 10L, 30L, 60L, 300L, 3_600L, 86_400L, 604_800L)
 
 private val LaterBlue = Color(0xFF0D4F8B)
-private val BurnAmber = Color(0xFFF5A623)
 private val ModeOff = Color(0xFFA3ADB8)
-private val Strip = Color(0xFFEEF1F5)
 private val Picked = Color(0xFF111827)
 
 /**
@@ -195,13 +198,15 @@ internal fun TimedPanel(state: TimedState, onChange: (TimedState) -> Unit, now: 
     val sd = state.selfDestruct
 
     Row(
-        Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 10.dp)
-            .height(54.dp).clip(RoundedCornerShape(16.dp)).background(Strip).padding(start = 5.dp),
+        Modifier.fillMaxWidth().padding(start = 8.dp, top = 8.dp).height(50.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        ModeIcon(Icons.Outlined.LockClock, "Opens later", !sd, LaterBlue) { onChange(state.copy(selfDestruct = false)) }
-        ModeIcon(Icons.Filled.WbSunny, "Self-destruct", sd, BurnAmber) { onChange(state.copy(selfDestruct = true)) }
-        Box(Modifier.padding(start = 6.dp).width(1.dp).height(26.dp).background(Color(0xFFD5DAE1)))
+        ModeIcon("Opens later", { onChange(state.copy(selfDestruct = false)) }) {
+            val tint by animateColorAsState(if (!sd) LaterBlue else ModeOff, tween(200), label = "laterTint")
+            Icon(Icons.Outlined.LockClock, null, tint = tint, modifier = Modifier.size(27.dp))
+        }
+        ModeIcon("Self-destruct", { onChange(state.copy(selfDestruct = true)) }) { BurstIcon(Modifier.size(29.dp), on = sd) }
+        Box(Modifier.padding(start = 4.dp).width(1.dp).height(24.dp).background(Color(0xFFDDE2E8)))
         // Each kind has a row of its own, so switching starts the row from the left.
         AnimatedContent(
             sd, Modifier.weight(1f), label = "timedRow",
@@ -247,17 +252,47 @@ internal fun TimedPanel(state: TimedState, onChange: (TimedState) -> Unit, now: 
     )
 }
 
-/** One of the two kinds: lit on a white tile when in use, greyed out when not. */
+/** One of the two kinds: in its colours when in use, grey when not (the [glyph] decides). */
 @Composable
-private fun ModeIcon(icon: ImageVector, label: String, on: Boolean, accent: Color, onClick: () -> Unit) {
-    val tile by animateColorAsState(if (on) Color.White else Color.Transparent, tween(200), label = "modeTile")
-    val tint by animateColorAsState(if (on) accent else ModeOff, tween(200), label = "modeTint")
-    val lift by animateDpAsState(if (on) 3.dp else 0.dp, label = "modeLift")
+private fun ModeIcon(label: String, onClick: () -> Unit, glyph: @Composable () -> Unit) {
     Box(
-        Modifier.size(44.dp).shadow(lift, RoundedCornerShape(12.dp)).clip(RoundedCornerShape(12.dp))
-            .background(tile).clickable(onClick = onClick),
+        Modifier.size(46.dp).clip(RoundedCornerShape(12.dp)).clickable(onClick = onClick)
+            .semantics(mergeDescendants = true) { contentDescription = label },
         contentAlignment = Alignment.Center,
-    ) { Icon(icon, label, tint = tint, modifier = Modifier.size(26.dp)) }
+    ) { glyph() }
+}
+
+// The self-destruct mark: an explosion, a comic "boom" (the icon sets have suns and flames, not
+// this). Twelve spikes of uneven length, a little askew, orange outside and yellow inside.
+private val BurstTips = floatArrayOf(1.00f, 0.80f, 0.95f, 0.76f, 1.00f, 0.84f, 0.93f, 0.78f, 0.98f, 0.82f, 0.90f, 0.79f)
+private val BurstDips = floatArrayOf(0.52f, 0.57f, 0.49f, 0.58f, 0.53f, 0.50f, 0.57f, 0.51f, 0.55f, 0.49f, 0.58f, 0.53f)
+private val BurstTwist = floatArrayOf(0f, 0.06f, -0.04f, 0.05f, -0.03f, 0.04f, 0.02f, -0.05f, 0.03f, -0.02f, 0.05f, -0.04f)
+
+private fun burstPath(w: Float, h: Float, scale: Float, turn: Float): Path {
+    val n = BurstTips.size
+    val r = min(w, h) / 2 * scale
+    return Path().apply {
+        for (i in 0 until 2 * n) {
+            val tip = i % 2 == 0
+            val a = i * PI.toFloat() / n - PI.toFloat() / 2 + BurstTwist[i / 2] * (if (tip) 1f else 0.5f) + turn
+            val rr = (if (tip) BurstTips else BurstDips)[i / 2] * r
+            val x = w / 2 + cos(a) * rr
+            val y = h / 2 + sin(a) * rr
+            if (i == 0) moveTo(x, y) else lineTo(x, y)
+        }
+        close()
+    }
+}
+
+/** The self-destruct mark: orange outside, yellow inside; all grey when [on] is false. */
+@Composable
+internal fun BurstIcon(modifier: Modifier, on: Boolean = true) {
+    val outer by animateColorAsState(if (on) Color(0xFFF4511E) else ModeOff, tween(200), label = "burstOuter")
+    val inner by animateColorAsState(if (on) Color(0xFFFFC107) else Color(0xFFD3D9E0), tween(200), label = "burstInner")
+    Canvas(modifier) {
+        drawPath(burstPath(size.width, size.height, 1f, 0f), outer)
+        drawPath(burstPath(size.width, size.height, 0.55f, 0.13f), inner)
+    }
 }
 
 /** The times of one kind, in a line that scrolls sideways. [picked]: the chosen one's place, or -1. */

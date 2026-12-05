@@ -124,13 +124,49 @@ struct TimedState: Equatable {
 }
 
 private let laterBlue = Color(hex: 0x0D4F8B)
-private let burnAmber = Color(hex: 0xF5A623)
 private let modeOff = Color(hex: 0xA3ADB8)
-private let strip = Color(hex: 0xEEF1F5)
 private let pickedFill = Color(hex: 0x111827)
 
+// The self-destruct mark: an explosion, a comic "boom" (SF Symbols has suns and flames, not this).
+// Twelve spikes of uneven length, a little askew, orange outside and yellow inside. Same shape as
+// Android's BurstIcon.
+private let burstTips: [CGFloat] = [1.00, 0.80, 0.95, 0.76, 1.00, 0.84, 0.93, 0.78, 0.98, 0.82, 0.90, 0.79]
+private let burstDips: [CGFloat] = [0.52, 0.57, 0.49, 0.58, 0.53, 0.50, 0.57, 0.51, 0.55, 0.49, 0.58, 0.53]
+private let burstTwist: [CGFloat] = [0, 0.06, -0.04, 0.05, -0.03, 0.04, 0.02, -0.05, 0.03, -0.02, 0.05, -0.04]
+
+struct BurstShape: Shape {
+    var scale: CGFloat = 1
+    var turn: CGFloat = 0
+
+    func path(in rect: CGRect) -> Path {
+        let n = burstTips.count
+        let r = min(rect.width, rect.height) / 2 * scale
+        var p = Path()
+        for i in 0..<(2 * n) {
+            let tip = i % 2 == 0
+            let a = CGFloat(i) * .pi / CGFloat(n) - .pi / 2 + burstTwist[i / 2] * (tip ? 1 : 0.5) + turn
+            let rr = (tip ? burstTips : burstDips)[i / 2] * r
+            let pt = CGPoint(x: rect.midX + cos(a) * rr, y: rect.midY + sin(a) * rr)
+            if i == 0 { p.move(to: pt) } else { p.addLine(to: pt) }
+        }
+        p.closeSubpath()
+        return p
+    }
+}
+
+/// The self-destruct mark: orange outside, yellow inside; all grey when `on` is false.
+struct BurstIcon: View {
+    var on = true
+    var body: some View {
+        ZStack {
+            BurstShape().fill(on ? Color(hex: 0xF4511E) : modeOff)
+            BurstShape(scale: 0.55, turn: 0.13).fill(on ? Color(hex: 0xFFC107) : Color(hex: 0xD3D9E0))
+        }
+    }
+}
+
 /// The clock's panel, above the message box: ONE line. The two kinds first (a clock with a lock:
-/// opens later; a sun: self-destruct), the one in use lit and the other greyed out, then that
+/// opens later; an explosion: self-destruct), the one in use in colour and the other grey, then that
 /// kind's times, which scroll sideways. A time is kept for the next message (the clock shows a
 /// dot) until it is sent, or taken back by tapping it again.
 struct TimedPanel: View {
@@ -145,25 +181,21 @@ struct TimedPanel: View {
         HStack(spacing: 2) {
             modeIcon(later: true)
             modeIcon(later: false)
-            Rectangle().fill(Color(hex: 0xD5DAE1)).frame(width: 1, height: 26).padding(.leading, 6)
+            Rectangle().fill(Color(hex: 0xDDE2E8)).frame(width: 1, height: 24).padding(.leading, 4)
             // Each kind has a row of its own, so switching starts the row from the left.
             Group { if sd { burnRow } else { laterRow } }
                 .id(sd)
                 .transition(.opacity)
         }
-        .padding(.leading, 5)
-        .frame(height: 54)
-        .background(strip)
-        .clipShape(RoundedRectangle(cornerRadius: 16))
-        .padding(.horizontal, 12).padding(.top, 10)
+        .frame(height: 50)
+        .padding(.leading, 8).padding(.top, 8)
         .animation(.spring(response: 0.3, dampingFraction: 0.85), value: state)
         .sheet(isPresented: $pickingDate) { dateSheet }
     }
 
-    /// One of the two kinds: lit on a white tile when in use, greyed out when not.
+    /// One of the two kinds: in its colours when in use, grey when not.
     private func modeIcon(later: Bool) -> some View {
         let on = later ? !sd : sd
-        let tint = on ? (later ? laterBlue : burnAmber) : modeOff
         return Button(action: { state.selfDestruct = !later }) {
             Group {
                 if later {
@@ -171,17 +203,15 @@ struct TimedPanel: View {
                     ZStack(alignment: .bottomTrailing) {
                         Image(systemName: "clock").font(.system(size: 22, weight: .medium))
                         Image(systemName: "lock.fill").font(.system(size: 10, weight: .bold))
-                            .padding(2).background(Circle().fill(on ? Color.white : strip))
+                            .padding(2).background(Circle().fill(Color.white))
                             .offset(x: 4, y: 4)
                     }
+                    .foregroundColor(on ? laterBlue : modeOff)
                 } else {
-                    Image(systemName: "sun.max.fill").font(.system(size: 23, weight: .medium))
+                    BurstIcon(on: on).frame(width: 29, height: 29)
                 }
             }
-            .foregroundColor(tint)
-            .frame(width: 44, height: 44)
-            .background(RoundedRectangle(cornerRadius: 12).fill(on ? Color.white : Color.clear)
-                .shadow(color: .black.opacity(on ? 0.10 : 0), radius: 3, y: 1))
+            .frame(width: 46, height: 46)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

@@ -4160,14 +4160,14 @@ private fun Bubble(m: Msg, now: Long = 0L, onDestroyed: () -> Unit = {}) {
         }
         if (showDestroyClock) {
             Row(Modifier.padding(top = 3.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Outlined.Flare, null, tint = Color(0xFFE0703A), modifier = Modifier.size(12.dp))
+                BurstIcon(Modifier.size(13.dp))
                 Spacer(Modifier.width(4.dp))
                 Text("Disappears in ${countdown(m.destroyAt - now)}", color = Color(0xFFE0703A), fontSize = 11.sp)
             }
         }
         if (burnWaiting || onceSeen) {
             Row(Modifier.padding(top = 3.dp, end = 4.dp, start = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Outlined.Flare, null, tint = Color(0xFFE0703A), modifier = Modifier.size(12.dp))
+                BurstIcon(Modifier.size(13.dp))
                 Spacer(Modifier.width(4.dp))
                 Text(
                     when {

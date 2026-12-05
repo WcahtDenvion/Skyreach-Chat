@@ -3604,13 +3604,13 @@ private struct Bubble: View {
                 }
                 if showDestroyClock {
                     HStack(spacing: 4) {
-                        Image(systemName: "sun.max").font(.system(size: 11))
+                        BurstIcon().frame(width: 12, height: 12)
                         Text("Disappears in \(countdownLabel(m.destroyAt - now))").font(.system(size: 11))
                     }.foregroundColor(Color(hex: 0xE0703A))
                 }
                 if burnWaiting || onceSeen {
                     HStack(spacing: 4) {
-                        Image(systemName: "sun.max").font(.system(size: 11))
+                        BurstIcon().frame(width: 12, height: 12)
                         Text(burnLine).font(.system(size: 11))
                     }.foregroundColor(Color(hex: 0xE0703A))
                 }
