@@ -10,11 +10,15 @@ import Security
  and member list in front of the text, so whichever copy arrives first tells the phone everything
  it needs, even if the "created the group" message is still on its way.
 
- Who may change a group: only its admin (the creator, or whoever the admin handed it to on
- leaving). A change is a list with a newer `version` from the admin. Anyone may leave.
+ Who may change a group: its admins. The owner ("a": who made it, or who took it over when the
+ owner left) is always one; the owner or another admin can make any member an admin too ("x"). A
+ change is a list with a newer `version` from an admin. An admin who is not the owner cannot take
+ the group from its owner: not remove them, not dismiss them. Anyone may leave.
 
  Wire format of a message's text (or of a photo caption):
-     U+0002 {"g":id,"n":name,"a":admin,"v":version,"m":[[name,identityPub,devicePub],...],"e":event} U+0003 body
+     U+0002 {"g":id,"n":name,"a":owner,"x":[admin,...],"v":version,"m":[[name,identityPub,devicePub],...],"e":event} U+0003 body
+ ("x" only when there are admins besides the owner; a build from before 2026-12-06 ignores it, so
+ changes from those admins reach only phones with this version or newer.)
  Events: "msg" (body = the message), "new" (the group was made), "upd" (body = what changed,
  e.g. "added Maya"), "left" (the sender left).
 
@@ -37,30 +41,52 @@ struct GroupMember: Equatable, Hashable {
 struct ChatGroup: Equatable, Identifiable {
     let id: String
     var name: String
+    /// Its owner: who made it, or who took it over when the owner left. Always an admin.
     var admin: String
     var version: Int64
     var members: [GroupMember]
-    /// I left, or the admin removed me: kept for its history; nothing more is sent.
+    /// I left, or an admin removed me: kept for its history; nothing more is sent.
     var gone: Bool = false
+    /// Members made admins too (never the owner): they can add, remove and rename as well.
+    var admins: [String] = []
 
     /// Its transcript key in the message store (a person's key is their identity pub).
     var key: String { "g:\(id)" }
+
+    /// The owner, or a member made an admin.
+    func isAdmin(_ identityPub: String) -> Bool {
+        !identityPub.isEmpty && (identityPub == admin || admins.contains(identityPub))
+    }
 
     func has(_ identityPub: String) -> Bool { members.contains { $0.identityPub == identityPub } }
     func member(_ identityPub: String) -> GroupMember? { members.first { $0.identityPub == identityPub } }
 
     func toDict() -> [String: Any] {
         ["id": id, "name": name, "admin": admin, "version": NSNumber(value: version), "gone": gone,
-         "members": membersArray(members)]
+         "members": membersArray(members), "admins": admins]
     }
 
     static func from(_ d: [String: Any]) -> ChatGroup? {
         let id = d["id"] as? String ?? ""
         guard isGroupId(id), let members = membersFrom(d["members"]) else { return nil }
-        return ChatGroup(id: id, name: d["name"] as? String ?? "Group", admin: d["admin"] as? String ?? "",
+        let owner = d["admin"] as? String ?? ""
+        return ChatGroup(id: id, name: d["name"] as? String ?? "Group", admin: owner,
                          version: (d["version"] as? NSNumber)?.int64Value ?? 0, members: members,
-                         gone: (d["gone"] as? Bool) ?? false)
+                         gone: (d["gone"] as? Bool) ?? false,
+                         admins: adminsFrom(d["admins"], members, owner))
     }
+}
+
+/// The admins besides the owner in `any`: kept only if they are members, once each.
+private func adminsFrom(_ any: Any?, _ members: [GroupMember], _ owner: String) -> [String] {
+    guard let a = any as? [Any] else { return [] }
+    var out: [String] = []
+    for item in a.prefix(GROUP_MAX_MEMBERS) {
+        guard let id = item as? String, !id.isEmpty, id != owner, !out.contains(id),
+              members.contains(where: { $0.identityPub == id }) else { continue }
+        out.append(id)
+    }
+    return out
 }
 
 private func membersArray(_ ms: [GroupMember]) -> [[String]] {
@@ -113,8 +139,9 @@ enum GroupEnvelope {
     private static let events: Set<String> = ["msg", "new", "upd", "left"]
 
     static func wrap(_ g: ChatGroup, _ event: String, _ body: String) -> String {
-        let head: [String: Any] = ["g": g.id, "n": g.name, "a": g.admin, "v": NSNumber(value: g.version),
+        var head: [String: Any] = ["g": g.id, "n": g.name, "a": g.admin, "v": NSNumber(value: g.version),
                                    "m": membersArray(g.members), "e": event]
+        if !g.admins.isEmpty { head["x"] = g.admins }
         guard let data = try? JSONSerialization.data(withJSONObject: head),
               let json = String(data: data, encoding: .utf8) else { return body }
         return String(Character(groupStart)) + json + String(Character(groupEnd)) + body
@@ -132,8 +159,10 @@ enum GroupEnvelope {
         let event = head["e"] as? String ?? ""
         guard isGroupId(id), events.contains(event), let members = membersFrom(head["m"]) else { return nil }
         let name = cleanGroupText(head["n"] as? String ?? "", 80)
-        let g = ChatGroup(id: id, name: name.isEmpty ? "Group" : name, admin: head["a"] as? String ?? "",
-                          version: (head["v"] as? NSNumber)?.int64Value ?? 0, members: members)
+        let owner = head["a"] as? String ?? ""
+        let g = ChatGroup(id: id, name: name.isEmpty ? "Group" : name, admin: owner,
+                          version: (head["v"] as? NSNumber)?.int64Value ?? 0, members: members,
+                          admins: adminsFrom(head["x"], members, owner))
         return Parsed(group: g, event: event, body: String(bodyView))
     }
 }
@@ -180,11 +209,16 @@ struct GroupUpdate {
     let system: Bool
 }
 
-/// The group after `who` left: the admin role passes to the first member left.
+/// The group after `who` left (or was removed). The owner leaving: the first admin left takes the
+/// group over, or else the first member.
 func withoutMember(_ g: ChatGroup, _ who: String) -> ChatGroup {
     var out = g
-    out.members = g.members.filter { $0.identityPub != who }
-    if g.admin == who { out.admin = out.members.first?.identityPub ?? "" }
+    let rest = g.members.filter { $0.identityPub != who }
+    out.members = rest
+    var admins = g.admins.filter { a in a != who && rest.contains { $0.identityPub == a } }
+    if g.admin == who { out.admin = admins.first ?? rest.first?.identityPub ?? "" }
+    admins.removeAll { $0 == out.admin }
+    out.admins = admins
     return out
 }
 
@@ -196,12 +230,17 @@ func applyGroupEnvelope(_ env: GroupEnvelope.Parsed, sender: String, senderName:
     var g: ChatGroup
     if let known {
         g = known
-        if sender == known.admin && sent.version > known.version {
-            // The admin's newer list: names, members, and (on leaving) a new admin.
+        // A newer list from one of the admins this phone knows of. An admin who is not the owner
+        // cannot take the group from its owner: their list must keep the owner, as the owner.
+        let fromAdmin = known.isAdmin(sender) &&
+            (sender == known.admin || (sent.admin == known.admin && sent.has(known.admin)))
+        if fromAdmin && sent.version > known.version {
+            // An admin's newer list: names, members, admins, and (on leaving) a new owner.
             g.name = sent.name
             g.admin = sent.admin
             g.version = sent.version
             g.members = sent.members
+            g.admins = sent.admins
             g.gone = !sent.has(me)
         } else if !known.has(sender) {
             // Not in my list. Someone the admin added a moment ago (a newer list than mine, same
@@ -211,9 +250,9 @@ func applyGroupEnvelope(_ env: GroupEnvelope.Parsed, sender: String, senderName:
     } else {
         // First word of this group on this phone: it must name me, and the sender in it.
         guard sent.has(me), sent.has(sender) else { return nil }
-        // A group I deleted comes back only with a newer list from its admin (added again).
+        // A group I deleted comes back only with a newer list from an admin (added again).
         let deleted = GroupStore.deletedAt(sent.id)
-        if deleted >= 0 && (sent.version <= deleted || sender != sent.admin) { return nil }
+        if deleted >= 0 && (sent.version <= deleted || !sent.isAdmin(sender)) { return nil }
         g = sent
     }
     if env.event == "left" && g.has(sender) { g = withoutMember(g, sender) }
@@ -231,6 +270,8 @@ func applyGroupEnvelope(_ env: GroupEnvelope.Parsed, sender: String, senderName:
         if known == nil { line = "\(name) added you" }
         else if known?.gone == false && g.gone { line = "\(name) removed you" }
         else if known?.gone == true && !g.gone { line = "\(name) added you" }
+        else if let known, !known.isAdmin(me) && g.isAdmin(me) { line = "\(name) made you an admin" }
+        else if let known, known.isAdmin(me) && !g.isAdmin(me) && g.has(me) { line = "\(name) dismissed you as admin" }
         else { line = "\(name) \(cleanGroupText(env.body, 200))" }
     }
     return GroupUpdate(group: g, line: line, system: env.event != "msg")

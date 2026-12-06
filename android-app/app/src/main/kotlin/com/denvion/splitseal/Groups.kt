@@ -21,11 +21,15 @@ import java.io.File
  * name and member list in front of the text, so whichever copy arrives first tells the phone
  * everything it needs, even if the "created the group" message is still on its way.
  *
- * Who may change a group: only its admin (the creator, or whoever the admin handed it to on
- * leaving). A change is a list with a newer `version` from the admin. Anyone may leave.
+ * Who may change a group: its admins. The owner ("a": who made it, or who took it over when the
+ * owner left) is always one; the owner or another admin can make any member an admin too ("x").
+ * A change is a list with a newer `version` from an admin. An admin who is not the owner cannot
+ * take the group from its owner: not remove them, not dismiss them. Anyone may leave.
  *
  * Wire format of a message's text (or of a photo/file caption):
- *     U+0002 {"g":id,"n":name,"a":admin,"v":version,"m":[[name,identityPub,devicePub],...],"e":event} U+0003 body
+ *     U+0002 {"g":id,"n":name,"a":owner,"x":[admin,...],"v":version,"m":[[name,identityPub,devicePub],...],"e":event} U+0003 body
+ * ("x" only when there are admins besides the owner; a build from before 2026-12-06 ignores it,
+ * so changes from those admins reach only phones with this version or newer.)
  * Events: "msg" (body = the message), "new" (the group was made), "upd" (body = what changed,
  * e.g. "added Maya"), "left" (the sender left).
  *
@@ -44,31 +48,52 @@ internal data class GroupMember(val name: String, val identityPub: String, val d
 internal data class Group(
     val id: String,
     val name: String,
+    /** Its owner: who made it, or who took it over when the owner left. Always an admin. */
     val admin: String,
     val version: Long,
     val members: List<GroupMember>,
-    /** I left, or the admin removed me: kept for its history; nothing more is sent. */
+    /** I left, or an admin removed me: kept for its history; nothing more is sent. */
     val gone: Boolean = false,
+    /** Members made admins too (never the owner): they can add, remove and rename as well. */
+    val admins: List<String> = emptyList(),
 ) {
     /** Its transcript key in the message store (a person's key is their identity pub). */
     val key: String get() = "g:$id"
 
     fun has(identityPub: String) = members.any { it.identityPub == identityPub }
 
+    /** The owner, or a member made an admin. */
+    fun isAdmin(identityPub: String) = identityPub.isNotBlank() && (identityPub == admin || identityPub in admins)
+
     fun member(identityPub: String) = members.firstOrNull { it.identityPub == identityPub }
 
     fun toJson(): JSONObject = JSONObject()
         .put("id", id).put("name", name).put("admin", admin).put("version", version).put("gone", gone)
-        .put("members", membersJson(members))
+        .put("members", membersJson(members)).put("admins", JSONArray(admins))
 
     companion object {
         fun fromJson(o: JSONObject): Group? {
             val id = o.optString("id")
             if (!isGroupId(id)) return null
             val members = membersFrom(o.optJSONArray("members")) ?: return null
-            return Group(id, o.optString("name"), o.optString("admin"), o.optLong("version"), members, o.optBoolean("gone"))
+            val owner = o.optString("admin")
+            return Group(
+                id, o.optString("name"), owner, o.optLong("version"), members, o.optBoolean("gone"),
+                adminsFrom(o.optJSONArray("admins"), members, owner),
+            )
         }
     }
+}
+
+/** The admins besides the owner in [a]: kept only if they are members, once each. */
+private fun adminsFrom(a: JSONArray?, members: List<GroupMember>, owner: String): List<String> {
+    if (a == null) return emptyList()
+    val out = ArrayList<String>()
+    for (i in 0 until minOf(a.length(), GROUP_MAX_MEMBERS)) {
+        val id = a.optString(i)
+        if (id.isNotBlank() && id != owner && id !in out && members.any { it.identityPub == id }) out.add(id)
+    }
+    return out
 }
 
 private fun membersJson(ms: List<GroupMember>) = JSONArray().apply {
@@ -113,6 +138,7 @@ internal object GroupEnvelope {
         val head = JSONObject()
             .put("g", g.id).put("n", g.name).put("a", g.admin).put("v", g.version)
             .put("m", membersJson(g.members)).put("e", event)
+        if (g.admins.isNotEmpty()) head.put("x", JSONArray(g.admins))
         return "$START$head$END$body"
     }
 
@@ -125,9 +151,11 @@ internal object GroupEnvelope {
         val event = head.optString("e")
         if (!isGroupId(id) || event !in EVENTS) return null
         val members = membersFrom(head.optJSONArray("m")) ?: return null
+        val owner = head.optString("a")
         val g = Group(
             id, cleanGroupText(head.optString("n"), 80).ifBlank { "Group" },
-            head.optString("a"), head.optLong("v"), members,
+            owner, head.optLong("v"), members,
+            admins = adminsFrom(head.optJSONArray("x"), members, owner),
         )
         return Parsed(g, event, text.substring(end + 1))
     }
@@ -173,11 +201,15 @@ internal class GroupStore(ctx: Context) {
 /** What an incoming group message did: the group as it stands now, and the line to show. */
 internal data class GroupUpdate(val group: Group, val line: String, val system: Boolean)
 
-/** The group after [who] left: the admin role passes to the first member left. */
+/**
+ * The group after [who] left (or was removed). The owner leaving: the first admin left takes
+ * the group over, or else the first member.
+ */
 internal fun withoutMember(g: Group, who: String): Group {
     val rest = g.members.filter { it.identityPub != who }
-    val admin = if (g.admin == who) rest.firstOrNull()?.identityPub ?: "" else g.admin
-    return g.copy(members = rest, admin = admin)
+    val admins = g.admins.filter { a -> a != who && rest.any { it.identityPub == a } }
+    val owner = if (g.admin == who) admins.firstOrNull() ?: rest.firstOrNull()?.identityPub ?: "" else g.admin
+    return g.copy(members = rest, admin = owner, admins = admins.filter { it != owner })
 }
 
 /**
@@ -200,18 +232,21 @@ private fun applyLocked(
     if (known == null) {
         // First word of this group on this phone: it must name me, and the sender in it.
         if (!sent.has(me) || !sent.has(sender)) return null
-        // A group I deleted comes back only with a newer list from its admin (added again).
+        // A group I deleted comes back only with a newer list from an admin (added again).
         val deleted = store.deletedAt(sent.id)
-        if (deleted >= 0 && (sent.version <= deleted || sender != sent.admin)) return null
+        if (deleted >= 0 && (sent.version <= deleted || !sent.isAdmin(sender))) return null
         g = sent
     } else {
         g = known
-        val fromAdmin = sender == known.admin
+        // A newer list from one of the admins this phone knows of. An admin who is not the owner
+        // cannot take the group from its owner: their list must keep the owner, as the owner.
+        val fromAdmin = known.isAdmin(sender) &&
+            (sender == known.admin || (sent.admin == known.admin && sent.has(known.admin)))
         if (fromAdmin && sent.version > known.version) {
-            // The admin's newer list: names, members, and (on leaving) a new admin.
+            // An admin's newer list: names, members, admins, and (on leaving) a new owner.
             g = known.copy(
                 name = sent.name, admin = sent.admin, version = sent.version, members = sent.members,
-                gone = !sent.has(me),
+                admins = sent.admins, gone = !sent.has(me),
             )
         } else if (!known.has(sender)) {
             // Not in my list. Someone the admin added a moment ago (a newer list than mine,
@@ -235,6 +270,8 @@ private fun applyLocked(
             known == null -> "$name added you"
             !known.gone && g.gone -> "$name removed you"
             known.gone && !g.gone -> "$name added you"
+            !known.isAdmin(me) && g.isAdmin(me) -> "$name made you an admin"
+            known.isAdmin(me) && !g.isAdmin(me) && g.has(me) -> "$name dismissed you as admin"
             else -> "$name ${cleanGroupText(env.body, 200)}"
         }
     }

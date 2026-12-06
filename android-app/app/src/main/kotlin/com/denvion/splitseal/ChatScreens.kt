@@ -1001,7 +1001,10 @@ private fun InfoButton(icon: ImageVector, label: String, onClick: () -> Unit) {
     }
 }
 
-/** Tap a group chat's name: its members, and (for the admin) adding, removing and renaming. */
+/**
+ * Tap a group chat's name: its members, and (for its admins) adding, removing, renaming, and
+ * making someone an admin or dismissing them.
+ */
 @Composable
 internal fun GroupInfoScreen(
     group: Group,
@@ -1014,14 +1017,18 @@ internal fun GroupInfoScreen(
     onLeave: () -> Unit,
     onDelete: () -> Unit,
     onGoLive: () -> Unit,
+    /** Make a member an admin (true) or dismiss them as one (false). */
+    onSetAdmin: (GroupMember, Boolean) -> Unit = { _, _ -> },
 ) {
     SystemBars(SheetBg, darkIcons = true)
     BackHandler(onBack = onBack)
-    val admin = group.admin == me && !group.gone
+    val admin = group.isAdmin(me) && !group.gone
     var renaming by remember { mutableStateOf<String?>(null) }
     var removing by remember { mutableStateOf<GroupMember?>(null) }
+    // a member tapped by an admin: make admin / dismiss, or remove
+    var acting by remember { mutableStateOf<GroupMember?>(null) }
     var leaving by remember { mutableStateOf(false) }
-    val ordered = group.members.sortedWith(compareBy({ it.identityPub != me }, { it.identityPub != group.admin }, { nameOf(it).lowercase() }))
+    val ordered = group.members.sortedWith(compareBy({ it.identityPub != me }, { !group.isAdmin(it.identityPub) }, { nameOf(it).lowercase() }))
     LazyColumn(Modifier.fillMaxSize().background(SheetBg), contentPadding = PaddingValues(bottom = 40.dp)) {
         item {
             Row(Modifier.fillMaxWidth().padding(4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1078,7 +1085,7 @@ internal fun GroupInfoScreen(
                     PersonRow(
                         if (mine) "You" else nameOf(m), "",
                         trailing = {
-                            if (m.identityPub == group.admin) {
+                            if (group.isAdmin(m.identityPub)) {
                                 Text(
                                     "Admin", color = Blue, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
                                     modifier = Modifier.clip(RoundedCornerShape(8.dp)).background(ChipOn)
@@ -1086,7 +1093,8 @@ internal fun GroupInfoScreen(
                                 )
                             }
                         },
-                        onClick = if (admin && !mine) ({ removing = m }) else null,
+                        // The owner (who made the group) stays: no one else can dismiss or remove them.
+                        onClick = if (admin && !mine && m.identityPub != group.admin) ({ acting = m }) else null,
                     )
                     if (i < ordered.lastIndex) CardDivider(76.dp)
                 }
@@ -1102,7 +1110,7 @@ internal fun GroupInfoScreen(
         item {
             Text(
                 "Messages here are sealed separately for each member, so only their phones can open them." +
-                    if (admin) " Tap someone to remove them." else "",
+                    if (admin) " Tap someone to make them an admin or remove them." else "",
                 color = Sub, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 32.dp, vertical = 14.dp),
             )
         }
@@ -1126,6 +1134,24 @@ internal fun GroupInfoScreen(
             dismissButton = { TextButton(onClick = { renaming = null }) { Text("Cancel", color = Sub) } },
         )
     }
+    acting?.let { m ->
+        val isAdmin = group.isAdmin(m.identityPub)
+        AlertDialog(
+            onDismissRequest = { acting = null },
+            title = { Text(nameOf(m), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            text = {
+                Column {
+                    MenuLine(
+                        if (isAdmin) "Dismiss as admin" else "Make group admin",
+                        if (isAdmin) Icons.Filled.RemoveModerator else Icons.Filled.AddModerator, Ink,
+                    ) { onSetAdmin(m, !isAdmin); acting = null }
+                    MenuLine("Remove from group", Icons.Filled.PersonRemove, Danger) { removing = m; acting = null }
+                }
+            },
+            confirmButton = {},
+            dismissButton = { TextButton(onClick = { acting = null }) { Text("Cancel", color = Sub) } },
+        )
+    }
     removing?.let { m ->
         AlertDialog(
             onDismissRequest = { removing = null },
@@ -1146,7 +1172,9 @@ internal fun GroupInfoScreen(
             text = {
                 Text(
                     "You'll stop getting its messages." +
-                        if (group.admin == me && group.members.size > 1) " Someone else in it becomes the admin." else "",
+                        if (group.admin == me && group.members.size > 1) {
+                            if (group.admins.isNotEmpty()) " Another admin takes it over." else " Someone else in it becomes the admin."
+                        } else "",
                 )
             },
             confirmButton = {

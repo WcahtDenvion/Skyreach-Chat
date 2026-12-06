@@ -1739,11 +1739,25 @@ private fun App(proto: String) {
         listTick++
     }
     fun removeMember(g: Group, m: GroupMember) {
-        val next = g.copy(members = g.members.filter { it.identityPub != m.identityPub }, version = nextGroupVersion(g.version))
+        val next = g.copy(
+            members = g.members.filter { it.identityPub != m.identityPub }, admins = g.admins - m.identityPub,
+            version = nextGroupVersion(g.version),
+        )
         groupStore.save(next)
         groupNote(next, "You removed ${memberName(m)}")
         // They get it too, so their phone knows they are out.
         groupShout(next, "upd", "removed ${m.name}", extra = listOf(m))
+        listTick++
+    }
+    /** Make [m] an admin of [g] too, or dismiss them as one (the owner always stays one). */
+    fun setAdmin(g: Group, m: GroupMember, on: Boolean) {
+        if (m.identityPub == g.admin || !g.has(m.identityPub)) return
+        val admins = if (on) (g.admins + m.identityPub).distinct() else g.admins - m.identityPub
+        if (admins == g.admins) return
+        val next = g.copy(admins = admins, version = nextGroupVersion(g.version))
+        groupStore.save(next)
+        groupNote(next, if (on) "You made ${memberName(m)} an admin" else "You dismissed ${memberName(m)} as admin")
+        groupShout(next, "upd", if (on) "made ${m.name} an admin" else "dismissed ${m.name} as admin")
         listTick++
     }
     fun renameGroup(g: Group, name: String) {
@@ -1888,6 +1902,7 @@ private fun App(proto: String) {
                                 groupInfo = null
                                 goLive(g.members.map { it.identityPub }.filter { it != myIdentityPub }.toSet())
                             },
+                            onSetAdmin = { m, on -> setAdmin(g, m, on) },
                         )
                     }
                 }

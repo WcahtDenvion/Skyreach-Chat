@@ -1404,11 +1404,26 @@ struct ContentView: View {
     private func removeMember(_ g: ChatGroup, _ m: GroupMember) {
         var next = g
         next.members = g.members.filter { $0.identityPub != m.identityPub }
+        next.admins = g.admins.filter { $0 != m.identityPub }
         next.version = nextGroupVersion(g.version)
         GroupStore.save(next)
         groupNote(next, "You removed \(memberName(m))")
         // They get it too, so their phone knows they are out.
         groupShout(next, "upd", "removed \(m.name)", extra: [m])
+        listTick += 1
+    }
+    /// Make `m` an admin of `g` too, or dismiss them as one (the owner always stays one).
+    private func setAdmin(_ g: ChatGroup, _ m: GroupMember, _ on: Bool) {
+        guard m.identityPub != g.admin, g.has(m.identityPub) else { return }
+        var admins = g.admins.filter { $0 != m.identityPub }
+        if on { admins.append(m.identityPub) }
+        guard admins != g.admins else { return }
+        var next = g
+        next.admins = admins
+        next.version = nextGroupVersion(g.version)
+        GroupStore.save(next)
+        groupNote(next, on ? "You made \(memberName(m)) an admin" : "You dismissed \(memberName(m)) as admin")
+        groupShout(next, "upd", on ? "made \(m.name) an admin" : "dismissed \(m.name) as admin")
         listTick += 1
     }
     private func renameGroup(_ g: ChatGroup, _ name: String) {
@@ -1623,7 +1638,8 @@ struct ContentView: View {
                         onGoLive: {
                             groupInfo = nil
                             goLive(Set(g.members.map { $0.identityPub }.filter { $0 != myIdentityPub }))
-                        }
+                        },
+                        onSetAdmin: { m, on in setAdmin(g, m, on) }
                     )
                 } else if let c = openChat {
                     ConversationView(

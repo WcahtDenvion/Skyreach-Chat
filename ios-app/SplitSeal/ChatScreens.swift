@@ -559,21 +559,25 @@ struct GroupInfoView: View {
     let onLeave: () -> Void
     let onDelete: () -> Void
     let onGoLive: () -> Void
+    /// Make a member an admin (true) or dismiss them as one (false).
+    let onSetAdmin: (GroupMember, Bool) -> Void
     @State private var renaming = false
     @State private var newName = ""
     @State private var removing: GroupMember? = nil
+    /// A member tapped by an admin: make admin / dismiss, or remove.
+    @State private var acting: GroupMember? = nil
     @State private var leaving = false
 
     init(group: ChatGroup, me: String, nameOf: @escaping (GroupMember) -> String, onBack: @escaping () -> Void,
          onAddMembers: @escaping () -> Void, onRemove: @escaping (GroupMember) -> Void,
          onRename: @escaping (String) -> Void, onLeave: @escaping () -> Void, onDelete: @escaping () -> Void,
-         onGoLive: @escaping () -> Void) {
+         onGoLive: @escaping () -> Void, onSetAdmin: @escaping (GroupMember, Bool) -> Void = { _, _ in }) {
         self.group = group; self.me = me; self.nameOf = nameOf; self.onBack = onBack
         self.onAddMembers = onAddMembers; self.onRemove = onRemove; self.onRename = onRename
-        self.onLeave = onLeave; self.onDelete = onDelete; self.onGoLive = onGoLive
+        self.onLeave = onLeave; self.onDelete = onDelete; self.onGoLive = onGoLive; self.onSetAdmin = onSetAdmin
     }
 
-    private var admin: Bool { group.admin == me && !group.gone }
+    private var admin: Bool { group.isAdmin(me) && !group.gone }
 
     private func infoButton(_ icon: String, _ label: String, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
@@ -589,8 +593,8 @@ struct GroupInfoView: View {
 
     var body: some View {
         let ordered = group.members.sorted { a, b in
-            let ka = (a.identityPub != me ? 1 : 0, a.identityPub != group.admin ? 1 : 0, nameOf(a).lowercased())
-            let kb = (b.identityPub != me ? 1 : 0, b.identityPub != group.admin ? 1 : 0, nameOf(b).lowercased())
+            let ka = (a.identityPub != me ? 1 : 0, group.isAdmin(a.identityPub) ? 0 : 1, nameOf(a).lowercased())
+            let kb = (b.identityPub != me ? 1 : 0, group.isAdmin(b.identityPub) ? 0 : 1, nameOf(b).lowercased())
             return ka < kb
         }
         ScrollView {
@@ -634,8 +638,9 @@ struct GroupInfoView: View {
                     ForEach(ordered.indices, id: \.self) { i in
                         let m = ordered[i]
                         let mine = m.identityPub == me
-                        PersonRow(name: mine ? "You" : nameOf(m), badge: m.identityPub == group.admin ? "Admin" : nil)
-                            .onTapGesture { if admin && !mine { removing = m } }
+                        PersonRow(name: mine ? "You" : nameOf(m), badge: group.isAdmin(m.identityPub) ? "Admin" : nil)
+                            // The owner (who made the group) stays: no one else can dismiss or remove them.
+                            .onTapGesture { if admin && !mine && m.identityPub != group.admin { acting = m } }
                         if i < ordered.count - 1 { CardDivider(leading: 76) }
                     }
                 }
@@ -650,7 +655,7 @@ struct GroupInfoView: View {
                 .card()
                 .padding(.top, 20)
                 Text("Messages here are sealed separately for each member, so only their phones can open them." +
-                     (admin ? " Tap someone to remove them." : ""))
+                     (admin ? " Tap someone to make them an admin or remove them." : ""))
                     .font(.system(size: 13)).foregroundColor(.dvSub)
                     .padding(.horizontal, 32).padding(.vertical, 14)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -666,6 +671,23 @@ struct GroupInfoView: View {
             }
             Button("Cancel", role: .cancel) {}
         }
+        .confirmationDialog(acting.map { nameOf($0) } ?? "",
+                            isPresented: Binding(get: { acting != nil }, set: { if !$0 { acting = nil } }),
+                            titleVisibility: .visible) {
+            if let m = acting {
+                if group.isAdmin(m.identityPub) {
+                    Button("Dismiss as admin") { onSetAdmin(m, false); acting = nil }
+                } else {
+                    Button("Make group admin") { onSetAdmin(m, true); acting = nil }
+                }
+                Button("Remove from group", role: .destructive) {
+                    acting = nil
+                    // one sheet at a time: the confirm comes once this menu has gone
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { removing = m }
+                }
+            }
+            Button("Cancel", role: .cancel) { acting = nil }
+        }
         .alert(removing.map { "Remove \(nameOf($0))?" } ?? "",
                isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } })) {
             Button("Remove", role: .destructive) { if let m = removing { onRemove(m) }; removing = nil }
@@ -678,7 +700,8 @@ struct GroupInfoView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("You'll stop getting its messages." +
-                 (group.admin == me && group.members.count > 1 ? " Someone else in it becomes the admin." : ""))
+                 (group.admin == me && group.members.count > 1
+                    ? (group.admins.isEmpty ? " Someone else in it becomes the admin." : " Another admin takes it over.") : ""))
         }
     }
 }
