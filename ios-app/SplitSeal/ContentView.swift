@@ -323,6 +323,15 @@ enum Store {
         if on { s.insert(key) } else { s.remove(key) }
         d.set(Array(s), forKey: "favourites")
     }
+    /// My own lists on the chat list (CustomList, ChatScreens.swift), in the order made. Only on this phone.
+    static func customLists() -> [CustomList] {
+        guard let data = d.data(forKey: "custom_lists"),
+              let lists = try? JSONDecoder().decode([CustomList].self, from: data) else { return [] }
+        return lists
+    }
+    static func saveCustomLists(_ lists: [CustomList]) {
+        if let data = try? JSONEncoder().encode(lists) { d.set(data, forKey: "custom_lists") }
+    }
     static func clearThread(_ peer: String) { if !peer.isEmpty { d.removeObject(forKey: "thread_\(peer)") } }
 
     /// Drop a self-destructed item from the durable transcript so it never comes back on reopen.
@@ -1233,6 +1242,8 @@ struct ContentView: View {
     // ── Chats list + groups (ChatScreens.swift, Groups.swift) ──
     /// Bumped whenever a message or a group changes, so the chat list reads the store again.
     @State private var listTick = 0
+    /// My own lists on the chat list's top row (CustomList).
+    @State private var customLists = Store.customLists()
     @State private var showNewChat = false
     /// Picking people: "new" for a new group, else the id of the group they join.
     @State private var pickingFor: String? = nil
@@ -1685,7 +1696,9 @@ struct ContentView: View {
                         onGoLive: { goLive([]) },
                         onWatchLive: { startWatching($0) },
                         onLiveNow: { showLiveNow = true },
-                        onJoinMeeting: { joinMeeting($0) }
+                        onJoinMeeting: { joinMeeting($0) },
+                        lists: customLists,
+                        onSaveLists: { customLists = $0; Store.saveCustomLists($0) }
                     )
                 }
             }
@@ -1814,16 +1827,58 @@ struct ChatListView: View {
     var onWatchLive: (LiveInvite) -> Void = { _ in }
     var onLiveNow: () -> Void = {}
     var onJoinMeeting: (MeetInvite) -> Void = { _ in }
+    /// My own lists (CustomList), and saving them all when one is made, changed or deleted.
+    var lists: [CustomList] = []
+    var onSaveLists: ([CustomList]) -> Void = { _ in }
     @ObservedObject private var lives = LiveInvites.shared
     @ObservedObject private var meets = MeetInvites.shared
     @ObservedObject private var meetHost = MeetHost.shared
     @State private var filter = ListFilter.all
+    /// One of my own lists, when that is the chosen filter (then `filter` is .all).
+    @State private var listId: String? = nil
+    /// The list being made (id "") or changed: its screen covers the chat list.
+    @State private var editing: CustomList? = nil
+    /// A list was just made: the filters slide to show it (it is at the end).
+    @State private var revealNew = false
     @State private var query = ""
     @State private var confirm: Chat? = nil
+
+    private func listChip(_ label: String, _ on: Bool) -> some View {
+        Text(label)
+            .font(.system(size: 15, weight: on ? .semibold : .medium))
+            .foregroundColor(on ? .dvBlue : Color(hex: 0x3B4650))
+            .lineLimit(1)
+            .padding(.horizontal, 16).padding(.vertical, 8)
+            .background(on ? chipOn : Color.white)
+            .clipShape(Capsule())
+            .overlay(Capsule().strokeBorder(on ? chipOn : chipLine, lineWidth: 1))
+    }
+
+    private func saveList(_ saved: CustomList) {
+        var made = saved
+        if made.id.isEmpty {
+            made.id = "l" + String(Int(Date().timeIntervalSince1970 * 1000), radix: 36)
+            onSaveLists(lists + [made])
+            revealNew = true
+        } else {
+            onSaveLists(lists.map { $0.id == made.id ? made : $0 })
+        }
+        // the list just made or changed is the one shown
+        filter = .all
+        listId = made.id
+        editing = nil
+    }
+
+    private func deleteList(_ id: String) {
+        onSaveLists(lists.filter { $0.id != id })
+        if listId == id { listId = nil }
+        editing = nil
+    }
 
     private func emptyTitle(_ q: String) -> String {
         if !q.isEmpty { return "Nothing matches “\(q)”" }
         if tab != TAB_CHATS { return "No contacts yet" }
+        if let l = lists.first(where: { $0.id == listId }) { return "No chats in “\(l.name)” yet" }
         switch filter {
         case .unread: return "No unread chats"
         case .favourites: return "No favourites yet"
@@ -1833,12 +1888,14 @@ struct ChatListView: View {
     }
 
     var body: some View {
+        let custom = lists.first(where: { $0.id == listId })
         let contactRows = contacts.sorted { $0.name.lowercased() < $1.name.lowercased() }.map { c in
             Chat(name: c.name, last: contactLine(c), time: "", devicePub: c.devicePub, identityPub: c.identityPub, isContact: true)
         }
         let base: [Chat] = {
             if tab == TAB_CONTACTS { return contactRows }
             if tab == TAB_CALLS { return contactRows }
+            if let custom { return chats.filter { custom.keys.contains($0.identityPub) } }
             switch filter {
             case .all: return chats
             case .unread: return chats.filter { $0.unread > 0 }
@@ -1887,22 +1944,46 @@ struct ChatListView: View {
                         SearchField(query: $query, hint: tab == TAB_CHATS ? "Search chats" : "Search name or number")
                             .padding(.horizontal, 16)
                         if tab == TAB_CHATS {
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 8) {
-                                    ForEach(ListFilter.allCases, id: \.self) { f in
-                                        let on = filter == f
-                                        Text(f.rawValue)
-                                            .font(.system(size: 15, weight: on ? .semibold : .medium))
-                                            .foregroundColor(on ? .dvBlue : Color(hex: 0x3B4650))
-                                            .padding(.horizontal, 16).padding(.vertical, 8)
-                                            .background(on ? chipOn : Color.white)
-                                            .clipShape(Capsule())
-                                            .overlay(Capsule().strokeBorder(on ? chipOn : chipLine, lineWidth: 1))
-                                            // Tapping the chosen filter again goes back to All.
-                                            .onTapGesture { hideKeyboard(); filter = filter == f ? .all : f }
+                            ScrollViewReader { chips in
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 8) {
+                                        ForEach(ListFilter.allCases, id: \.self) { f in
+                                            let on = custom == nil && filter == f
+                                            listChip(f.rawValue, on)
+                                                // Tapping the chosen filter again goes back to All.
+                                                .onTapGesture { hideKeyboard(); filter = on ? .all : f; listId = nil }
+                                        }
+                                        // My own lists; press and hold one to change or delete it.
+                                        ForEach(lists) { l in
+                                            let on = custom?.id == l.id
+                                            listChip(l.name, on)
+                                                .onTapGesture { hideKeyboard(); filter = .all; listId = on ? nil : l.id }
+                                                .contextMenu {
+                                                    Button(action: { editing = l }) { Label("Edit list", systemImage: "pencil") }
+                                                }
+                                        }
+                                        // + makes a new list: a name and the people and groups in it.
+                                        Image(systemName: "plus")
+                                            .font(.system(size: 17, weight: .medium))
+                                            .foregroundColor(Color(hex: 0x3B4650))
+                                            .frame(width: 34, height: 34)
+                                            .background(Color.white).clipShape(Circle())
+                                            .overlay(Circle().strokeBorder(chipLine, lineWidth: 1))
+                                            .contentShape(Circle())
+                                            .onTapGesture { hideKeyboard(); editing = CustomList(id: "", name: "", keys: []) }
+                                            .accessibilityLabel("New list")
+                                            .accessibilityAddTraits(.isButton)
+                                            .id("new-list")
+                                    }
+                                    .padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 6)
+                                }
+                                .onChange(of: revealNew) { _, go in
+                                    guard go else { return }
+                                    DispatchQueue.main.async {
+                                        withAnimation(.easeOut(duration: 0.3)) { chips.scrollTo("new-list", anchor: .trailing) }
+                                        revealNew = false
                                     }
                                 }
-                                .padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 6)
                             }
                         }
                         // friends live right now, and you're invited; then public lives anyone can watch
@@ -1938,11 +2019,16 @@ struct ChatListView: View {
                                 Image(systemName: "bubble.left").font(.system(size: 40)).foregroundColor(chipLine)
                                 Text(emptyTitle(q)).font(.system(size: 17, weight: .semibold)).foregroundColor(.dvInk)
                                 if q.isEmpty {
-                                    Text(filter == .favourites && tab == TAB_CHATS ? "Press and hold a chat to add it."
+                                    Text(custom != nil && tab == TAB_CHATS ? "Add the people and groups this list is for."
+                                         : filter == .favourites && tab == TAB_CHATS ? "Press and hold a chat to add it."
                                          : "Tap + to message someone or start a group.")
                                         .font(.system(size: 14)).foregroundColor(.dvSub).multilineTextAlignment(.center)
                                 }
-                                if tab == TAB_CHATS && filter == .groups && q.isEmpty {
+                                if tab == TAB_CHATS && q.isEmpty, let custom {
+                                    Button("Add chats") { editing = custom }
+                                        .buttonStyle(.borderedProminent).tint(.dvBlue).padding(.top, 8)
+                                }
+                                if tab == TAB_CHATS && filter == .groups && custom == nil && q.isEmpty {
                                     Button("New group", action: onNewGroup).buttonStyle(.borderedProminent).tint(.dvBlue).padding(.top, 8)
                                 }
                             }
@@ -1977,6 +2063,13 @@ struct ChatListView: View {
                      : (tab != TAB_CHATS && c.isContact ? "Delete \(c.name) from your contacts? Your chat with them is removed from this phone too."
                         : "Delete your chat with \(c.name)? The messages are removed from this phone."))
             }
+        }
+        // Making or changing one of my lists: over the whole screen.
+        .fullScreenCover(item: $editing) { l in
+            EditListView(list: l, chats: chats, contacts: contacts,
+                         onBack: { editing = nil },
+                         onSave: { saveList($0) },
+                         onDelete: l.id.isEmpty ? nil : { deleteList(l.id) })
         }
     }
 }

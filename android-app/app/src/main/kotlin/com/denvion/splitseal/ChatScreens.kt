@@ -33,6 +33,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -142,13 +145,14 @@ internal fun SearchField(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun ListChip(label: String, on: Boolean, onClick: () -> Unit) {
+private fun ListChip(label: String, on: Boolean, onLongClick: (() -> Unit)? = null, onClick: () -> Unit) {
     Box(
         Modifier.clip(RoundedCornerShape(18.dp))
             .background(if (on) ChipOn else Color.White)
             .border(1.dp, if (on) ChipOn else ChipLine, RoundedCornerShape(18.dp))
-            .clickable(onClick = onClick)
+            .combinedClickable(onLongClick = onLongClick, onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 8.dp),
     ) {
         Text(
@@ -159,6 +163,14 @@ private fun ListChip(label: String, on: Boolean, onClick: () -> Unit) {
 }
 
 private enum class ListFilter(val label: String) { ALL("All"), UNREAD("Unread"), FAVOURITES("Favourites"), GROUPS("Groups") }
+
+/**
+ * One of my own lists on the chat list's top row, after Groups (owner: "not just groups", for
+ * large organizations: "Sales team", "Head office" and so on). A name and the chats in it:
+ * transcript keys, a person's identity or "g:<id>" for a group. Kept only on this phone, as
+ * favourites are.
+ */
+internal data class CustomList(val id: String, val name: String, val keys: Set<String>)
 
 /**
  * The home screen. Chats: every conversation and group, newest first, with filters along the
@@ -180,9 +192,29 @@ internal fun ChatListScreen(
     onGoLive: () -> Unit,
     onWatchLive: (LiveInvite) -> Unit,
     onLiveNow: () -> Unit,
+    /** My own lists (CustomList), and saving them all when one is made, changed or deleted. */
+    lists: List<CustomList> = emptyList(),
+    onSaveLists: (List<CustomList>) -> Unit = {},
 ) {
     SystemBars(Color.White, darkIcons = true)
     var filter by remember { mutableStateOf(ListFilter.ALL) }
+    // One of my own lists, when that is the chosen filter (then [filter] is ALL).
+    var listId by remember { mutableStateOf<String?>(null) }
+    val custom = lists.firstOrNull { it.id == listId }
+    // The list being made (id "") or changed: its screen covers the chat list.
+    var editing by remember { mutableStateOf<CustomList?>(null) }
+    // The filters scroll sideways; a list just made is at the end, so the row slides to show it.
+    val chipScroll = rememberScrollState()
+    var revealNew by remember { mutableStateOf(false) }
+    LaunchedEffect(revealNew) {
+        if (!revealNew) return@LaunchedEffect
+        // Follow the row's end for a moment: the new chip is laid out a frame or two later (more
+        // on a slow phone), and the row only grows then.
+        kotlinx.coroutines.withTimeoutOrNull(1200) {
+            androidx.compose.runtime.snapshotFlow { chipScroll.maxValue }.collect { chipScroll.animateScrollTo(it) }
+        }
+        revealNew = false
+    }
     var query by remember { mutableStateOf("") }
     var menu by remember { mutableStateOf(false) }
     var pressed by remember { mutableStateOf<Chat?>(null) }
@@ -200,10 +232,10 @@ internal fun ChatListScreen(
     LaunchedEffect(listState.isScrollInProgress) { if (listState.isScrollInProgress) focus.clearFocus() }
     // The phone's back steps out one thing at a time, as other messengers do: the search,
     // then a filter, then Contacts / Calls back to Chats. Only on Chats does it leave the app.
-    BackHandler(enabled = searching || query.isNotEmpty() || filter != ListFilter.ALL || tab != TAB_CHATS) {
+    BackHandler(enabled = searching || query.isNotEmpty() || filter != ListFilter.ALL || custom != null || tab != TAB_CHATS) {
         when {
             searching || query.isNotEmpty() -> { query = ""; focus.clearFocus() }
-            tab == TAB_CHATS && filter != ListFilter.ALL -> filter = ListFilter.ALL
+            tab == TAB_CHATS && (filter != ListFilter.ALL || custom != null) -> { filter = ListFilter.ALL; listId = null }
             else -> onTab(TAB_CHATS)
         }
     }
@@ -214,7 +246,7 @@ internal fun ChatListScreen(
     val base = when (tab) {
         TAB_CONTACTS -> contactRows
         TAB_CALLS -> contactRows
-        else -> when (filter) {
+        else -> if (custom != null) chats.filter { it.identityPub in custom.keys } else when (filter) {
             ListFilter.ALL -> chats
             ListFilter.UNREAD -> chats.filter { it.unread > 0 }
             ListFilter.FAVOURITES -> chats.filter { it.fav }
@@ -293,15 +325,30 @@ internal fun ChatListScreen(
                 }
                 if (tab == TAB_CHATS) item {
                     Row(
-                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
+                        Modifier.fillMaxWidth().horizontalScroll(chipScroll)
                             .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 6.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
                         // Tapping the chosen filter again goes back to All.
-                        for (f in ListFilter.values()) ListChip(f.label, filter == f) {
+                        for (f in ListFilter.values()) ListChip(f.label, custom == null && filter == f) {
                             focus.clearFocus()
-                            filter = if (filter == f) ListFilter.ALL else f
+                            filter = if (custom == null && filter == f) ListFilter.ALL else f
+                            listId = null
                         }
+                        // My own lists; press and hold one to change or delete it.
+                        for (l in lists) ListChip(l.name, custom?.id == l.id, onLongClick = { focus.clearFocus(); editing = l }) {
+                            focus.clearFocus()
+                            filter = ListFilter.ALL
+                            listId = if (custom?.id == l.id) null else l.id
+                        }
+                        // + makes a new list: a name and the people and groups in it.
+                        Box(
+                            Modifier.size(40.dp).clip(CircleShape).background(Color.White)
+                                .border(1.dp, ChipLine, CircleShape)
+                                .clickable { focus.clearFocus(); editing = CustomList("", "", emptySet()) },
+                            contentAlignment = Alignment.Center,
+                        ) { Icon(Icons.Filled.Add, "New list", tint = Color(0xFF3B4650), modifier = Modifier.size(22.dp)) }
                     }
                 }
                 // friends live right now, and you're invited; then public lives anyone can watch
@@ -336,6 +383,7 @@ internal fun ChatListScreen(
                         when {
                             q.isNotEmpty() -> "Nothing matches “$q”"
                             tab != TAB_CHATS -> "No contacts yet"
+                            custom != null -> "No chats in “${custom.name}” yet"
                             filter == ListFilter.UNREAD -> "No unread chats"
                             filter == ListFilter.FAVOURITES -> "No favourites yet"
                             filter == ListFilter.GROUPS -> "No groups yet"
@@ -343,16 +391,43 @@ internal fun ChatListScreen(
                         },
                         when {
                             q.isNotEmpty() -> ""
+                            custom != null && tab == TAB_CHATS -> "Add the people and groups this list is for."
                             filter == ListFilter.FAVOURITES && tab == TAB_CHATS -> "Press and hold a chat to add it."
                             else -> "Tap + to message someone or start a group."
                         },
-                        action = if (tab == TAB_CHATS && filter == ListFilter.GROUPS && q.isEmpty()) ("New group" to onNewGroup) else null,
+                        action = when {
+                            tab != TAB_CHATS || q.isNotEmpty() -> null
+                            custom != null -> "Add chats" to { editing = custom }
+                            filter == ListFilter.GROUPS -> "New group" to onNewGroup
+                            else -> null
+                        },
                     )
                 }
             }
         }
         Box(Modifier.align(Alignment.BottomCenter)) {
             BottomBar(hazeState, tab, onTab, chatBadge = chats.sumOf { it.unread })
+        }
+        // Making or changing one of my lists: over the whole screen, bottom bar included.
+        editing?.let { l ->
+            EditListScreen(
+                l, chats, contacts,
+                onBack = { editing = null },
+                onSave = { saved ->
+                    val made = if (saved.id.isEmpty()) saved.copy(id = "l" + System.currentTimeMillis().toString(36)) else saved
+                    if (saved.id.isEmpty()) revealNew = true
+                    onSaveLists(if (lists.any { it.id == made.id }) lists.map { if (it.id == made.id) made else it } else lists + made)
+                    // the list just made or changed is the one shown
+                    filter = ListFilter.ALL
+                    listId = made.id
+                    editing = null
+                },
+                onDelete = if (l.id.isEmpty()) null else ({
+                    onSaveLists(lists.filter { it.id != l.id })
+                    if (listId == l.id) listId = null
+                    editing = null
+                }),
+            )
         }
     }
 
@@ -730,6 +805,121 @@ internal fun PickMembersScreen(
             }
         }
     }
+}
+
+/** Someone or a group that can go in one of my lists. */
+private data class ListPick(val key: String, val name: String, val sub: String, val group: Boolean)
+
+/**
+ * Make or change one of my lists (CustomList): its name and the people and groups in it.
+ * [onDelete] is null for a new list. Drawn over the chat list, so the filter chosen there stays.
+ */
+@Composable
+private fun EditListScreen(
+    list: CustomList,
+    chats: List<Chat>,
+    contacts: List<Contact>,
+    onBack: () -> Unit,
+    onSave: (CustomList) -> Unit,
+    onDelete: (() -> Unit)?,
+) {
+    val keyboard = LocalSoftwareKeyboardController.current
+    val focus = LocalFocusManager.current
+    val putAway = { focus.clearFocus(); keyboard?.hide() }
+    BackHandler { putAway(); onBack() }
+    val isNew = list.id.isEmpty()
+    var name by remember { mutableStateOf(list.name) }
+    var keys by remember { mutableStateOf(list.keys) }
+    var query by remember { mutableStateOf("") }
+    var confirmDelete by remember { mutableStateOf(false) }
+    val nameField = remember { FocusRequester() }
+    // A new list starts at its name.
+    LaunchedEffect(Unit) { if (isNew) runCatching { nameField.requestFocus() } }
+    // The chats first (groups and people, newest first), then contacts not talked to yet.
+    val picks = remember(chats, contacts) {
+        val fromChats = chats.filter { it.isContact || it.group.isNotBlank() }.map {
+            ListPick(it.identityPub, it.name, if (it.group.isNotBlank()) "Group" else "", it.group.isNotBlank())
+        }
+        val seen = fromChats.map { it.key }.toSet()
+        fromChats + contacts.filter { it.identityPub.isNotBlank() && it.identityPub !in seen }
+            .distinctBy { it.identityPub }.sortedBy { it.name.lowercase() }
+            .map { ListPick(it.identityPub, it.name, contactLine(it), false) }
+    }
+    val q = query.trim()
+    val shown = picks.filter { q.isEmpty() || it.name.contains(q, true) }
+    val ok = name.isNotBlank()
+    // Over the chat list: a tap or a drag never reaches it.
+    Column(Modifier.fillMaxSize().background(Color.White).pointerInput(Unit) { detectTapGestures { } }) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = { putAway(); onBack() }) { Text("Cancel", color = Blue, fontSize = 16.sp) }
+            Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(if (isNew) "New list" else "Edit list", color = Ink, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                Text(if (keys.size == 1) "1 chat" else "${keys.size} chats", color = Sub, fontSize = 12.sp)
+            }
+            TextButton(onClick = { putAway(); onSave(list.copy(name = name.trim(), keys = keys)) }, enabled = ok) {
+                Text(if (isNew) "Create" else "Save", color = if (ok) Blue else Sub, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+        Box(
+            Modifier.padding(horizontal = 16.dp, vertical = 6.dp).fillMaxWidth().clip(RoundedCornerShape(14.dp))
+                .background(SheetBg).padding(horizontal = 16.dp, vertical = 14.dp),
+        ) {
+            if (name.isEmpty()) Text("List name, like Sales team", color = Sub, fontSize = 17.sp)
+            BasicTextField(
+                value = name,
+                onValueChange = { if (it.length <= 30) name = it },
+                singleLine = true,
+                textStyle = TextStyle(color = Ink, fontSize = 17.sp, fontWeight = FontWeight.SemiBold),
+                cursorBrush = Brush.verticalGradient(listOf(Blue, Blue)),
+                modifier = Modifier.fillMaxWidth().focusRequester(nameField),
+            )
+        }
+        Text(
+            "PEOPLE AND GROUPS IN IT", color = Sub, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(start = 20.dp, top = 16.dp, bottom = 2.dp),
+        )
+        SearchField(query, { query = it }, "Search", Modifier.padding(horizontal = 16.dp, vertical = 6.dp))
+        LazyColumn(Modifier.weight(1f)) {
+            items(shown, key = { it.key }) { p ->
+                val on = p.key in keys
+                Row(
+                    Modifier.fillMaxWidth().clickable { putAway(); keys = if (on) keys - p.key else keys + p.key }
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (p.group) GroupAvatar(p.name, 46.dp) else Avatar(p.name, 46.dp)
+                    Spacer(Modifier.width(14.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(p.name, color = Ink, fontSize = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (p.sub.isNotBlank()) Text(p.sub, color = Sub, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    TickCircle(on)
+                }
+            }
+            if (picks.isEmpty()) item {
+                Text(
+                    "No chats or contacts yet.", color = Sub, fontSize = 15.sp, textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth().padding(32.dp),
+                )
+            }
+            if (onDelete != null) item {
+                Text(
+                    "Delete list", color = Danger, fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.fillMaxWidth().clickable { putAway(); confirmDelete = true }.padding(horizontal = 20.dp, vertical = 18.dp),
+                )
+            }
+            item { Spacer(Modifier.height(24.dp)) }
+        }
+    }
+    if (confirmDelete && onDelete != null) AlertDialog(
+        onDismissRequest = { confirmDelete = false },
+        title = { Text("Delete “${list.name}”?") },
+        text = { Text("Only the list goes. Its chats stay in All.") },
+        confirmButton = {
+            TextButton(onClick = { confirmDelete = false; onDelete() }) { Text("Delete", color = Danger, fontWeight = FontWeight.SemiBold) }
+        },
+        dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel", color = Sub) } },
+    )
 }
 
 /** Second step of a new group: its name. */

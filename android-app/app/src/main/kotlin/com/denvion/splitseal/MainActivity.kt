@@ -443,6 +443,21 @@ private class Store(ctx: Context) {
         p.edit().putStringSet("favourites", s).apply()
     }
 
+    /** My own lists on the chat list (CustomList, ChatScreens.kt), in the order made. Only on this phone. */
+    fun customLists(): List<CustomList> = runCatching {
+        val a = JSONArray(p.getString("custom_lists", "[]"))
+        (0 until a.length()).map { i ->
+            val o = a.getJSONObject(i)
+            val k = o.optJSONArray("keys") ?: JSONArray()
+            CustomList(o.getString("id"), o.optString("name"), (0 until k.length()).map { k.getString(it) }.toSet())
+        }
+    }.getOrDefault(emptyList())
+    fun saveCustomLists(lists: List<CustomList>) {
+        val a = JSONArray()
+        for (l in lists) a.put(JSONObject().put("id", l.id).put("name", l.name).put("keys", JSONArray(l.keys.toList())))
+        p.edit().putString("custom_lists", a.toString()).apply()
+    }
+
     /**
      * Seals we have already sent a read receipt for.
      *
@@ -1405,6 +1420,8 @@ private fun App(proto: String) {
     val groupStore = remember { GroupStore(ctx) }
     /** Bumped whenever a message or a group changes, so the chat list reads the store again. */
     var listTick by remember { mutableStateOf(0) }
+    /** My own lists on the chat list's top row (CustomList). */
+    var customLists by remember { mutableStateOf(store.customLists()) }
     val myIdentityPub = identity.optString("identity_pub")
     // My own inbox tag — every seal addressed to me lands here; also purged when I delete a chat.
     val myTag = remember {
@@ -1996,6 +2013,8 @@ private fun App(proto: String) {
                     onGoLive = { goLive(emptySet()) },
                     onWatchLive = startWatching,
                     onLiveNow = { showLiveNow = true },
+                    lists = customLists,
+                    onSaveLists = { customLists = it; store.saveCustomLists(it) },
                 )
             }
         }

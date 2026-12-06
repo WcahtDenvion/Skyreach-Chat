@@ -45,6 +45,145 @@ func contactLine(_ c: Contact) -> String {
     return "Denvion"
 }
 
+/// One of my own lists on the chat list's top row, after Groups (mirror of CustomList in
+/// ChatScreens.kt; owner: "not just groups", for large organizations: "Sales team", "Head
+/// office" and so on). A name and the chats in it: transcript keys, a person's identity or
+/// "g:<id>" for a group. Kept only on this phone, as favourites are.
+struct CustomList: Codable, Identifiable, Equatable {
+    var id: String
+    var name: String
+    var keys: Set<String>
+}
+
+/// Make or change one of my lists (mirror of EditListScreen in ChatScreens.kt): its name and the
+/// people and groups in it. `onDelete` is nil for a new list.
+struct EditListView: View {
+    let list: CustomList
+    let chats: [Chat]
+    let contacts: [Contact]
+    let onBack: () -> Void
+    let onSave: (CustomList) -> Void
+    let onDelete: (() -> Void)?
+    @State private var name: String
+    @State private var keys: Set<String>
+    @State private var query = ""
+    @State private var confirmDelete = false
+    @FocusState private var naming: Bool
+
+    init(list: CustomList, chats: [Chat], contacts: [Contact], onBack: @escaping () -> Void,
+         onSave: @escaping (CustomList) -> Void, onDelete: (() -> Void)?) {
+        self.list = list; self.chats = chats; self.contacts = contacts
+        self.onBack = onBack; self.onSave = onSave; self.onDelete = onDelete
+        _name = State(initialValue: list.name)
+        _keys = State(initialValue: list.keys)
+    }
+
+    /// Someone or a group that can go in the list.
+    private struct Pick: Identifiable { let id: String; let name: String; let sub: String; let group: Bool }
+
+    /// The chats first (groups and people, newest first), then contacts not talked to yet.
+    private var picks: [Pick] {
+        let fromChats: [Pick] = chats.filter { $0.isContact || !$0.group.isEmpty }.map { c in
+            Pick(id: c.identityPub, name: c.name, sub: c.group.isEmpty ? "" : "Group", group: !c.group.isEmpty)
+        }
+        var seen = Set(fromChats.map { $0.id })
+        let more: [Pick] = contacts.filter { !$0.identityPub.isEmpty }
+            .sorted { $0.name.lowercased() < $1.name.lowercased() }
+            .filter { seen.insert($0.identityPub).inserted }
+            .map { c in Pick(id: c.identityPub, name: c.name, sub: contactLine(c), group: false) }
+        return fromChats + more
+    }
+
+    private func tick(_ on: Bool) -> some View {
+        ZStack {
+            Circle().strokeBorder(on ? Color.dvBlue : chipLine, lineWidth: 2)
+                .background(Circle().fill(on ? Color.dvBlue : Color.clear))
+            if on { Image(systemName: "checkmark").font(.system(size: 13, weight: .bold)).foregroundColor(.white) }
+        }
+        .frame(width: 26, height: 26)
+    }
+
+    var body: some View {
+        let q = query.trimmingCharacters(in: .whitespaces)
+        let all = picks
+        let shown = all.filter { q.isEmpty || $0.name.localizedCaseInsensitiveContains(q) }
+        let isNew = list.id.isEmpty
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        VStack(spacing: 0) {
+            HStack {
+                Button("Cancel", action: onBack).foregroundColor(.dvBlue)
+                Spacer()
+                VStack(spacing: 1) {
+                    Text(isNew ? "New list" : "Edit list").font(.system(size: 17, weight: .semibold)).foregroundColor(.dvInk)
+                    Text(keys.count == 1 ? "1 chat" : "\(keys.count) chats").font(.system(size: 12)).foregroundColor(.dvSub)
+                }
+                Spacer()
+                Button(action: { naming = false; onSave(CustomList(id: list.id, name: trimmed, keys: keys)) }) {
+                    Text(isNew ? "Create" : "Save").font(.system(size: 17, weight: .semibold))
+                        .foregroundColor(trimmed.isEmpty ? .dvSub : .dvBlue)
+                }
+                .disabled(trimmed.isEmpty)
+            }
+            .padding(.horizontal, 16).padding(.vertical, 10)
+            TextField("List name, like Sales team", text: $name)
+                .font(.system(size: 17, weight: .semibold)).foregroundColor(.dvInk)
+                .focused($naming)
+                .submitLabel(.done)
+                .onChange(of: name) { _, v in if v.count > 30 { name = String(v.prefix(30)) } }
+                .padding(.horizontal, 16).padding(.vertical, 14)
+                .background(sheetBg).clipShape(RoundedRectangle(cornerRadius: 14))
+                .padding(.horizontal, 16).padding(.vertical, 6)
+            Text("PEOPLE AND GROUPS IN IT").font(.system(size: 13, weight: .semibold)).foregroundColor(.dvSub)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.leading, 20).padding(.top, 16).padding(.bottom, 2)
+            SearchField(query: $query, hint: "Search").padding(.horizontal, 16).padding(.vertical, 6)
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(shown) { p in
+                        let on = keys.contains(p.id)
+                        HStack(spacing: 14) {
+                            if p.group { GroupAvatar(p.name, 46) } else { Avatar(p.name, 46) }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(p.name).font(.system(size: 17)).foregroundColor(.dvInk).lineLimit(1)
+                                if !p.sub.isEmpty { Text(p.sub).font(.system(size: 13)).foregroundColor(.dvSub).lineLimit(1) }
+                            }
+                            Spacer()
+                            tick(on)
+                        }
+                        .padding(.horizontal, 16).padding(.vertical, 10)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            naming = false
+                            if on { keys.remove(p.id) } else { keys.insert(p.id) }
+                        }
+                    }
+                    if all.isEmpty {
+                        Text("No chats or contacts yet.").font(.system(size: 15)).foregroundColor(.dvSub).padding(32)
+                    }
+                    if onDelete != nil {
+                        Button(action: { naming = false; confirmDelete = true }) {
+                            Text("Delete list").font(.system(size: 16, weight: .semibold)).foregroundColor(dangerRed)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 20).padding(.vertical, 18)
+                        }
+                    }
+                }
+                .padding(.bottom, 24)
+            }
+            .scrollDismissesKeyboard(.immediately)
+        }
+        .background(Color.white)
+        // A new list starts at its name.
+        .onAppear { if isNew { DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { naming = true } } }
+        .alert("Delete “\(list.name)”?", isPresented: $confirmDelete) {
+            Button("Delete", role: .destructive) { onDelete?() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Only the list goes. Its chats stay in All.")
+        }
+    }
+}
+
 struct GroupAvatar: View {
     let name: String
     let size: CGFloat
