@@ -1064,13 +1064,14 @@ internal fun GroupInfoScreen(
                 )
             }
         }
-        if (!group.gone) item {
+        // Going live to the group and adding people: its admins (owner 2026-12-06).
+        if (admin) item {
             Row(
                 Modifier.fillMaxWidth().padding(vertical = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
             ) {
                 InfoButton(Icons.Filled.Videocam, "Go live", onGoLive)
-                if (admin) InfoButton(Icons.Filled.PersonAdd, "Add", onAddMembers)
+                InfoButton(Icons.Filled.PersonAdd, "Add", onAddMembers)
             }
         }
         item { SectionLabel("${group.members.size} ${if (group.members.size == 1) "MEMBER" else "MEMBERS"}") }

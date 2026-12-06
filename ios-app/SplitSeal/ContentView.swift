@@ -1224,6 +1224,8 @@ struct ContentView: View {
     // ── Squad live (Live.swift) ──
     /// Picking the squad for a new live (identity pubs ticked to start with), or nil.
     @State private var liveSetup: Set<String>? = nil
+    /// The live / meeting being set up came from this group (its members are the ones offered).
+    @State private var liveGroup: LiveGroup? = nil
     @State private var watchingLive: LiveInvite? = nil
     @ObservedObject private var liveHost = LiveHost.shared
     /// The live (mine or one I watch) fills the screen, or floats small over the app.
@@ -1275,8 +1277,21 @@ struct ContentView: View {
             liveFull = true
         } else {
             syncLiveMe()
+            liveGroup = nil
             liveSetup = picked
         }
+    }
+
+    /// Go live (or start a meeting) from a group, as one of its admins: every member is offered and
+    /// picked to start with, contacts or not (owner 2026-12-06).
+    private func goLiveGroup(_ g: ChatGroup) {
+        if meetHost.current != nil || liveHost.current != nil { goLive([]); return }
+        syncLiveMe()
+        let members = groupRecipients(g, myIdentityPub).map {
+            LiveFriend(name: memberName($0), identityPub: $0.identityPub, devicePub: groupKeyFor($0))
+        }
+        liveGroup = LiveGroup(name: g.name, members: members)
+        liveSetup = Set(members.map { $0.identityPub })
     }
 
     /// Join a meeting I was invited to (the card, or its circle in the top row). Watching a live stops.
@@ -1584,7 +1599,7 @@ struct ContentView: View {
         ZStack {
             Group {
                 if let setup = liveSetup, meetSetup {
-                    MeetSetupView(friends: LiveMe.current.friends, preselected: setup,
+                    MeetSetupView(friends: LiveMe.current.friends, preselected: setup, group: liveGroup,
                                   onCancel: { liveSetup = nil; meetSetup = false },
                                   onLive: { meetSetup = false }) { invitees, title in
                         liveSetup = nil
@@ -1594,7 +1609,7 @@ struct ContentView: View {
                         if meetHost.start(invitees: invitees, title: title) == nil { showMeetNote("End your live first") }
                     }
                 } else if let setup = liveSetup {
-                    LiveSetupView(friends: LiveMe.current.friends, preselected: setup, onCancel: { liveSetup = nil },
+                    LiveSetupView(friends: LiveMe.current.friends, preselected: setup, group: liveGroup, onCancel: { liveSetup = nil },
                                   onMeeting: { meetSetup = true }) { squad, title, mode in
                         liveSetup = nil
                         watchingLive = nil
@@ -1637,7 +1652,7 @@ struct ContentView: View {
                         },
                         onGoLive: {
                             groupInfo = nil
-                            goLive(Set(g.members.map { $0.identityPub }.filter { $0 != myIdentityPub }))
+                            goLiveGroup(g)
                         },
                         onSetAdmin: { m, on in setAdmin(g, m, on) }
                     )
@@ -1651,7 +1666,7 @@ struct ContentView: View {
                         onBack: { openChat = nil },
                         onGoLive: {
                             if c.group.isEmpty { goLive([c.identityPub]) }
-                            else { goLive(Set((GroupStore.get(c.group)?.members ?? []).map { $0.identityPub }.filter { $0 != myIdentityPub })) }
+                            else if let g = GroupStore.get(c.group) { goLiveGroup(g) }
                         },
                         onWatchLive: { startWatching($0) },
                         myIdentityPub: myIdentityPub,
@@ -2674,8 +2689,9 @@ struct ConversationView: View {
                 }
                 // seal mode: StrictSeal (lock) or FastSeal (bolt)
                 headerCircle(fastMode ? "bolt" : "lock", fastMode ? "FastSeal" : "StrictSeal") { fastMode.toggle() }
-                // Squad live: start one with this friend already picked (LiveScreens.swift)
-                if real && !leftGroup { GoLiveButton(action: onGoLive) }
+                // Squad live: start one with this friend (or this group's members) already picked
+                // (LiveScreens.swift). In a group only its admins can (owner 2026-12-06).
+                if real && !leftGroup && (!isGroup || group?.isAdmin(myIdentityPub) == true) { GoLiveButton(action: onGoLive) }
                 if !isGroup { headerCircle("phone", "Call") {} }
             }
             .padding(.leading, 6).padding(.trailing, 8).padding(.vertical, 8)

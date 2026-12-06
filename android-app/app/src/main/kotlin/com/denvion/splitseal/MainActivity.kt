@@ -1445,6 +1445,8 @@ private fun App(proto: String) {
     }
     /** Picking the squad for a new live (identity pubs ticked to start with), or null. */
     var liveSetup by remember { mutableStateOf<Set<String>?>(null) }
+    /** The live / meeting being set up came from this group (its members are the ones offered). */
+    var liveGroup by remember { mutableStateOf<LiveGroup?>(null) }
     var watchingLive by remember { mutableStateOf<LiveInvite?>(null) }
     /** The "Live now" list of public lives is open. */
     var showLiveNow by remember { mutableStateOf(false) }
@@ -1507,7 +1509,7 @@ private fun App(proto: String) {
         when {
             MeetHost.current.value != null -> meetFull = true
             LiveHost.current.value != null -> liveFull = true
-            else -> liveSetup = picked
+            else -> { liveGroup = null; liveSetup = picked }
         }
     }
 
@@ -1775,6 +1777,17 @@ private fun App(proto: String) {
         listTick++
     }
 
+    /**
+     * Go live (or start a meeting) from a group, as one of its admins: every member is offered
+     * and picked to start with, contacts or not (owner 2026-12-06).
+     */
+    fun goLiveGroup(g: Group) {
+        if (MeetHost.current.value != null || LiveHost.current.value != null) { goLive(emptySet()); return }
+        val members = groupRecipients(g, myIdentityPub).map { LiveFriend(memberName(it), it.identityPub, groupKeyFor(it)) }
+        liveGroup = LiveGroup(g.name, members)
+        liveSetup = members.map { it.identityPub }.toSet()
+    }
+
     /** Chats tab: the conversation goes; the contact stays. A group is left first. */
     fun deleteChat(c: Chat) {
         if (c.group.isNotBlank()) {
@@ -1838,6 +1851,7 @@ private fun App(proto: String) {
                     preselected = setup,
                     onCancel = { liveSetup = null; meetSetup = false },
                     onLive = { meetSetup = false },
+                    group = liveGroup,
                 ) { invitees, title ->
                     liveSetup = null
                     meetSetup = false
@@ -1851,6 +1865,7 @@ private fun App(proto: String) {
                     preselected = setup,
                     onCancel = { liveSetup = null },
                     onMeeting = { meetSetup = true },
+                    group = liveGroup,
                 ) { squad, title, mode, screen ->
                     liveSetup = null
                     watchingLive = null
@@ -1900,7 +1915,7 @@ private fun App(proto: String) {
                             },
                             onGoLive = {
                                 groupInfo = null
-                                goLive(g.members.map { it.identityPub }.filter { it != myIdentityPub }.toSet())
+                                goLiveGroup(g)
                             },
                             onSetAdmin = { m, on -> setAdmin(g, m, on) },
                         )
@@ -1918,7 +1933,7 @@ private fun App(proto: String) {
                     onGroupInfo = { groupInfo = chat.group },
                     onGoLive = {
                         if (chat.group.isBlank()) goLive(setOf(chat.identityPub))
-                        else goLive(groupStore.get(chat.group)?.members?.map { it.identityPub }?.filter { it != myIdentityPub }?.toSet() ?: emptySet())
+                        else groupStore.get(chat.group)?.let { goLiveGroup(it) }
                     },
                     onWatchLive = startWatching,
                 ) { openChat = null }
@@ -3606,8 +3621,9 @@ private fun ConversationScreen(
                 if (fastMode) Icons.Outlined.Bolt else Icons.Outlined.Lock,
                 if (fastMode) "FastSeal" else "StrictSeal",
             ) { fastMode = !fastMode }
-            // Squad live: start one with this friend already picked (LiveScreens.kt)
-            if (real && !leftGroup) {
+            // Squad live: start one with this friend (or this group's members) already picked
+            // (LiveScreens.kt). In a group only its admins can (owner 2026-12-06).
+            if (real && !leftGroup && (!isGroup || group?.isAdmin(myIdentityPub) == true)) {
                 Spacer(Modifier.width(6.dp))
                 GoLiveButton(onGoLive)
             }

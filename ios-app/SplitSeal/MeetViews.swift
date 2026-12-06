@@ -55,20 +55,30 @@ struct LiveMeetToggle: View {
 
 /// A name (optional) and who to invite, then start the meeting. Nobody picked is fine: invite later.
 struct MeetSetupView: View {
+    /// Who can be invited: my contacts, or the group's members when it came from a group.
     let friends: [LiveFriend]
+    /// Opened from a group: invite its members (all picked, as many as a meeting holds).
+    let group: LiveGroup?
     let onCancel: () -> Void
     let onLive: () -> Void
     let onStart: ([LiveFriend], String) -> Void
     @State private var picked: Set<String>
     @State private var title = ""
 
-    init(friends: [LiveFriend], preselected: Set<String>, onCancel: @escaping () -> Void, onLive: @escaping () -> Void,
-         onStart: @escaping ([LiveFriend], String) -> Void) {
-        self.friends = friends
+    init(friends: [LiveFriend], preselected: Set<String>, group: LiveGroup? = nil, onCancel: @escaping () -> Void,
+         onLive: @escaping () -> Void, onStart: @escaping ([LiveFriend], String) -> Void) {
+        self.friends = group?.members ?? friends
+        self.group = group
         self.onCancel = onCancel
         self.onLive = onLive
         self.onStart = onStart
-        _picked = State(initialValue: preselected)
+        _picked = State(initialValue: Set(preselected.prefix(MEET_MAX_PEOPLE - 1)))
+    }
+
+    private func startLabel(_ squad: [LiveFriend]) -> String {
+        if squad.isEmpty { return "Start meeting" }
+        if let group, squad.count == friends.count { return "Start meeting with \(group.name)" }
+        return "Start meeting with \(squad.count)"
     }
 
     var body: some View {
@@ -89,8 +99,13 @@ struct MeetSetupView: View {
                 .padding(.horizontal, 20)
                 .onChange(of: title) { _, v in if v.count > 60 { title = String(v.prefix(60)) } }
 
-            Text("INVITE").font(.system(size: 12, weight: .semibold)).foregroundColor(.dvSub)
+            Text(group.map { "INVITE · EVERYONE IN “\($0.name.uppercased())”" } ?? "INVITE")
+                .font(.system(size: 12, weight: .semibold)).foregroundColor(.dvSub).lineLimit(1)
                 .padding(.horizontal, 20).padding(.top, 18).padding(.bottom, 4)
+            if group != nil && friends.count > room {
+                Text("A meeting holds \(MEET_MAX_PEOPLE) people: the first \(room) are picked.")
+                    .font(.system(size: 13)).foregroundColor(.dvSub).padding(.horizontal, 20).padding(.top, 4)
+            }
             if friends.isEmpty {
                 Text("No contacts yet. Start it and share later, once you've added someone.")
                     .font(.system(size: 13)).foregroundColor(.dvSub).padding(.horizontal, 20).padding(.top, 4)
@@ -124,7 +139,7 @@ struct MeetSetupView: View {
                         .font(.system(size: 12)).foregroundColor(.dvSub)
                 }
                 Button(action: { onStart(squad, title.trimmingCharacters(in: .whitespaces)) }) {
-                    Text(squad.isEmpty ? "Start meeting" : "Start meeting with \(squad.count)")
+                    Text(startLabel(squad))
                         .font(.system(size: 16, weight: .semibold)).foregroundColor(.white)
                         .frame(maxWidth: .infinity).padding(.vertical, 14)
                         .background(meetBlue).clipShape(Capsule())

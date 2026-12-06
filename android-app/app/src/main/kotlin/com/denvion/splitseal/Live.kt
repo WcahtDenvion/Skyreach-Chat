@@ -86,6 +86,12 @@ private const val CARD_META_MAX = 600
 /** A contact who can be invited to (or stream) a live. */
 internal data class LiveFriend(val name: String, val identityPub: String, val devicePub: String)
 
+/**
+ * A live or a meeting started from a group (by one of its admins): its name and the members to
+ * invite, every one picked to start with (owner 2026-12-06), contacts or not.
+ */
+internal data class LiveGroup(val name: String, val members: List<LiveFriend>)
+
 /** Invites older than this are not shown: a live that never sent its end notice is long over. */
 private const val INVITE_MAX_AGE_S = 6 * 3600L
 

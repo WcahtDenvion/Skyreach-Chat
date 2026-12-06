@@ -80,6 +80,13 @@ struct LiveFriend: Hashable {
     let devicePub: String
 }
 
+/// A live or a meeting started from a group (by one of its admins): its name and the members to
+/// invite, every one picked to start with (owner 2026-12-06), contacts or not.
+struct LiveGroup {
+    let name: String
+    let members: [LiveFriend]
+}
+
 /// Someone I banned from my lives: they get no invite, and are turned away from public ones.
 struct LiveBan: Hashable {
     let identityPub: String

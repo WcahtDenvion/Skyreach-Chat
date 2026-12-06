@@ -213,6 +213,8 @@ private struct LiveModeRow: View {
 /// A title, who can watch (anyone, all my contacts, or the friends I pick), then go live.
 struct LiveSetupView: View {
     private let allFriends: [LiveFriend]
+    /// Opened from a group: the friends to pick are its members, all picked.
+    private let group: LiveGroup?
     let onCancel: () -> Void
     /// Set: the header offers "Go live | Meeting" (Meet.swift), and this switches to the meeting side.
     let onMeeting: (() -> Void)?
@@ -228,25 +230,34 @@ struct LiveSetupView: View {
     private var friends: [LiveFriend] {
         allFriends.filter { f in !bans.list.contains { $0.identityPub == f.identityPub } }
     }
+    /// Who "pick" picks from: the group's members when it came from a group, else my contacts.
+    private var choices: [LiveFriend] {
+        guard let group else { return friends }
+        return group.members.filter { f in !bans.list.contains { $0.identityPub == f.identityPub } }
+    }
 
-    init(friends: [LiveFriend], preselected: Set<String>, onCancel: @escaping () -> Void,
+    init(friends: [LiveFriend], preselected: Set<String>, group: LiveGroup? = nil, onCancel: @escaping () -> Void,
          onMeeting: (() -> Void)? = nil,
          onStart: @escaping ([LiveFriend], String, LiveMode) -> Void) {
         self.allFriends = friends
+        self.group = group
         self.onCancel = onCancel
         self.onMeeting = onMeeting
         self.onStart = onStart
         _picked = State(initialValue: preselected)
     }
 
-    private var squad: [LiveFriend] { mode == .pick ? friends.filter { picked.contains($0.identityPub) } : friends }
+    private var squad: [LiveFriend] { mode == .pick ? choices.filter { picked.contains($0.identityPub) } : friends }
     private var ready: Bool { mode == .publicLive || !squad.isEmpty }
     private var buttonText: String {
         let n = squad.count
         switch mode {
         case .publicLive: return "Go live to anyone"
         case .contacts: return n == 0 ? "No contacts yet" : "Go live to all \(n) contact\(n == 1 ? "" : "s")"
-        case .pick: return n == 0 ? "Pick at least one friend" : "Go live to \(n) friend\(n == 1 ? "" : "s")"
+        case .pick:
+            if n == 0 { return "Pick at least one friend" }
+            if let group, n == choices.count { return "Go live to \(group.name)" }
+            return "Go live to \(n) friend\(n == 1 ? "" : "s")"
         }
     }
     private var note: String {
@@ -254,7 +265,9 @@ struct LiveSetupView: View {
         case .publicLive:
             return "Anyone can watch and chat, including people you don't know, and it isn't secret. It's still signed by you, and you can block people."
         case .contacts: return "Only your contacts can watch. Encrypted end to end: our servers can't see it."
-        case .pick: return "Only the friends you pick can watch. Encrypted end to end: our servers can't see it."
+        case .pick:
+            return group != nil ? "Only the members you tick can watch. Encrypted end to end: our servers can't see it."
+                : "Only the friends you pick can watch. Encrypted end to end: our servers can't see it."
         }
     }
 
@@ -281,9 +294,16 @@ struct LiveSetupView: View {
             Text("WHO CAN WATCH").font(.system(size: 12, weight: .semibold)).foregroundColor(.dvSub)
                 .padding(.horizontal, 20).padding(.top, 18).padding(.bottom, 8)
             VStack(spacing: 8) {
+                if let group {
+                    // From a group: its members first, all picked.
+                    LiveModeRow("Everyone in “\(group.name)”", "Its \(choices.count) member\(choices.count == 1 ? "" : "s"), nobody else",
+                                "person.3.fill", mode == .pick) { mode = .pick }
+                }
                 LiveModeRow("Anyone on Denvion", "Listed under Live now for anyone with the app", "globe", mode == .publicLive) { mode = .publicLive }
                 LiveModeRow("All my contacts", "Every contact (\(friends.count)) can watch, nobody else", "person.2.fill", mode == .contacts) { mode = .contacts }
-                LiveModeRow("Choose who", "Only the friends you tick", "lock.fill", mode == .pick) { mode = .pick }
+                if group == nil {
+                    LiveModeRow("Choose who", "Only the friends you tick", "lock.fill", mode == .pick) { mode = .pick }
+                }
             }
             .padding(.horizontal, 20)
 
@@ -305,7 +325,7 @@ struct LiveSetupView: View {
             if mode == .pick {
                 ScrollView {
                     LazyVStack(spacing: 0) {
-                        ForEach(friends, id: \.identityPub) { f in
+                        ForEach(choices, id: \.identityPub) { f in
                             let on = picked.contains(f.identityPub)
                             HStack(spacing: 12) {
                                 Avatar(f.name, 40)

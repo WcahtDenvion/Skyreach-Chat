@@ -164,12 +164,15 @@ internal fun MeetSetupScreen(
     preselected: Set<String>,
     onCancel: () -> Unit,
     onLive: () -> Unit,
+    /** Opened from a group: invite its members (all picked, as many as a meeting holds). */
+    group: LiveGroup? = null,
     onStart: (List<LiveFriend>, String) -> Unit,
 ) {
-    var picked by remember { mutableStateOf(preselected) }
+    val room = MEET_MAX_PEOPLE - 1
+    val choices = group?.members ?: friends
+    var picked by remember { mutableStateOf(preselected.take(room).toSet()) }
     var title by remember { mutableStateOf("") }
     BackHandler(onBack = onCancel)
-    val room = MEET_MAX_PEOPLE - 1
     Column(Modifier.fillMaxSize().background(Color.White)) {
         Row(Modifier.fillMaxWidth().padding(top = 36.dp, start = 8.dp, end = 16.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onCancel) { Icon(Icons.Filled.Close, "Cancel", tint = LiveInk) }
@@ -185,14 +188,21 @@ internal fun MeetSetupScreen(
                 )
             }
             Spacer(Modifier.height(18.dp))
-            Text("INVITE", color = LiveSub, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-            if (friends.isEmpty()) Text(
+            Text(
+                if (group != null) "INVITE · EVERYONE IN “${group.name.uppercase()}”" else "INVITE",
+                color = LiveSub, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+            if (group != null && choices.size > room) Text(
+                "A meeting holds $MEET_MAX_PEOPLE people: the first $room are picked.",
+                color = LiveSub, fontSize = 13.sp, modifier = Modifier.padding(top = 6.dp),
+            )
+            if (choices.isEmpty()) Text(
                 "No contacts yet. Start it and share later, once you've added someone.",
                 color = LiveSub, fontSize = 13.sp, modifier = Modifier.padding(top = 8.dp),
             )
         }
         LazyColumn(Modifier.weight(1f).padding(top = 6.dp)) {
-            items(friends, key = { it.identityPub }) { f ->
+            items(choices, key = { it.identityPub }) { f ->
                 val on = f.identityPub in picked
                 val full = !on && picked.size >= room
                 Row(
@@ -221,9 +231,13 @@ internal fun MeetSetupScreen(
                 )
             }
             Spacer(Modifier.height(12.dp))
-            val squad = friends.filter { it.identityPub in picked }
+            val squad = choices.filter { it.identityPub in picked }
             Text(
-                if (squad.isEmpty()) "Start meeting" else "Start meeting with ${squad.size}",
+                when {
+                    squad.isEmpty() -> "Start meeting"
+                    group != null && squad.size == choices.size -> "Start meeting with ${group.name}"
+                    else -> "Start meeting with ${squad.size}"
+                },
                 color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center,
                 modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(MeetBlue)
                     .clickable { onStart(squad, title.trim()) }.padding(vertical = 14.dp),

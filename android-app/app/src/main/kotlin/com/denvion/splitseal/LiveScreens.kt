@@ -43,6 +43,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cameraswitch
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.KeyboardArrowDown
@@ -379,12 +380,16 @@ internal fun LiveSetupScreen(
     onCancel: () -> Unit,
     /** Switch this screen to starting a meeting instead (MeetScreens.kt); null: lives only. */
     onMeeting: (() -> Unit)? = null,
+    /** Opened from a group: the friends to pick are its members, all picked. */
+    group: LiveGroup? = null,
     onStart: (List<LiveFriend>, String, LiveMode, Boolean) -> Unit,
 ) {
     var showBanned by remember { mutableStateOf(false) }
     val bans by LiveBans.list.collectAsState()
     // Banned people aren't offered: unban them first (the Banned row below).
     val open = friends.filter { f -> bans.none { it.identityPub == f.identityPub } }
+    // Who "pick" picks from: the group's members when it came from a group, else my contacts.
+    val choices = group?.members?.filter { f -> bans.none { it.identityPub == f.identityPub } } ?: open
     var picked by remember { mutableStateOf(preselected) }
     var title by remember { mutableStateOf("") }
     // Never public unless chosen: a live starts as friends you pick.
@@ -427,11 +432,22 @@ internal fun LiveSetupScreen(
             Spacer(Modifier.height(18.dp))
             Text("WHO CAN WATCH", color = LiveSub, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(8.dp))
+            if (group != null) {
+                // From a group: its members first, all picked.
+                ModeRow(
+                    "Everyone in “${group.name}”",
+                    "Its ${choices.size} member${if (choices.size == 1) "" else "s"}, nobody else",
+                    Icons.Filled.Groups, mode == LiveMode.PICK,
+                ) { mode = LiveMode.PICK }
+                Spacer(Modifier.height(8.dp))
+            }
             ModeRow("Anyone on Denvion", "Listed under Live now for anyone with the app", Icons.Filled.Public, mode == LiveMode.PUBLIC) { mode = LiveMode.PUBLIC }
             Spacer(Modifier.height(8.dp))
             ModeRow("All my contacts", "Every contact (${open.size}) can watch, nobody else", Icons.Filled.Group, mode == LiveMode.CONTACTS) { mode = LiveMode.CONTACTS }
-            Spacer(Modifier.height(8.dp))
-            ModeRow("Choose who", "Only the friends you tick", Icons.Filled.Lock, mode == LiveMode.PICK) { mode = LiveMode.PICK }
+            if (group == null) {
+                Spacer(Modifier.height(8.dp))
+                ModeRow("Choose who", "Only the friends you tick", Icons.Filled.Lock, mode == LiveMode.PICK) { mode = LiveMode.PICK }
+            }
         }
         if (bans.isNotEmpty()) Row(
             Modifier.fillMaxWidth().clickable { showBanned = true }.padding(horizontal = 20.dp, vertical = 10.dp),
@@ -444,7 +460,7 @@ internal fun LiveSetupScreen(
         }
         if (mode == LiveMode.PICK) {
             LazyColumn(Modifier.weight(1f).padding(top = 6.dp)) {
-                items(open, key = { it.identityPub }) { f ->
+                items(choices, key = { it.identityPub }) { f ->
                     val on = f.identityPub in picked
                     Row(
                         Modifier.fillMaxWidth().clickable { picked = if (on) picked - f.identityPub else picked + f.identityPub }
@@ -476,14 +492,15 @@ internal fun LiveSetupScreen(
                         LiveMode.PUBLIC -> "Anyone can watch and chat, including people you don't know, and it isn't secret. " +
                             "It's still signed by you, and you can block people."
                         LiveMode.CONTACTS -> "Only your contacts can watch. Encrypted end to end: our servers can't see it."
-                        LiveMode.PICK -> "Only the friends you pick can watch. Encrypted end to end: our servers can't see it."
+                        LiveMode.PICK -> if (group != null) "Only the members you tick can watch. Encrypted end to end: our servers can't see it."
+                            else "Only the friends you pick can watch. Encrypted end to end: our servers can't see it."
                     },
                     color = if (mode == LiveMode.PUBLIC) LiveRed else LiveSub, fontSize = 12.sp,
                 )
             }
             Spacer(Modifier.height(12.dp))
             val squad = when (mode) {
-                LiveMode.PICK -> open.filter { it.identityPub in picked }
+                LiveMode.PICK -> choices.filter { it.identityPub in picked }
                 else -> open
             }
             val ready = mode == LiveMode.PUBLIC || squad.isNotEmpty()
@@ -493,6 +510,7 @@ internal fun LiveSetupScreen(
                     !ready && mode == LiveMode.CONTACTS -> "No contacts yet"
                     !ready -> "Pick at least one friend"
                     mode == LiveMode.CONTACTS -> "Go live to all ${squad.size} contact${if (squad.size == 1) "" else "s"}"
+                    group != null && squad.size == choices.size -> "Go live to ${group.name}"
                     else -> "Go live to ${squad.size} friend${if (squad.size == 1) "" else "s"}"
                 },
                 color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center,

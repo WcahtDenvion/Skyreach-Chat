@@ -622,10 +622,11 @@ struct GroupInfoView: View {
                 Text(group.gone ? "You're no longer in this group"
                      : "Group · \(group.members.count) \(group.members.count == 1 ? "member" : "members")")
                     .font(.system(size: 15)).foregroundColor(.dvSub).padding(.top, 4)
-                if !group.gone {
+                // Going live to the group and adding people: its admins (owner 2026-12-06).
+                if admin {
                     HStack(spacing: 10) {
                         infoButton("video.fill", "Go live", onGoLive)
-                        if admin { infoButton("person.badge.plus", "Add", onAddMembers) }
+                        infoButton("person.badge.plus", "Add", onAddMembers)
                     }
                     .padding(.vertical, 12)
                 }
