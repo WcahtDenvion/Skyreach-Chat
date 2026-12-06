@@ -755,6 +755,9 @@ internal fun LiveHostScreen(
     // the live's folder: things to show over the picture (LiveShow.kt)
     val folder by session.folder.collectAsState()
     val showing by session.showing.collectAsState()
+    // a whiteboard or a note on show instead (LiveBoard.kt)
+    val extra by session.extra.collectAsState()
+    var editingNote by remember { mutableStateOf<LiveExtra.Note?>(null) }
     val sendingShow by session.sendingShow.collectAsState()
     val showError by session.showError.collectAsState()
     var folderOpen by remember { mutableStateOf(false) }
@@ -819,9 +822,15 @@ internal fun LiveHostScreen(
         // Something from the folder on show: between the controls at the top (and "Viewers see
         // this") and the chat at the bottom, never under them (a screenshot of a live, say, would
         // mix its own buttons with mine); I go small in the corner.
-        val pip = full && showing != null
-        if (full) showing?.let { item ->
-            ShownContent(item.kind, item.name, item.size, item.local, 1f, false, Modifier.fillMaxSize().padding(top = 136.dp, bottom = 132.dp))
+        val pip = full && (showing != null || extra != null)
+        if (full) when (val x = extra) {
+            // my whiteboard: I draw on it here, and viewers see each stroke
+            is LiveExtra.Board -> BoardEditor(x, Modifier.fillMaxSize().padding(top = 128.dp, bottom = 132.dp)) { session.showExtra(it) }
+            // my note: tap it to change it
+            is LiveExtra.Note -> NoteView(x, Modifier.fillMaxSize().padding(top = 136.dp, bottom = 132.dp).clickable { editingNote = x })
+            null -> showing?.let { item ->
+                ShownContent(item.kind, item.name, item.size, item.local, 1f, false, Modifier.fillMaxSize().padding(top = 136.dp, bottom = 132.dp))
+            }
         }
         // The picture: full screen, small in the corner, or the floating window. Always this same
         // view, so the camera never restarts when it changes size.
@@ -984,8 +993,8 @@ internal fun LiveHostScreen(
             }
 
             // what's on show: is it with the viewers yet, and stop showing it
-            showing?.let { item ->
-                val sent = sendingShow[item.id]
+            if (showing != null || extra != null) {
+                val sent = showing?.let { sendingShow[it.id] }
                 Row(
                     Modifier.align(Alignment.TopEnd).padding(top = 92.dp, end = 10.dp).clip(RoundedCornerShape(16.dp)).background(Scrim)
                         .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
@@ -1008,6 +1017,15 @@ internal fun LiveHostScreen(
                 modifier = Modifier.align(Alignment.CenterEnd).padding(end = 10.dp),
                 onAddMedia = { runCatching { pickMedia.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) } },
                 onAddFile = { runCatching { pickFile.launch(arrayOf("*/*")) } },
+                extraOn = extra != null,
+                onBoard = {
+                    folderOpen = false
+                    session.showExtra(session.lastBoard ?: LiveExtra.Board(newExtraId(), emptyList()))
+                },
+                onNote = {
+                    folderOpen = false
+                    editingNote = (extra as? LiveExtra.Note) ?: LiveExtra.Note("", "", 0)
+                },
                 onShow = { session.show(it); folderOpen = false },
                 onStop = { session.stopShowing() },
                 onDelete = { session.removeFromFolder(it) },
@@ -1045,6 +1063,16 @@ internal fun LiveHostScreen(
             onKick = { session.kick(f); removing = null },
             onBan = { session.ban(f); removing = null },
             onCancel = { removing = null },
+        )
+    }
+    editingNote?.let { n ->
+        NoteEditorDialog(
+            n.takeIf { it.text.isNotEmpty() },
+            onShow = { text, color ->
+                session.showExtra(LiveExtra.Note(n.id.ifBlank { newExtraId() }, text, color))
+                editingNote = null
+            },
+            onCancel = { editingNote = null },
         )
     }
     lettingBack?.let { f ->
@@ -1150,6 +1178,8 @@ internal fun LiveWatchScreen(
     val size by watch.size.collectAsState()
     val chat by watch.chat.collectAsState()
     val shown by watch.shown.collectAsState()
+    // or a whiteboard or a note (LiveBoard.kt)
+    val extra by watch.extra.collectAsState()
     // Saving what the streamer shows (where they allow it): ids saved, or being saved.
     var saved by remember { mutableStateOf(setOf<String>()) }
     var saving by remember { mutableStateOf<String?>(null) }
@@ -1186,9 +1216,13 @@ internal fun LiveWatchScreen(
         val miniH = miniW / (ratio ?: (9f / 16f))
         // What the streamer is showing: between the name, signature and Save at the top and the
         // chat at the bottom, never under them; their picture goes small in the corner.
-        val pip = full && shown != null
-        if (full) shown?.let { s ->
-            ShownContent(s.meta.kind, s.meta.name, s.meta.size, s.file, s.progress, s.failed, Modifier.fillMaxSize().padding(top = 144.dp, bottom = 92.dp))
+        val pip = full && (shown != null || extra != null)
+        if (full) when (val x = extra) {
+            is LiveExtra.Board -> BoardView(x, Modifier.fillMaxSize().padding(top = 144.dp, bottom = 92.dp, start = 8.dp, end = 8.dp))
+            is LiveExtra.Note -> NoteView(x, Modifier.fillMaxSize().padding(top = 144.dp, bottom = 92.dp))
+            null -> shown?.let { s ->
+                ShownContent(s.meta.kind, s.meta.name, s.meta.size, s.file, s.progress, s.failed, Modifier.fillMaxSize().padding(top = 144.dp, bottom = 92.dp))
+            }
         }
         // The picture: full screen, small in the corner, or the floating window. Always this same view (and player).
         Box(

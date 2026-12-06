@@ -661,6 +661,8 @@ struct LiveHostView: View {
     @State private var started = false
     // the live's folder: things to show over the picture (LiveShow.swift)
     @State private var folderOpen = false
+    /// The note being written or changed (LiveBoard.swift).
+    @State private var editingNote = false
     @State private var pickingMedia = false
     @State private var pickingFile = false
     @State private var pickedMedia: PhotosPickerItem?
@@ -685,7 +687,21 @@ struct LiveHostView: View {
             // Something from the folder on show: between the controls at the top (and "Viewers see
             // this") and the chat at the bottom, never under them (a screenshot of a live, say, would
             // mix its own buttons with mine); I go small in the corner.
-            if full, let item = session.showing {
+            if full, let x = session.extra {
+                switch x {
+                case .board(let id, let strokes):
+                    // my whiteboard: I draw on it here, and viewers see each stroke
+                    BoardEditor(strokes: strokes) { session.showExtra(.board(id: id, strokes: $0)) }
+                        .id(id) // another board starts from its own strokes
+                        .padding(.top, 92).padding(.bottom, 116)
+                case .note(_, let text, let color):
+                    // my note: tap it to change it
+                    NoteView(text: text, color: color)
+                        .padding(.horizontal, 18).padding(.top, 100).padding(.bottom, 116)
+                        .contentShape(Rectangle())
+                        .onTapGesture { editingNote = true }
+                }
+            } else if full, let item = session.showing {
                 ShownContentView(kind: item.kind, name: item.name, size: item.size, file: item.local)
                     .padding(.top, 100).padding(.bottom, 116)
             }
@@ -696,7 +712,7 @@ struct LiveHostView: View {
                 Color.black
                 if cameraOk && cameras != 0 {
                     LiveCameraPreview(session: session.encoder.session)
-                } else if full && session.showing == nil {
+                } else if full && session.showing == nil && session.extra == nil {
                     Text(cameraOk ? "This phone has no camera we can use" : "Camera permission is needed to go live")
                         .foregroundColor(.white).multilineTextAlignment(.center).padding(24)
                 }
@@ -716,7 +732,8 @@ struct LiveHostView: View {
                 }
             }
             .modifier(LiveWindow(full: full, size: CGSize(width: 108, height: 192),
-                                 pip: session.showing != nil ? CGSize(width: 96, height: 170) : nil, pipBottom: 150, onTap: onExpand))
+                                 pip: session.showing != nil || session.extra != nil ? CGSize(width: 96, height: 170) : nil,
+                                 pipBottom: 150, onTap: onExpand))
 
             if full { controls }
             if full { folderLayer }
@@ -751,6 +768,15 @@ struct LiveHostView: View {
                 if !me.tag.isEmpty { _ = await InboxSync.shared.fetch(me.tag, me.devicePub) }
                 try? await Task.sleep(nanoseconds: 500_000_000)
             }
+        }
+        .sheet(isPresented: $editingNote) {
+            let n = noteNow
+            NoteEditorSheet(text: n.text, color: n.color, changing: !n.text.isEmpty,
+                            onShow: { t, c in
+                                session.showExtra(.note(id: n.id.isEmpty ? newExtraId() : n.id, text: t, color: c))
+                                editingNote = false
+                            },
+                            onCancel: { editingNote = false })
         }
         .alert("End your live?", isPresented: $confirmEnd) {
             Button("Keep going", role: .cancel) {}
@@ -853,11 +879,17 @@ struct LiveHostView: View {
         }
     }
 
+    /// The note on show now (or an empty one to write).
+    private var noteNow: (id: String, text: String, color: Int) {
+        if case .note(let i, let t, let c) = session.extra { return (i, t, c) }
+        return ("", "", 0)
+    }
+
     /// The folder on the right, and what's on show: with the viewers yet? Stop showing it.
     private var folderLayer: some View {
         ZStack {
-            if let item = session.showing {
-                let sent = session.sendingShow[item.id]
+            if session.showing != nil || session.extra != nil {
+                let sent = session.showing.flatMap { session.sendingShow[$0.id] }
                 HStack(spacing: 2) {
                     Text(sent != nil ? "Sending to viewers · \(Int((sent ?? 0) * 100))%" : "Viewers see this")
                         .font(.system(size: 13)).foregroundColor(.white)
@@ -881,7 +913,16 @@ struct LiveHostView: View {
                         onShow: { session.show($0); folderOpen = false },
                         onStop: { session.stopShowing() },
                         onDelete: { session.removeFromFolder($0) },
-                        onClose: { folderOpen = false }
+                        onClose: { folderOpen = false },
+                        extraOn: session.extra != nil,
+                        onBoard: {
+                            folderOpen = false
+                            session.showExtra(session.lastBoard ?? .board(id: newExtraId(), strokes: []))
+                        },
+                        onNote: {
+                            folderOpen = false
+                            editingNote = true
+                        }
                     )
                 } else {
                     LiveFolderButton(count: session.folder.count) { folderOpen = true }
@@ -1074,7 +1115,14 @@ struct LiveWatchView: View {
 
             // What the streamer is showing: between the name, signature and Save at the top and the
             // chat at the bottom, never under them; their picture goes small in the corner.
-            if full, let s = watch.shown {
+            if full, let x = watch.extra {
+                switch x {
+                case .board(_, let strokes):
+                    BoardView(strokes: strokes).padding(.horizontal, 8).padding(.top, 144).padding(.bottom, 84)
+                case .note(_, let text, let color):
+                    NoteView(text: text, color: color).padding(.horizontal, 18).padding(.top, 144).padding(.bottom, 84)
+                }
+            } else if full, let s = watch.shown {
                 ShownContentView(kind: s.meta.kind, name: s.meta.name, size: s.meta.size, file: s.file,
                                  progress: s.progress, failed: s.failed)
                     .padding(.top, 144).padding(.bottom, 84)
@@ -1095,7 +1143,8 @@ struct LiveWatchView: View {
                 }
             }
             .modifier(LiveWindow(full: full, size: CGSize(width: miniW, height: miniH),
-                                 pip: watch.shown != nil ? CGSize(width: miniW, height: miniH) : nil, pipBottom: 100, onTap: onExpand))
+                                 pip: watch.shown != nil || watch.extra != nil ? CGSize(width: miniW, height: miniH) : nil,
+                                 pipBottom: 100, onTap: onExpand))
 
             if full { controls(inv) }
         }

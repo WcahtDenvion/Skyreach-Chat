@@ -40,6 +40,8 @@ import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Draw
+import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Movie
@@ -423,7 +425,10 @@ internal fun LiveFolderButton(count: Int, modifier: Modifier, onOpen: () -> Unit
     }
 }
 
-/** The folder, open on the right: add a photo, video or file; tap one to show it; delete. */
+/**
+ * The folder, open on the right: add a photo, video or file; tap one to show it; delete. Or show a
+ * whiteboard to draw on, or a note (LiveBoard.kt).
+ */
 @Composable
 internal fun LiveFolderPanel(
     items: List<ShowItem>,
@@ -433,6 +438,10 @@ internal fun LiveFolderPanel(
     modifier: Modifier,
     onAddMedia: () -> Unit,
     onAddFile: () -> Unit,
+    /** A whiteboard or a note is on show now. */
+    extraOn: Boolean = false,
+    onBoard: () -> Unit = {},
+    onNote: () -> Unit = {},
     onShow: (ShowItem) -> Unit,
     onStop: () -> Unit,
     onDelete: (ShowItem) -> Unit,
@@ -451,12 +460,17 @@ internal fun LiveFolderPanel(
             FolderAction("Gallery", Icons.Filled.Image, Modifier.weight(1f), onAddMedia)
             FolderAction("File", Icons.Filled.Description, Modifier.weight(1f), onAddFile)
         }
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FolderAction("Whiteboard", Icons.Filled.Draw, Modifier.weight(1f), onBoard)
+            FolderAction("Note", Icons.Filled.EditNote, Modifier.weight(1f), onNote)
+        }
         if (busy) Row(Modifier.padding(top = 10.dp), verticalAlignment = Alignment.CenterVertically) {
             CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
             Spacer(Modifier.width(8.dp))
             Text("Getting it ready…", color = Color(0xCCFFFFFF), fontSize = 13.sp)
         }
-        if (showing != null) Text(
+        if (showing != null || extraOn) Text(
             "Stop showing", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center,
             modifier = Modifier.padding(top = 10.dp).fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(LiveRed)
                 .clickable(onClick = onStop).padding(vertical = 9.dp),

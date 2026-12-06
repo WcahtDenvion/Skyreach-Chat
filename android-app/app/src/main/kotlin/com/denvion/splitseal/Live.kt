@@ -498,6 +498,10 @@ internal class LiveSession(
     val folder = MutableStateFlow<List<ShowItem>>(emptyList())
     /** What I'm showing over the picture (null: just me). Viewers get it once [sendingShow] is done. */
     val showing = MutableStateFlow<ShowItem?>(null)
+    /** A whiteboard or a note on show instead (LiveBoard.kt; null: none). */
+    val extra = MutableStateFlow<LiveExtra?>(null)
+    /** The board as I left it, so it's there again when I go back to it. */
+    @Volatile var lastBoard: LiveExtra.Board? = null
     /** Being sealed and sent: item id -> how much (0..1). */
     val sendingShow = MutableStateFlow<Map<String, Float>>(emptyMap())
     /** Something couldn't go out (shown once, then cleared by the screen). */
@@ -975,9 +979,19 @@ internal class LiveSession(
         folder.update { it + item }
     }
 
+    /** Show a whiteboard or a note (LiveBoard.kt): it goes in the show frame itself, at once. */
+    fun showExtra(x: LiveExtra) {
+        if (!running.get()) return
+        showing.value = null
+        extra.value = x
+        if (x is LiveExtra.Board) lastBoard = x
+        encoder.showFrame = x.frame()
+    }
+
     /** Show this to viewers: sealed and sent first, unless it already went under the key in use now. */
     fun show(item: ShowItem) {
         if (!running.get()) return
+        extra.value = null
         val was = showing.value
         showing.value = item
         if (item.pieces.isNotEmpty() && item.epoch == epoch) {
@@ -992,6 +1006,7 @@ internal class LiveSession(
 
     fun stopShowing() {
         showing.value = null
+        extra.value = null
         encoder.showFrame = null
         Log.i(TAG, "showing nothing")
     }
@@ -1109,6 +1124,7 @@ internal class LiveSession(
     fun end(): LiveSummary? {
         if (!ended.compareAndSet(false, true)) return null
         showing.value = null
+        extra.value = null
         encoder.showFrame = null
         showSender.shutdownNow()
         screen?.stop() // the screen stops feeding the encoder before the encoder goes
@@ -1176,6 +1192,10 @@ internal class LiveWatch(ctx: Context, val inv: LiveInvite) {
 
     /** What the streamer shows over the picture now (null: nothing), and the file once it's here. */
     val shown = MutableStateFlow<Shown?>(null)
+    /** Or a whiteboard or a note (LiveBoard.kt), straight from the frame. */
+    val extra = MutableStateFlow<LiveExtra?>(null)
+    /** The last board / note frame, so an unchanged one isn't read again every segment. */
+    @Volatile private var extraFrame: ByteArray? = null
     internal data class Shown(val meta: ShowMeta, val file: File? = null, val progress: Float = 0f, val failed: Boolean = false)
     private val showDir = File(ctx.cacheDir, "live-show").apply { mkdirs() }
     /** Fetched already, by first piece: shown again, it's there at once. */
@@ -1403,6 +1423,17 @@ internal class LiveWatch(ctx: Context, val inv: LiveInvite) {
 
     /** The segment's show frame (or none: nothing is shown). Something new is fetched on its own thread. */
     private fun onShow(data: ByteArray?) {
+        // a whiteboard or a note: everything is in the frame
+        if (data != null && extraFrame?.contentEquals(data) == true) return
+        val x = data?.let { parseLiveExtra(it) }
+        if (x != null) {
+            extraFrame = data
+            extra.value = x
+            if (shown.value != null) shown.value = null
+            return
+        }
+        extraFrame = null
+        if (extra.value != null) extra.value = null
         val m = data?.let { ShowMeta.parse(it) }
         if (m == null) {
             if (shown.value != null) {

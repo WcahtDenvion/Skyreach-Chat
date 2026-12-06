@@ -421,6 +421,10 @@ struct LiveFolderPanel: View {
     let onStop: () -> Void
     let onDelete: (ShowItem) -> Void
     let onClose: () -> Void
+    /// A whiteboard or a note is on show now (LiveBoard.swift).
+    var extraOn = false
+    var onBoard: () -> Void = {}
+    var onNote: () -> Void = {}
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -438,6 +442,11 @@ struct LiveFolderPanel: View {
                 action("File", "doc", onAddFile)
             }
             .padding(.top, 10)
+            HStack(spacing: 8) {
+                action("Whiteboard", "pencil.and.scribble", onBoard)
+                action("Note", "note.text", onNote)
+            }
+            .padding(.top, 8)
             if busy {
                 HStack(spacing: 8) {
                     ProgressView().tint(.white).scaleEffect(0.8)
@@ -445,7 +454,7 @@ struct LiveFolderPanel: View {
                 }
                 .padding(.top, 10)
             }
-            if showing != nil {
+            if showing != nil || extraOn {
                 Button(action: onStop) {
                     Text("Stop showing").font(.system(size: 14, weight: .semibold)).foregroundColor(.white)
                         .frame(maxWidth: .infinity).padding(.vertical, 9)

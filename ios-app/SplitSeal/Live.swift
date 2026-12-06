@@ -660,6 +660,10 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
     @Published private(set) var folder: [ShowItem] = []
     /// What I'm showing over the picture (nil: just me). Viewers get it once it's sent. Main thread.
     @Published private(set) var showing: ShowItem?
+    /// A whiteboard or a note on show instead (LiveBoard.swift; nil: none).
+    @Published private(set) var extra: LiveExtra?
+    /// The board as I left it, so it's there again when I go back to it.
+    var lastBoard: LiveExtra?
     /// Things being sealed and sent: id -> how far (0...1). Main thread.
     @Published private(set) var sendingShow: [String: Double] = [:]
     /// Something couldn't go out (shown once, then cleared by the screen). Main thread.
@@ -1116,10 +1120,24 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
 
     @MainActor func addToFolder(_ item: ShowItem) { folder.append(item) }
 
+    /// Show a whiteboard or a note (LiveBoard.swift): it goes in the show frame itself, at once.
+    @MainActor func showExtra(_ x: LiveExtra) {
+        guard lock.withLock({ running }) else { return }
+        showing = nil
+        extra = x
+        if case .board = x { lastBoard = x }
+        let frame = x.frame()
+        lock.withLock {
+            showingNow = nil
+            encoder.showFrame = frame
+        }
+    }
+
     /// Show this to viewers: sealed and sent first, unless it already went under the key in use now.
     @MainActor func show(_ item: ShowItem) {
         let (live, ep) = lock.withLock { (running, epoch) }
         guard live else { return }
+        extra = nil
         let was = showing
         showing = item
         if !item.pieces.isEmpty && item.epoch == ep {
@@ -1141,6 +1159,7 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
 
     @MainActor func stopShowing() {
         showing = nil
+        extra = nil
         lock.withLock {
             showingNow = nil
             encoder.showFrame = nil
@@ -1283,6 +1302,7 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
         // The folder goes with the live (a piece being sealed stops at the next one).
         let items = DispatchQueue.main.sync { () -> [ShowItem] in
             showing = nil
+            extra = nil
             return folder
         }
         showSender.async { for item in items { try? FileManager.default.removeItem(at: item.local) } }
@@ -1347,6 +1367,10 @@ final class LiveWatch: ObservableObject, @unchecked Sendable {
     @Published private(set) var chat: [LiveChat] = []
     /// What the streamer shows over the picture now (nil: nothing), and the file once it's here. Main thread.
     @Published private(set) var shown: LiveShown?
+    /// Or a whiteboard or a note (LiveBoard.swift), straight from the frame.
+    @Published private(set) var extra: LiveExtra?
+    /// The last board / note frame, so an unchanged one isn't read again every segment.
+    private var extraFrame: Data?
 
     private let lock = NSLock()
     private var running = true
@@ -1615,6 +1639,27 @@ final class LiveWatch: ObservableObject, @unchecked Sendable {
 
     /// The segment's show frame (or none: nothing is shown). Something new is fetched on its own thread.
     private func onShow(_ data: Data?) {
+        // a whiteboard or a note: everything is in the frame
+        if let data {
+            if lock.withLock({ extraFrame == data }) { return }
+            if let x = parseLiveExtra(data) {
+                lock.withLock {
+                    extraFrame = data
+                    shownMeta = nil
+                }
+                DispatchQueue.main.async {
+                    self.extra = x
+                    self.shown = nil
+                }
+                return
+            }
+        }
+        let hadExtra = lock.withLock { () -> Bool in
+            let had = extraFrame != nil
+            extraFrame = nil
+            return had
+        }
+        if hadExtra { DispatchQueue.main.async { self.extra = nil } }
         guard let m = data.flatMap(ShowMeta.parse) else {
             let had = lock.withLock { () -> Bool in
                 let had = shownMeta != nil
