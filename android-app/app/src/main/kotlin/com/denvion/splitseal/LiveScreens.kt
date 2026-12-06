@@ -107,11 +107,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import kotlin.math.roundToInt
 import androidx.compose.foundation.Canvas
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.drawscope.Stroke
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -125,41 +121,30 @@ private val LiveBlue = Color(0xFF2F9BF0)
 private val LiveGreen = Color(0xFF34C759)
 private val Scrim = Color(0x99000000)
 
-/** The red of the LIVE badge (the owner's icon). */
-private val LiveBadgeRed = Color(0xFFF4191C)
+/** The red of the chat's Go live button (the owner's design). */
+private val GoLiveRed = Color(0xFFE11D23)
 
 /**
- * The owner's LIVE icon: a red rounded square holding a white pill with a red dot and the word
- * LIVE. The chat's "Go live" button. Drawn, not an image, so it stays sharp at any size; the
- * letters are strokes with round ends, as in the icon (the measures are the icon's, as parts of
- * its width).
+ * The chat's Go live button (owner's design, 2026-12-06): a red pill with a record mark (a white
+ * dot in a thin white ring) and LIVE, on a soft red glow.
  */
 @Composable
-internal fun LiveBadge(modifier: Modifier = Modifier) {
-    Canvas(modifier) {
-        val s = size.minDimension
-        val ox = (size.width - s) / 2f
-        val oy = (size.height - s) / 2f
-        fun x(f: Float) = ox + f * s
-        fun y(f: Float) = oy + f * s
-        drawRoundRect(LiveBadgeRed, Offset(ox, oy), Size(s, s), CornerRadius(0.2f * s))
-        val pill = 0.28f * s
-        drawRoundRect(Color.White, Offset(x(0.121f), y(0.36f)), Size(0.756f * s, pill), CornerRadius(pill / 2f))
-        drawCircle(LiveBadgeRed, 0.0443f * s, Offset(x(0.254f), y(0.5f)))
-        val top = 0.4405f
-        val bottom = 0.5595f
-        val word = Path().apply {
-            // L
-            moveTo(x(0.3875f), y(top)); lineTo(x(0.3875f), y(bottom)); lineTo(x(0.46f), y(bottom))
-            // I
-            moveTo(x(0.5065f), y(top)); lineTo(x(0.5065f), y(bottom))
-            // V
-            moveTo(x(0.5562f), y(top)); lineTo(x(0.6067f), y(bottom)); lineTo(x(0.6567f), y(top))
-            // E
-            moveTo(x(0.787f), y(top)); lineTo(x(0.7068f), y(top)); lineTo(x(0.7068f), y(bottom)); lineTo(x(0.788f), y(bottom))
-            moveTo(x(0.7068f), y(0.5f)); lineTo(x(0.778f), y(0.5f))
+internal fun GoLiveButton(onClick: () -> Unit) {
+    Row(
+        Modifier.height(36.dp)
+            .shadow(8.dp, CircleShape, ambientColor = GoLiveRed, spotColor = GoLiveRed)
+            .clip(CircleShape).background(GoLiveRed)
+            .clickable(onClick = onClick)
+            .padding(start = 8.dp, end = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Canvas(Modifier.size(15.dp)) {
+            val r = size.minDimension / 2f
+            drawCircle(Color.White.copy(alpha = 0.8f), r - 0.75.dp.toPx(), style = Stroke(1.5.dp.toPx()))
+            drawCircle(Color.White, r * 0.56f)
         }
-        drawPath(word, LiveBadgeRed, style = Stroke(0.0254f * s, cap = StrokeCap.Round, join = StrokeJoin.Round))
+        Spacer(Modifier.width(5.dp))
+        Text("LIVE", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = 0.3.sp)
     }
 }
 

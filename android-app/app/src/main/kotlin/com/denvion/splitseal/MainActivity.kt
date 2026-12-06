@@ -49,8 +49,6 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.focus.FocusRequester
@@ -3512,57 +3510,73 @@ private fun ConversationScreen(
     }
 
     Column(Modifier.fillMaxSize().background(ConvBg)) {
-        // top bar (white)
+        // top bar (white): back, who it is, then round grey buttons and the red LIVE pill
+        // (owner's design 2026-12-06)
         Row(
-            Modifier.fillMaxWidth().background(Color.White).padding(horizontal = 8.dp, vertical = 8.dp),
+            Modifier.fillMaxWidth().background(Color.White).padding(start = 4.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            IconButton(onClick = onBack) { Icon(Icons.Filled.ArrowBackIosNew, "Back", tint = Blue, modifier = Modifier.size(22.dp)) }
+            Box(
+                Modifier.size(width = 36.dp, height = 44.dp).clip(RoundedCornerShape(12.dp)).clickable(onClick = onBack),
+                contentAlignment = Alignment.Center,
+            ) { Icon(Icons.Filled.ArrowBackIosNew, "Back", tint = Ink, modifier = Modifier.size(20.dp)) }
             if (isGroup) {
-                // A group: its name and who is in it; tap for group info.
+                // A group: its name, how many are in it and who; tap for group info.
                 val g = group
                 Row(
                     Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).clickable(onClick = onGroupInfo),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    GroupAvatar(g?.name ?: chat.name, 40.dp)
+                    GroupAvatar(g?.name ?: chat.name, 44.dp)
                     Spacer(Modifier.width(10.dp))
                     Column(Modifier.weight(1f)) {
                         Text(
-                            g?.name ?: chat.name, color = Ink, fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
+                            g?.name ?: chat.name, color = Ink, fontSize = 17.sp, fontWeight = FontWeight.Bold,
                             maxLines = 1, overflow = TextOverflow.Ellipsis,
                         )
-                        Text(
-                            when {
-                                g == null || g.gone -> "You're no longer in this group"
-                                else -> (listOf("You") + g.members.filter { it.identityPub != myIdentityPub }
-                                    .map { knownName(store, it.identityPub, it.name) }).joinToString(", ")
-                            },
-                            color = Sub, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        )
+                        if (g == null || g.gone) {
+                            Text(
+                                if (g == null) "" else "You're no longer in this group",
+                                color = Sub, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            )
+                        } else {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    if (g.members.size == 1) "1 member" else "${g.members.size} members",
+                                    color = Blue, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1,
+                                )
+                                Box(Modifier.padding(horizontal = 6.dp).size(3.dp).clip(CircleShape).background(Color(0xFFB8C0CA)))
+                                Text(
+                                    (listOf("You") + g.members.filter { it.identityPub != myIdentityPub }
+                                        .map { knownName(store, it.identityPub, it.name) }).joinToString(", "),
+                                    color = Sub, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
                     }
                 }
             } else {
-            Avatar(chat.name, 40.dp)
-            Spacer(Modifier.width(10.dp))
-            Column(Modifier.weight(1f)) {
-                Text(chat.name, color = Ink, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-                // Send-before-Send, receiving end: their video is already landing here.
-                val incoming by Prefetch.incoming.collectAsState()
-                val coming = incoming[chat.identityPub]
-                Text(
-                    when {
-                        coming != null -> "Sending you something · ${mbLabel(coming)} here"
-                        peerTyping -> "typing…"
-                        else -> "Online"
-                    },
-                    color = Green, fontSize = 12.sp,
-                )
+                Avatar(chat.name, 44.dp)
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(chat.name, color = Ink, fontSize = 17.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    // Send-before-Send, receiving end: their video is already landing here.
+                    val incoming by Prefetch.incoming.collectAsState()
+                    val coming = incoming[chat.identityPub]
+                    Text(
+                        when {
+                            coming != null -> "Sending you something · ${mbLabel(coming)} here"
+                            peerTyping -> "typing…"
+                            else -> "Online"
+                        },
+                        color = Green, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
-            }
-            // The chat's folder: every photo, video and file in it (ChatFiles.kt)
-            // The folder opens in the keyboard's place under the message box, as the + panel does.
-            if (real) IconButton(onClick = {
+            // The chat's folder: every photo, video and file in it (ChatFiles.kt). It opens in the
+            // keyboard's place under the message box, as the + panel does.
+            if (real) HeaderCircle(Icons.Outlined.Folder, "Media and files") {
                 if (showFiles) showFiles = false
                 else {
                     keyboard?.hide()
@@ -3571,22 +3585,18 @@ private fun ConversationScreen(
                     timerOpen = false
                     showFiles = true
                 }
-            }) {
-                Icon(Icons.Filled.Folder, "Media and files", tint = Blue, modifier = Modifier.size(22.dp))
             }
-            // subtle seal-mode toggle
-            IconButton(onClick = { fastMode = !fastMode }) {
-                Icon(
-                    if (fastMode) Icons.Filled.Bolt else Icons.Filled.Lock,
-                    if (fastMode) "FastSeal" else "StrictSeal",
-                    tint = Blue, modifier = Modifier.size(21.dp),
-                )
-            }
+            // seal mode: StrictSeal (lock) or FastSeal (bolt)
+            HeaderCircle(
+                if (fastMode) Icons.Outlined.Bolt else Icons.Outlined.Lock,
+                if (fastMode) "FastSeal" else "StrictSeal",
+            ) { fastMode = !fastMode }
             // Squad live: start one with this friend already picked (LiveScreens.kt)
-            if (real && !leftGroup) IconButton(onClick = onGoLive, modifier = Modifier.semantics { contentDescription = "Go live" }) {
-                LiveBadge(Modifier.size(28.dp))
+            if (real && !leftGroup) {
+                Spacer(Modifier.width(6.dp))
+                GoLiveButton(onGoLive)
             }
-            if (!isGroup) IconButton(onClick = {}) { Icon(Icons.Filled.Call, "Call", tint = Blue, modifier = Modifier.size(22.dp)) }
+            if (!isGroup) HeaderCircle(Icons.Outlined.Call, "Call") {}
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(Hair))
         // they're live right now, and I'm invited
@@ -4755,6 +4765,15 @@ private fun Composer(
 }
 
 // ─────────────────────────────── avatar ─────────────────────────────────────
+/** A round grey button in a chat's top bar (owner's design 2026-12-06). */
+@Composable
+private fun HeaderCircle(icon: androidx.compose.ui.graphics.vector.ImageVector, label: String, onClick: () -> Unit) {
+    Box(
+        Modifier.padding(start = 6.dp).size(40.dp).clip(CircleShape).background(Color(0xFFF1F3F5)).clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) { Icon(icon, label, tint = Color(0xFF334155), modifier = Modifier.size(21.dp)) }
+}
+
 @Composable
 internal fun Avatar(name: String, size: androidx.compose.ui.unit.Dp) {
     Box(

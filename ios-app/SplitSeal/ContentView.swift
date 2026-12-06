@@ -2601,16 +2601,21 @@ struct ConversationView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            // back, who it is, then round grey buttons and the red LIVE pill (owner's design 2026-12-06)
             HStack(spacing: 6) {
-                Button(action: onBack) { Image(systemName: "chevron.left").font(.system(size: 20, weight: .semibold)).foregroundColor(.dvBlue) }
+                Button(action: onBack) {
+                    Image(systemName: "chevron.left").font(.system(size: 20, weight: .medium)).foregroundColor(.dvInk)
+                        .frame(width: 28, height: 40).contentShape(Rectangle())
+                }
+                .accessibilityLabel("Back")
                 if isGroup {
-                    // A group: its name and who is in it; tap for group info.
+                    // A group: its name, how many are in it and who; tap for group info.
                     Button(action: onGroupInfo) {
-                        HStack(spacing: 8) {
-                            GroupAvatar(group?.name ?? chat.name, 40)
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(group?.name ?? chat.name).font(.system(size: 16, weight: .semibold)).foregroundColor(.dvInk).lineLimit(1)
-                                Text(groupLine).font(.system(size: 12)).foregroundColor(.dvSub).lineLimit(1)
+                        HStack(spacing: 10) {
+                            GroupAvatar(group?.name ?? chat.name, 44)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(group?.name ?? chat.name).font(.system(size: 17, weight: .bold)).foregroundColor(.dvInk).lineLimit(1)
+                                groupSubline
                             }
                             Spacer(minLength: 0)
                         }
@@ -2618,24 +2623,27 @@ struct ConversationView: View {
                     }
                     .buttonStyle(.plain)
                 } else {
-                Avatar(chat.name, 40)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(chat.name).font(.system(size: 16, weight: .semibold)).foregroundColor(.dvInk)
-                    // Send-before-Send, receiving end: their video is already landing here.
-                    if let coming = prefetchState.incoming[chat.identityPub] {
-                        Text("Sending you something · \(mbLabel(coming)) here").font(.system(size: 12)).foregroundColor(.dvGreen)
-                    } else if peerTyping {
-                        Text("typing…").font(.system(size: 12)).foregroundColor(.dvGreen)
-                    } else {
-                        Text("Online").font(.system(size: 12)).foregroundColor(.dvGreen)
+                    Avatar(chat.name, 44)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(chat.name).font(.system(size: 17, weight: .bold)).foregroundColor(.dvInk).lineLimit(1)
+                        // Send-before-Send, receiving end: their video is already landing here.
+                        Group {
+                            if let coming = prefetchState.incoming[chat.identityPub] {
+                                Text("Sending you something · \(mbLabel(coming)) here")
+                            } else if peerTyping {
+                                Text("typing…")
+                            } else {
+                                Text("Online")
+                            }
+                        }
+                        .font(.system(size: 13, weight: .semibold)).foregroundColor(.dvGreen).lineLimit(1)
                     }
+                    Spacer(minLength: 0)
                 }
-                }
-                Spacer()
-                // The chat's folder: every photo, video and file in it (ChatFiles.swift)
-                // It opens in the keyboard's place under the message box, as the + panel does.
+                // The chat's folder: every photo, video and file in it (ChatFiles.swift). It opens in
+                // the keyboard's place under the message box, as the + panel does.
                 if real {
-                    Button(action: {
+                    headerCircle("folder", "Media and files") {
                         withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
                             if showFiles {
                                 showFiles = false
@@ -2646,27 +2654,17 @@ struct ConversationView: View {
                                 showFiles = true
                             }
                         }
-                    }) {
-                        Image(systemName: "folder.fill").font(.system(size: 19)).foregroundColor(.dvBlue)
                     }
-                    .padding(.trailing, 4)
-                    .accessibilityLabel("Media and files")
                 }
-                Button(action: { fastMode.toggle() }) {
-                    Image(systemName: fastMode ? "bolt.fill" : "lock.fill").font(.system(size: 19)).foregroundColor(.dvBlue)
-                }
+                // seal mode: StrictSeal (lock) or FastSeal (bolt)
+                headerCircle(fastMode ? "bolt" : "lock", fastMode ? "FastSeal" : "StrictSeal") { fastMode.toggle() }
                 // Squad live: start one with this friend already picked (LiveScreens.swift)
-                if real && !leftGroup {
-                    Button(action: onGoLive) { LiveBadge().frame(width: 27, height: 27) }
-                        .padding(.leading, 4)
-                        .accessibilityLabel("Go live")
-                }
-                if !isGroup {
-                    Button(action: {}) { Image(systemName: "phone.fill").font(.system(size: 19)).foregroundColor(.dvBlue) }
-                        .padding(.leading, 4)
-                }
+                if real && !leftGroup { GoLiveButton(action: onGoLive) }
+                if !isGroup { headerCircle("phone", "Call") {} }
             }
-            .padding(.horizontal, 12).padding(.vertical, 8)
+            .padding(.leading, 6).padding(.trailing, 8).padding(.vertical, 8)
+            .frame(maxWidth: .infinity)
+            .background(Color.white.ignoresSafeArea(edges: .top))            .padding(.horizontal, 12).padding(.vertical, 8)
             .frame(maxWidth: .infinity)
             .background(Color.white.ignoresSafeArea(edges: .top))
             Rectangle().fill(Color.dvHair).frame(height: 1)
@@ -3461,6 +3459,30 @@ struct ConversationView: View {
     }
 
     /// "You, Maya, Tef" under a group's name.
+    /// Under a group's name: how many are in it, a dot, then who (or that I left).
+    @ViewBuilder private var groupSubline: some View {
+        if let g = group, !g.gone {
+            HStack(spacing: 6) {
+                Text(g.members.count == 1 ? "1 member" : "\(g.members.count) members")
+                    .font(.system(size: 13, weight: .semibold)).foregroundColor(.dvBlue).lineLimit(1).fixedSize()
+                Circle().fill(Color(hex: 0xB8C0CA)).frame(width: 3, height: 3)
+                Text(groupLine).font(.system(size: 13)).foregroundColor(.dvSub).lineLimit(1)
+            }
+        } else {
+            Text(groupLine).font(.system(size: 13)).foregroundColor(.dvSub).lineLimit(1)
+        }
+    }
+
+    /// A round grey button in the top bar (owner's design 2026-12-06).
+    private func headerCircle(_ icon: String, _ label: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon).font(.system(size: 17, weight: .regular)).foregroundColor(Color(hex: 0x334155))
+                .frame(width: 40, height: 40).background(Circle().fill(Color(hex: 0xF1F3F5)))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+    }
+
     private var groupLine: String {
         guard let g = group, !g.gone else { return group == nil ? "" : "You're no longer in this group" }
         return (["You"] + g.members.filter { $0.identityPub != myIdentityPub }.map { knownName($0.identityPub, $0.name) })

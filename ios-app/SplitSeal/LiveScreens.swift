@@ -11,39 +11,30 @@ import UniformTypeIdentifiers
 private let liveRed = Color(red: 0.89, green: 0.22, blue: 0.21)
 private let liveGreen = Color(red: 0.25, green: 0.78, blue: 0.42)
 private let liveScrim = Color.black.opacity(0.45)
-/// The red of the LIVE badge (the owner's icon).
-private let liveBadgeRed = Color(red: 244 / 255, green: 25 / 255, blue: 28 / 255)
+/// The red of the chat's Go live button (the owner's design).
+private let goLiveRed = Color(red: 225 / 255, green: 29 / 255, blue: 35 / 255)
 
-/// The owner's LIVE icon (mirror of LiveBadge in LiveScreens.kt): a red rounded square holding a
-/// white pill with a red dot and the word LIVE. The chat's "Go live" button. Drawn, not an image,
-/// so it stays sharp at any size; the letters are strokes with round ends, as in the icon (the
-/// measures are the icon's, as parts of its width).
-struct LiveBadge: View {
+/// The chat's Go live button (mirror of GoLiveButton in LiveScreens.kt; owner's design 2026-12-06):
+/// a red pill with a record mark (a white dot in a thin white ring) and LIVE, on a soft red glow.
+struct GoLiveButton: View {
+    let action: () -> Void
     var body: some View {
-        Canvas { ctx, size in
-            let s = min(size.width, size.height)
-            let ox = (size.width - s) / 2
-            let oy = (size.height - s) / 2
-            func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: ox + x * s, y: oy + y * s) }
-            let square = CGRect(x: ox, y: oy, width: s, height: s)
-            ctx.fill(Path(roundedRect: square, cornerRadius: 0.2 * s, style: .continuous), with: .color(liveBadgeRed))
-            let pillH: CGFloat = 0.28 * s
-            let pill = CGRect(origin: p(0.121, 0.36), size: CGSize(width: 0.756 * s, height: pillH))
-            ctx.fill(Path(roundedRect: pill, cornerRadius: pillH / 2), with: .color(.white))
-            let r: CGFloat = 0.0443 * s
-            let dot = p(0.254, 0.5)
-            ctx.fill(Path(ellipseIn: CGRect(x: dot.x - r, y: dot.y - r, width: 2 * r, height: 2 * r)), with: .color(liveBadgeRed))
-            let top: CGFloat = 0.4405
-            let bottom: CGFloat = 0.5595
-            var word = Path()
-            word.addLines([p(0.3875, top), p(0.3875, bottom), p(0.46, bottom)])                   // L
-            word.addLines([p(0.5065, top), p(0.5065, bottom)])                                     // I
-            word.addLines([p(0.5562, top), p(0.6067, bottom), p(0.6567, top)])                    // V
-            word.addLines([p(0.787, top), p(0.7068, top), p(0.7068, bottom), p(0.788, bottom)])   // E
-            word.addLines([p(0.7068, 0.5), p(0.778, 0.5)])
-            ctx.stroke(word, with: .color(liveBadgeRed),
-                       style: StrokeStyle(lineWidth: 0.0254 * s, lineCap: .round, lineJoin: .round))
+        Button(action: action) {
+            HStack(spacing: 5) {
+                ZStack {
+                    Circle().strokeBorder(Color.white.opacity(0.8), lineWidth: 1.5)
+                    Circle().fill(Color.white).padding(3.5)
+                }
+                .frame(width: 15, height: 15)
+                Text("LIVE").font(.system(size: 14, weight: .heavy)).tracking(0.3).foregroundColor(.white)
+            }
+            .padding(.leading, 8).padding(.trailing, 11)
+            .frame(height: 36)
+            .background(Capsule().fill(goLiveRed))
+            .shadow(color: goLiveRed.opacity(0.35), radius: 8, x: 0, y: 3)
         }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Go live")
     }
 }
 
