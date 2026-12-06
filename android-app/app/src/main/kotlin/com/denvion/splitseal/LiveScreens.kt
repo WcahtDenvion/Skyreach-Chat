@@ -106,6 +106,13 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import kotlin.math.roundToInt
+import androidx.compose.foundation.Canvas
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -117,6 +124,44 @@ internal val LiveSub = Color(0xFF8C99A6)
 private val LiveBlue = Color(0xFF2F9BF0)
 private val LiveGreen = Color(0xFF34C759)
 private val Scrim = Color(0x99000000)
+
+/** The red of the LIVE badge (the owner's icon). */
+private val LiveBadgeRed = Color(0xFFF4191C)
+
+/**
+ * The owner's LIVE icon: a red rounded square holding a white pill with a red dot and the word
+ * LIVE. The chat's "Go live" button. Drawn, not an image, so it stays sharp at any size; the
+ * letters are strokes with round ends, as in the icon (the measures are the icon's, as parts of
+ * its width).
+ */
+@Composable
+internal fun LiveBadge(modifier: Modifier = Modifier) {
+    Canvas(modifier) {
+        val s = size.minDimension
+        val ox = (size.width - s) / 2f
+        val oy = (size.height - s) / 2f
+        fun x(f: Float) = ox + f * s
+        fun y(f: Float) = oy + f * s
+        drawRoundRect(LiveBadgeRed, Offset(ox, oy), Size(s, s), CornerRadius(0.2f * s))
+        val pill = 0.28f * s
+        drawRoundRect(Color.White, Offset(x(0.121f), y(0.36f)), Size(0.756f * s, pill), CornerRadius(pill / 2f))
+        drawCircle(LiveBadgeRed, 0.0443f * s, Offset(x(0.254f), y(0.5f)))
+        val top = 0.4405f
+        val bottom = 0.5595f
+        val word = Path().apply {
+            // L
+            moveTo(x(0.3875f), y(top)); lineTo(x(0.3875f), y(bottom)); lineTo(x(0.46f), y(bottom))
+            // I
+            moveTo(x(0.5065f), y(top)); lineTo(x(0.5065f), y(bottom))
+            // V
+            moveTo(x(0.5562f), y(top)); lineTo(x(0.6067f), y(bottom)); lineTo(x(0.6567f), y(top))
+            // E
+            moveTo(x(0.787f), y(top)); lineTo(x(0.7068f), y(top)); lineTo(x(0.7068f), y(bottom)); lineTo(x(0.788f), y(bottom))
+            moveTo(x(0.7068f), y(0.5f)); lineTo(x(0.778f), y(0.5f))
+        }
+        drawPath(word, LiveBadgeRed, style = Stroke(0.0254f * s, cap = StrokeCap.Round, join = StrokeJoin.Round))
+    }
+}
 
 private fun clock(seconds: Long) = "%d:%02d".format(seconds / 60, seconds % 60)
 

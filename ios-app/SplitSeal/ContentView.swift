@@ -2564,7 +2564,7 @@ struct ConversationView: View {
                 }
                 // Squad live: start one with this friend already picked (LiveScreens.swift)
                 if real && !leftGroup {
-                    Button(action: onGoLive) { Image(systemName: "video.fill").font(.system(size: 19)).foregroundColor(.dvBlue) }
+                    Button(action: onGoLive) { LiveBadge().frame(width: 27, height: 27) }
                         .padding(.leading, 4)
                         .accessibilityLabel("Go live")
                 }

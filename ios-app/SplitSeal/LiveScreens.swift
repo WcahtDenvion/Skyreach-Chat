@@ -11,6 +11,41 @@ import UniformTypeIdentifiers
 private let liveRed = Color(red: 0.89, green: 0.22, blue: 0.21)
 private let liveGreen = Color(red: 0.25, green: 0.78, blue: 0.42)
 private let liveScrim = Color.black.opacity(0.45)
+/// The red of the LIVE badge (the owner's icon).
+private let liveBadgeRed = Color(red: 244 / 255, green: 25 / 255, blue: 28 / 255)
+
+/// The owner's LIVE icon (mirror of LiveBadge in LiveScreens.kt): a red rounded square holding a
+/// white pill with a red dot and the word LIVE. The chat's "Go live" button. Drawn, not an image,
+/// so it stays sharp at any size; the letters are strokes with round ends, as in the icon (the
+/// measures are the icon's, as parts of its width).
+struct LiveBadge: View {
+    var body: some View {
+        Canvas { ctx, size in
+            let s = min(size.width, size.height)
+            let ox = (size.width - s) / 2
+            let oy = (size.height - s) / 2
+            func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: ox + x * s, y: oy + y * s) }
+            let square = CGRect(x: ox, y: oy, width: s, height: s)
+            ctx.fill(Path(roundedRect: square, cornerRadius: 0.2 * s, style: .continuous), with: .color(liveBadgeRed))
+            let pillH: CGFloat = 0.28 * s
+            let pill = CGRect(origin: p(0.121, 0.36), size: CGSize(width: 0.756 * s, height: pillH))
+            ctx.fill(Path(roundedRect: pill, cornerRadius: pillH / 2), with: .color(.white))
+            let r: CGFloat = 0.0443 * s
+            let dot = p(0.254, 0.5)
+            ctx.fill(Path(ellipseIn: CGRect(x: dot.x - r, y: dot.y - r, width: 2 * r, height: 2 * r)), with: .color(liveBadgeRed))
+            let top: CGFloat = 0.4405
+            let bottom: CGFloat = 0.5595
+            var word = Path()
+            word.addLines([p(0.3875, top), p(0.3875, bottom), p(0.46, bottom)])                   // L
+            word.addLines([p(0.5065, top), p(0.5065, bottom)])                                     // I
+            word.addLines([p(0.5562, top), p(0.6067, bottom), p(0.6567, top)])                    // V
+            word.addLines([p(0.787, top), p(0.7068, top), p(0.7068, bottom), p(0.788, bottom)])   // E
+            word.addLines([p(0.7068, 0.5), p(0.778, 0.5)])
+            ctx.stroke(word, with: .color(liveBadgeRed),
+                       style: StrokeStyle(lineWidth: 0.0254 * s, lineCap: .round, lineJoin: .round))
+        }
+    }
+}
 
 struct LivePill: View {
     let text: String

@@ -49,6 +49,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.focus.FocusRequester
@@ -3562,7 +3564,9 @@ private fun ConversationScreen(
                 )
             }
             // Squad live: start one with this friend already picked (LiveScreens.kt)
-            if (real && !leftGroup) IconButton(onClick = onGoLive) { Icon(Icons.Filled.Videocam, "Go live", tint = Blue, modifier = Modifier.size(24.dp)) }
+            if (real && !leftGroup) IconButton(onClick = onGoLive, modifier = Modifier.semantics { contentDescription = "Go live" }) {
+                LiveBadge(Modifier.size(28.dp))
+            }
             if (!isGroup) IconButton(onClick = {}) { Icon(Icons.Filled.Call, "Call", tint = Blue, modifier = Modifier.size(22.dp)) }
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(Hair))
