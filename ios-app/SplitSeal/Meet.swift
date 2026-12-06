@@ -473,6 +473,8 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
     private let q = DispatchQueue(label: "meet", qos: .userInitiated)
     private let lock = NSLock()
     private var meId: String
+    /// Who hosts, by the node's roster (its "host" comes from the verified pass).
+    private var hostIdent = ""
     private var begun = false
     private var over = false
     /// Each connection attempt's number: callbacks from an older connection are ignored.
@@ -1029,6 +1031,7 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
                                   cam: (o["cam"] as? Bool) ?? true, hand: (o["hand"] as? Bool) == true, me: id == me,
                                   share: MeetShareKind(rawValue: o["share"] as? String ?? "") != nil ? (o["share"] as? String ?? "") : "")
             }
+            lock.withLock { hostIdent = list.first(where: { $0.host })?.id ?? "" }
             ui {
                 self.people = list
                 if case .ended = self.status {} else { self.status = .inMeeting }
@@ -1042,7 +1045,21 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
                 ui { self.reactions[from] = MeetReaction(emoji: e, at: Date()) }
             }
         case "chat":
-            guard !from.isEmpty, let words = open(v["c"] as? String ?? "") else { return }
+            guard !from.isEmpty, let o = openDict(v["c"] as? String ?? "") else { return }
+            // The host muting one person. The node has no such command, so it travels as a chat
+            // message under the meeting key; it counts only from the host, by the node's own word for
+            // who sent it ("from", from their verified pass). Older apps see an empty message and drop it.
+            if let target = o["mute"] as? String, !target.isEmpty {
+                let host = lock.withLock { hostIdent }
+                if !host.isEmpty && from == host && target == myId {
+                    setMic(false)
+                    let who = nameOf(from)
+                    ui { self.notice = "\(who) muted you" }
+                }
+                return
+            }
+            let words = String((o["x"] as? String ?? "").prefix(MEET_CHAT_MAX))
+            guard !words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
             chatN += 1
             let m = MeetChat(n: chatN, from: from, name: nameOf(from), text: words, mine: false, at: Date())
             ui {
@@ -1051,7 +1068,7 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
             }
         case "please_mute":
             setMic(false)
-            ui { self.notice = "\(by) asked everyone to mute" }
+            ui { self.notice = "\(by) muted everyone" }
         case "removed":
             end("\(by) removed you from the meeting")
         case "ended":
@@ -1070,22 +1087,24 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
         return SymmetricKey(data: Data(d.finalize()))
     }()
 
-    private func seal(_ text: String) -> String? {
-        guard let plain = mtString(["x": text]), let roomBytes = unhex(room),
+    private func seal(_ text: String) -> String? { sealDict(["x": text]) }
+
+    /// A chat message (["x": text]) or a host's control (["mute": id]), under the meeting key.
+    private func sealDict(_ o: [String: Any]) -> String? {
+        guard let plain = mtString(o), let roomBytes = unhex(room),
               let box = try? AES.GCM.seal(Data(plain.utf8), using: chatKey, nonce: AES.GCM.Nonce(), authenticating: roomBytes),
               let joined = box.combined // nonce (12) || ciphertext || tag (16): the Android layout
         else { return nil }
         return joined.base64EncodedString()
     }
 
-    private func open(_ sealed: String) -> String? {
+    private func openDict(_ sealed: String) -> [String: Any]? {
         guard let b = Data(base64Encoded: sealed), b.count > 28, let roomBytes = unhex(room),
               let box = try? AES.GCM.SealedBox(combined: b),
               let plain = try? AES.GCM.open(box, using: chatKey, authenticating: roomBytes),
-              let s = String(data: plain, encoding: .utf8), let x = mtParse(s)?["x"] as? String
+              let s = String(data: plain, encoding: .utf8)
         else { return nil }
-        let t = String(x.prefix(MEET_CHAT_MAX))
-        return t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : t
+        return mtParse(s)
     }
 
     // ── what I can do ──
@@ -1310,9 +1329,23 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
         onWorker { [self] in if isHost { send(["t": "remove", "id": id]) } }
     }
 
-    /// Host: ask everyone else to mute.
+    /// Host: mute everyone else (they can unmute themselves again).
     func muteAll() {
-        onWorker { [self] in if isHost { send(["t": "mute_all"]) } }
+        onWorker { [self] in
+            guard isHost else { return }
+            send(["t": "mute_all"])
+            ui { self.notice = "Everyone else is muted" }
+        }
+    }
+
+    /// Host: mute one person (a control under the meeting key, see "chat" in `handle`).
+    func mute(_ id: String) {
+        onWorker { [self] in
+            guard isHost, id != myId, let c = sealDict(["mute": id]) else { return }
+            send(["t": "chat", "c": c])
+            let who = nameOf(id)
+            ui { self.notice = "\(who) is muted" }
+        }
     }
 
     /// Leave; the host can end the meeting for everyone instead.

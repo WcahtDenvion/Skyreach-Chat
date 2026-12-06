@@ -64,6 +64,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
+import androidx.compose.material.icons.filled.PersonRemove
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.PanTool
 import androidx.compose.material.icons.filled.Pause
@@ -376,6 +377,7 @@ private fun MeetFull(session: MeetSession, status: MeetStatus, onMinimize: () ->
     val presenting by session.presenting.collectAsState()
     val localShare by session.localShare.collectAsState()
     val shares by session.shares.collectAsState()
+    val chat by session.chat.collectAsState()
     var now by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
     LaunchedEffect(Unit) {
         while (true) {
@@ -387,6 +389,8 @@ private fun MeetFull(session: MeetSession, status: MeetStatus, onMinimize: () ->
     var reacting by remember { mutableStateOf(false) }
     var confirmLeave by remember { mutableStateOf(false) }
     var removing by remember { mutableStateOf<MeetPerson?>(null) }
+    // someone the host tapped: mute them, or remove them
+    var acting by remember { mutableStateOf<MeetPerson?>(null) }
     var presentOpen by remember { mutableStateOf(false) }
 
     // The host's Present: Android's own pickers, then the meeting shows what was picked.
@@ -441,7 +445,9 @@ private fun MeetFull(session: MeetSession, status: MeetStatus, onMinimize: () ->
         MeetTile(
             p.copy(cam = if (p.me) cam else p.cam, mic = if (p.me) mic else p.mic, hand = if (p.me) hand else p.hand),
             track, mirror = p.me && front, speaking = speaker == p.id && others.isNotEmpty(),
-            reaction = reactionOf(p.id), overlay = overlay, small = small, modifier = modifier,
+            reaction = reactionOf(p.id), overlay = overlay, small = small,
+            // the host taps someone's picture to mute or remove them
+            modifier = if (session.isHost && !p.me) modifier.clickable { acting = p } else modifier,
         )
     }
 
@@ -468,6 +474,12 @@ private fun MeetFull(session: MeetSession, status: MeetStatus, onMinimize: () ->
                         )
                     }
                 }
+                // the host: everyone else muted in one tap (while presenting, say)
+                if (session.isHost && others.any { it.mic }) Text(
+                    "Mute all", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(end = 4.dp).clip(RoundedCornerShape(16.dp)).background(TileBg)
+                        .clickable { session.muteAll() }.padding(horizontal = 12.dp, vertical = 7.dp),
+                )
                 if (cam && local != null) IconButton(onClick = { session.flipCamera() }) {
                     Icon(Icons.Filled.Cameraswitch, "Switch camera", tint = Color.White)
                 }
@@ -583,6 +595,19 @@ private fun MeetFull(session: MeetSession, status: MeetStatus, onMinimize: () ->
             }
         }
 
+        // A new chat message shows above the controls, on everyone's screen, for a few seconds
+        // (owner 2026-12-06); a tap opens the chat.
+        val wall = remember(now) { System.currentTimeMillis() }
+        val recent = if (sheet == "chat") emptyList() else chat.filter { wall - it.at < CHAT_TICKER_MS }.takeLast(3)
+        if (recent.isNotEmpty()) Column(
+            // across the bottom of the pictures, just above the buttons (owner's sketch)
+            Modifier.align(Alignment.BottomStart).fillMaxWidth()
+                .padding(start = 14.dp, end = 14.dp, bottom = if (reacting) 160.dp else 100.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            for (m in recent) ChatTickerBubble(m) { sheet = "chat" }
+        }
+
         when (sheet) {
             "chat" -> ChatSheet(session) { sheet = null }
             "people" -> PeopleSheet(session, people, onInvite = { sheet = "invite" }, onRemove = { removing = it }) { sheet = null }
@@ -605,6 +630,27 @@ private fun MeetFull(session: MeetSession, status: MeetStatus, onMinimize: () ->
         },
         dismissButton = { TextButton(onClick = { confirmLeave = false; session.leave() }) { Text("Leave") } },
     )
+    acting?.let { tapped ->
+        val p = people.firstOrNull { it.id == tapped.id } ?: tapped
+        AlertDialog(
+            onDismissRequest = { acting = null },
+            title = { Text(p.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            text = {
+                Column {
+                    HostAction(if (p.mic) "Mute" else "Muted", Icons.Filled.MicOff, LiveInk, enabled = p.mic) {
+                        session.mute(p.id)
+                        acting = null
+                    }
+                    HostAction("Remove from the meeting", Icons.Filled.PersonRemove, LiveRed) {
+                        removing = p
+                        acting = null
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = { TextButton(onClick = { acting = null }) { Text("Cancel") } },
+        )
+    }
     removing?.let { p ->
         AlertDialog(
             onDismissRequest = { removing = null },
@@ -615,6 +661,40 @@ private fun MeetFull(session: MeetSession, status: MeetStatus, onMinimize: () ->
             },
             dismissButton = { TextButton(onClick = { removing = null }) { Text("Cancel") } },
         )
+    }
+}
+
+/** How long a chat message shows above the controls. */
+private const val CHAT_TICKER_MS = 6_000L
+
+/** A chat message above the controls: who, and the first two lines. */
+@Composable
+private fun ChatTickerBubble(m: MeetChat, onOpen: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Color(0xD91B222B))
+            .clickable(onClick = onOpen).padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.Top,
+    ) {
+        Avatar(m.name, 26.dp)
+        Spacer(Modifier.width(8.dp))
+        Column {
+            Text(m.name, color = Color(0xFF8FC9FF), fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+            Text(m.text, color = Color.White, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+/** One line of the host's menu for someone in the meeting. */
+@Composable
+private fun HostAction(label: String, icon: ImageVector, tint: Color, enabled: Boolean = true, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 4.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(icon, null, tint = if (enabled) tint else LiveSub, modifier = Modifier.size(22.dp))
+        Spacer(Modifier.width(14.dp))
+        Text(label, color = if (enabled) tint else LiveSub, fontSize = 16.sp)
     }
 }
 
@@ -1037,6 +1117,11 @@ private fun PeopleSheet(
                     Icon(if (p.mic) Icons.Filled.Mic else Icons.Filled.MicOff, null, tint = if (p.mic) LiveInk else LiveSub, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
                     Icon(if (p.cam) Icons.Filled.Videocam else Icons.Filled.VideocamOff, null, tint = if (p.cam) LiveInk else LiveSub, modifier = Modifier.size(18.dp))
+                    if (session.isHost && !p.me && p.mic) Text(
+                        "Mute", color = LiveInk, fontSize = 13.sp,
+                        modifier = Modifier.padding(start = 10.dp).clip(RoundedCornerShape(14.dp)).clickable { session.mute(p.id) }
+                            .padding(horizontal = 8.dp, vertical = 5.dp),
+                    )
                     if (session.isHost && !p.me) Text(
                         "Remove", color = LiveRed, fontSize = 13.sp,
                         modifier = Modifier.padding(start = 10.dp).clip(RoundedCornerShape(14.dp)).clickable { onRemove(p) }

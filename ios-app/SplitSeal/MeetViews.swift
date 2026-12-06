@@ -305,6 +305,9 @@ private struct MeetPill: View {
     }
 }
 
+/// How long a chat message shows above the controls.
+private let CHAT_TICKER_S: TimeInterval = 6
+
 private enum MeetSheet: String, Identifiable {
     case chat, people, invite
     var id: String { rawValue }
@@ -318,6 +321,8 @@ private struct MeetFullView: View {
     @State private var reacting = false
     @State private var confirmLeave = false
     @State private var removing: MeetPerson?
+    /// Someone the host tapped: mute them, or remove them.
+    @State private var acting: MeetPerson?
     // The host's Present: the sheet of what to show, then the system's pickers.
     @State private var presentOpen = false
     @State private var picking = false
@@ -369,6 +374,9 @@ private struct MeetFullView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .padding(.horizontal, 8).padding(.vertical, 6)
+            // A new chat message shows above the controls, on everyone's screen, for a few seconds
+            // (owner 2026-12-06); a tap opens the chat.
+            .overlay(alignment: .bottomLeading) { chatTicker }
 
             if reacting {
                 HStack(spacing: 0) {
@@ -459,6 +467,21 @@ private struct MeetFullView: View {
         } message: {
             Text("End it for everyone, or leave and let the others carry on without you.")
         }
+        .confirmationDialog(acting?.name ?? "", isPresented: Binding(get: { acting != nil }, set: { if !$0 { acting = nil } }),
+                            titleVisibility: .visible) {
+            if let tapped = acting {
+                let p = session.people.first(where: { $0.id == tapped.id }) ?? tapped
+                if p.mic {
+                    Button("Mute") { session.mute(p.id); acting = nil }
+                }
+                Button("Remove from the meeting", role: .destructive) {
+                    acting = nil
+                    // one question at a time: the confirm comes once this menu has gone
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { removing = p }
+                }
+            }
+            Button("Cancel", role: .cancel) { acting = nil }
+        }
         .alert(removing.map { "Remove \($0.name)?" } ?? "", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } })) {
             Button("Remove", role: .destructive) {
                 if let p = removing { session.remove(p.id) }
@@ -486,6 +509,14 @@ private struct MeetFullView: View {
                 }
             }
             Spacer()
+            // the host: everyone else muted in one tap (while presenting, say)
+            if session.isHost && people.contains(where: { !$0.me && $0.mic }) {
+                Button(action: { session.muteAll() }) {
+                    Text("Mute all").font(.system(size: 13, weight: .semibold)).foregroundColor(.white)
+                        .padding(.horizontal, 12).padding(.vertical, 7).background(tileBg).clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
             if session.cam && session.localVideo != nil {
                 Button(action: { session.flipCamera() }) {
                     Image(systemName: "arrow.triangle.2.circlepath.camera").font(.system(size: 18)).foregroundColor(.white).frame(width: 44, height: 44)
@@ -579,6 +610,35 @@ private struct MeetFullView: View {
         return MeetTile(p: shown, track: p.me ? session.localVideo : session.videos[p.id],
                         mirror: p.me && session.frontCamera, speaking: session.speaker == p.id && !others.isEmpty,
                         reaction: reaction, overlay: overlay, small: small)
+            .contentShape(Rectangle())
+            // the host taps someone's picture to mute or remove them
+            .onTapGesture { if session.isHost && !p.me { acting = p } }
+    }
+
+    /// New chat messages, above the controls for a few seconds; a tap opens the chat.
+    @ViewBuilder private var chatTicker: some View {
+        let recent: [MeetChat] = sheet == .chat ? [] : Array(session.chat.filter { now.timeIntervalSince($0.at) < CHAT_TICKER_S }.suffix(3))
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(recent) { m in
+                Button(action: { sheet = .chat }) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Avatar(m.name, 26)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(m.name).font(.system(size: 12, weight: .semibold)).foregroundColor(Color(hex: 0x8FC9FF)).lineLimit(1)
+                            Text(m.text).font(.system(size: 14)).foregroundColor(.white).lineLimit(2).multilineTextAlignment(.leading)
+                        }
+                    }
+                    .padding(.horizontal, 10).padding(.vertical, 8)
+                    // across the bottom of the pictures, just above the buttons (owner's sketch)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(hex: 0x1B222B).opacity(0.85)).clipShape(RoundedRectangle(cornerRadius: 16))
+                }
+                .buttonStyle(.plain)
+                .transition(.opacity)
+            }
+        }
+        .padding(.horizontal, 14).padding(.bottom, 10)
+        .animation(.easeOut(duration: 0.25), value: recent.map { $0.n })
     }
 
     // my controls
@@ -1015,6 +1075,12 @@ private struct MeetPeopleSheet: View {
                             if p.hand { Image(systemName: "hand.raised.fill").font(.system(size: 15)).foregroundColor(Color(hex: 0xE0A200)) }
                             Image(systemName: p.mic ? "mic.fill" : "mic.slash.fill").font(.system(size: 15)).foregroundColor(p.mic ? .dvInk : .dvSub)
                             Image(systemName: p.cam ? "video.fill" : "video.slash.fill").font(.system(size: 14)).foregroundColor(p.cam ? .dvInk : .dvSub)
+                            if session.isHost && !p.me && p.mic {
+                                Button(action: { session.mute(p.id) }) {
+                                    Text("Mute").font(.system(size: 13)).foregroundColor(.dvInk).padding(.horizontal, 8).padding(.vertical, 5)
+                                }
+                                .buttonStyle(.plain)
+                            }
                             if session.isHost && !p.me {
                                 Button(action: { onRemove(p) }) {
                                     Text("Remove").font(.system(size: 13)).foregroundColor(meetRed).padding(.horizontal, 8).padding(.vertical, 5)

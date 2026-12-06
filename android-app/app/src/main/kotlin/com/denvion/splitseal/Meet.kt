@@ -991,14 +991,28 @@ internal class MeetSession(
                 }
             }
             "chat" -> {
-                val words = open(v.optString("c")) ?: return
                 if (from.isEmpty()) return
+                val o = openJson(v.optString("c")) ?: return
+                // The host muting one person. The node has no such command, so it travels as a
+                // chat message under the meeting key; it counts only from the host, by the node's
+                // own word for who sent it ("from", from their verified pass). Older apps see an
+                // empty message and drop it.
+                val target = o.optString("mute")
+                if (target.isNotEmpty()) {
+                    val byHost = people.value.any { it.id == from && it.host }
+                    if (byHost && target == myId) {
+                        setMic(false)
+                        notice.value = "${nameOf(from)} muted you"
+                    }
+                    return
+                }
+                val words = o.optString("x").take(MEET_CHAT_MAX).takeIf { it.isNotBlank() } ?: return
                 chat.update { (it + MeetChat(++chatN, from, nameOf(from), words, false, System.currentTimeMillis())).takeLast(200) }
                 unread.update { it + 1 }
             }
             "please_mute" -> {
                 setMic(false)
-                notice.value = "${v.optString("by").ifBlank { "The host" }} asked everyone to mute"
+                notice.value = "${v.optString("by").ifBlank { "The host" }} muted everyone"
             }
             "removed" -> end("${v.optString("by").ifBlank { "The host" }} removed you from the meeting")
             "ended" -> end("${v.optString("by").ifBlank { "The host" }} ended the meeting")
@@ -1014,22 +1028,25 @@ internal class MeetSession(
         SecretKeySpec(d.digest(), "AES")
     }
 
-    private fun seal(text: String): String {
+    /** A chat message ({"x": text}) or a host's control ({"mute": id}), under the meeting key. */
+    private fun sealJson(o: JSONObject): String {
         val n = ByteArray(12).also { SecureRandom().nextBytes(it) }
         val c = Cipher.getInstance("AES/GCM/NoPadding")
         c.init(Cipher.ENCRYPT_MODE, chatKey, GCMParameterSpec(128, n))
         c.updateAAD(unhex(room))
-        val ct = c.doFinal(JSONObject().put("x", text).toString().toByteArray(Charsets.UTF_8))
+        val ct = c.doFinal(o.toString().toByteArray(Charsets.UTF_8))
         return Base64.encodeToString(n + ct, Base64.NO_WRAP)
     }
 
-    private fun open(sealed: String): String? = runCatching {
+    private fun seal(text: String): String = sealJson(JSONObject().put("x", text))
+
+    private fun openJson(sealed: String): JSONObject? = runCatching {
         val b = Base64.decode(sealed, Base64.NO_WRAP)
         val c = Cipher.getInstance("AES/GCM/NoPadding")
         c.init(Cipher.DECRYPT_MODE, chatKey, GCMParameterSpec(128, b, 0, 12))
         c.updateAAD(unhex(room))
-        JSONObject(String(c.doFinal(b, 12, b.size - 12), Charsets.UTF_8)).optString("x").take(MEET_CHAT_MAX)
-    }.getOrNull()?.takeIf { it.isNotBlank() }
+        JSONObject(String(c.doFinal(b, 12, b.size - 12), Charsets.UTF_8))
+    }.getOrNull()
 
     // ── what I can do ──
 
@@ -1284,8 +1301,18 @@ internal class MeetSession(
     /** Host: out of this meeting, and they can't come back into it. */
     fun remove(id: String) = onWorker { if (isHost) send(JSONObject().put("t", "remove").put("id", id)) }
 
-    /** Host: ask everyone else to mute. */
-    fun muteAll() = onWorker { if (isHost) send(JSONObject().put("t", "mute_all")) }
+    /** Host: mute everyone else (they can unmute themselves again). */
+    fun muteAll() = onWorker {
+        if (isHost && send(JSONObject().put("t", "mute_all"))) notice.value = "Everyone else is muted"
+    }
+
+    /** Host: mute one person (a control under the meeting key, see "chat" in [handle]). */
+    fun mute(id: String) = onWorker {
+        if (!isHost || id == myId) return@onWorker
+        if (send(JSONObject().put("t", "chat").put("c", sealJson(JSONObject().put("mute", id))))) {
+            notice.value = "${nameOf(id)} is muted"
+        }
+    }
 
     /** Leave; the host can end the meeting for everyone instead. */
     fun leave(endForAll: Boolean = false) {
