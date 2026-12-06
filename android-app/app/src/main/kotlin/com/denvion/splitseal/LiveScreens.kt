@@ -825,7 +825,10 @@ internal fun LiveHostScreen(
         val pip = full && (showing != null || extra != null)
         if (full) when (val x = extra) {
             // my whiteboard: I draw on it here, and viewers see each stroke
-            is LiveExtra.Board -> BoardEditor(x, Modifier.fillMaxSize().padding(top = 128.dp, bottom = 132.dp)) { session.showExtra(it) }
+            is LiveExtra.Board -> BoardEditor(
+                x, Modifier.fillMaxSize().padding(top = 128.dp, bottom = 132.dp),
+                onFast = { session.fastInk(it) }, // the quick path, so viewers see it as it's drawn
+            ) { session.showExtra(it) }
             // my note: tap it to change it
             is LiveExtra.Note -> NoteView(x, Modifier.fillMaxSize().padding(top = 136.dp, bottom = 132.dp).clickable { editingNote = x })
             null -> showing?.let { item ->
@@ -1178,8 +1181,9 @@ internal fun LiveWatchScreen(
     val size by watch.size.collectAsState()
     val chat by watch.chat.collectAsState()
     val shown by watch.shown.collectAsState()
-    // or a whiteboard or a note (LiveBoard.kt)
+    // or a whiteboard or a note (LiveBoard.kt), and the board's quick path
     val extra by watch.extra.collectAsState()
+    val fastInk by watch.fast.collectAsState()
     // Saving what the streamer shows (where they allow it): ids saved, or being saved.
     var saved by remember { mutableStateOf(setOf<String>()) }
     var saving by remember { mutableStateOf<String?>(null) }
@@ -1218,7 +1222,7 @@ internal fun LiveWatchScreen(
         // chat at the bottom, never under them; their picture goes small in the corner.
         val pip = full && (shown != null || extra != null)
         if (full) when (val x = extra) {
-            is LiveExtra.Board -> BoardView(x, Modifier.fillMaxSize().padding(top = 144.dp, bottom = 92.dp, start = 8.dp, end = 8.dp))
+            is LiveExtra.Board -> BoardView(mergeFast(x, fastInk), Modifier.fillMaxSize().padding(top = 144.dp, bottom = 92.dp, start = 8.dp, end = 8.dp))
             is LiveExtra.Note -> NoteView(x, Modifier.fillMaxSize().padding(top = 144.dp, bottom = 92.dp))
             null -> shown?.let { s ->
                 ShownContent(s.meta.kind, s.meta.name, s.meta.size, s.file, s.progress, s.failed, Modifier.fillMaxSize().padding(top = 144.dp, bottom = 92.dp))

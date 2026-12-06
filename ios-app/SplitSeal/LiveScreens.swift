@@ -689,9 +689,9 @@ struct LiveHostView: View {
             // mix its own buttons with mine); I go small in the corner.
             if full, let x = session.extra {
                 switch x {
-                case .board(let id, let strokes):
-                    // my whiteboard: I draw on it here, and viewers see each stroke
-                    BoardEditor(strokes: strokes) { session.showExtra(.board(id: id, strokes: $0)) }
+                case .board(let id, let items):
+                    // my whiteboard: I draw (and type) on it here, and viewers see each stroke
+                    BoardEditor(id: id, items: items, onFast: { session.fastInk($0) }) { session.showExtra(.board(id: id, items: $0)) }
                         .id(id) // another board starts from its own strokes
                         .padding(.top, 92).padding(.bottom, 116)
                 case .note(_, let text, let color):
@@ -917,7 +917,7 @@ struct LiveHostView: View {
                         extraOn: session.extra != nil,
                         onBoard: {
                             folderOpen = false
-                            session.showExtra(session.lastBoard ?? .board(id: newExtraId(), strokes: []))
+                            session.showExtra(session.lastBoard ?? .board(id: newExtraId(), items: []))
                         },
                         onNote: {
                             folderOpen = false
@@ -1117,8 +1117,9 @@ struct LiveWatchView: View {
             // chat at the bottom, never under them; their picture goes small in the corner.
             if full, let x = watch.extra {
                 switch x {
-                case .board(_, let strokes):
-                    BoardView(strokes: strokes).padding(.horizontal, 8).padding(.top, 144).padding(.bottom, 84)
+                case .board(_, let items):
+                    // the board in the live, with the quick path's newer lines and text over it
+                    BoardView(items: mergeFast(items, watch.fast)).padding(.horizontal, 8).padding(.top, 144).padding(.bottom, 84)
                 case .note(_, let text, let color):
                     NoteView(text: text, color: color).padding(.horizontal, 18).padding(.top, 144).padding(.bottom, 84)
                 }

@@ -664,6 +664,11 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
     @Published private(set) var extra: LiveExtra?
     /// The board as I left it, so it's there again when I go back to it.
     var lastBoard: LiveExtra?
+    /// The board's quick path (LiveBoard.swift): sealed in order, then each relay in order.
+    private let fastSeal = DispatchQueue(label: "live-fast-seal")
+    /// Under `lock`.
+    private var fastPosters: [String: DispatchQueue] = [:]
+    private var fastTag = ""
     /// Things being sealed and sent: id -> how far (0...1). Main thread.
     @Published private(set) var sendingShow: [String: Double] = [:]
     /// Something couldn't go out (shown once, then cleared by the screen). Main thread.
@@ -1120,6 +1125,32 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
 
     @MainActor func addToFolder(_ item: ShowItem) { folder.append(item) }
 
+    /// A quick board note (LiveBoard.swift): sealed under the live's key and signed like a message, then
+    /// to every relay, so viewers see a line as it's drawn instead of two seconds later.
+    func fastInk(_ payload: String) {
+        let (live, ep, key) = lock.withLock { (running, epoch, keys[epoch]) }
+        guard live, let key else { return }
+        let seed = LiveMe.current.identitySeed
+        let stream = self.stream
+        fastSeal.async { [self] in
+            guard let r = lvParse(SealCore.liveComment(seed, stream, ep, key, "board", payload)), (r["ok"] as? Bool) == true,
+                  let note = r["note"], let noteStr = lvString(note) else { return }
+            let tag = lock.withLock { () -> String in
+                if fastTag.isEmpty { fastTag = boardFastTag(stream) }
+                return fastTag
+            }
+            for relay in relayURLs {
+                let q = lock.withLock { () -> DispatchQueue in
+                    if let q = fastPosters[relay] { return q }
+                    let q = DispatchQueue(label: "live-fast-post")
+                    fastPosters[relay] = q
+                    return q
+                }
+                q.async { postJSON("\(relay)/typing/\(tag)", noteStr) }
+            }
+        }
+    }
+
     /// Show a whiteboard or a note (LiveBoard.swift): it goes in the show frame itself, at once.
     @MainActor func showExtra(_ x: LiveExtra) {
         guard lock.withLock({ running }) else { return }
@@ -1371,6 +1402,11 @@ final class LiveWatch: ObservableObject, @unchecked Sendable {
     @Published private(set) var extra: LiveExtra?
     /// The last board / note frame, so an unchanged one isn't read again every segment.
     private var extraFrame: Data?
+    /// The quick path's lines and text for the board on show (LiveBoard.swift), newer than the live's.
+    @Published private(set) var fast: [BoardItem] = []
+    private let fastInk = FastInk()
+    /// The board on show now, for the quick path's thread. Under `lock`.
+    private var boardNow: String?
 
     private let lock = NSLock()
     private var running = true
@@ -1398,6 +1434,9 @@ final class LiveWatch: ObservableObject, @unchecked Sendable {
         let t = Thread { [weak self] in self?.follow() }
         t.name = "live-watch"
         t.start()
+        let f = Thread { [weak self] in self?.fastLoop() }
+        f.name = "live-fast-ink"
+        f.start()
     }
 
     func attach(_ p: LivePlayer) {
@@ -1637,6 +1676,57 @@ final class LiveWatch: ObservableObject, @unchecked Sendable {
         return .ok(n, r["prev"] as? String ?? "")
     }
 
+    /// While a board is on show: the nearest relay, several times a second, for the streamer's quick
+    /// notes. Each is opened with the live's key and must be signed by the streamer.
+    private func fastLoop() {
+        let tag = boardFastTag(inv.stream)
+        var seen = Set<String>()
+        var newest: Int64 = 0
+        var relays: [String] = []
+        var rankedAt = Date.distantPast
+        var lastBoard: String?
+        while lock.withLock({ running }) {
+            guard let board = lock.withLock({ boardNow }) else {
+                lastBoard = nil
+                DispatchQueue.main.async { if !self.fast.isEmpty { self.fast = [] } }
+                Thread.sleep(forTimeInterval: 0.4)
+                continue
+            }
+            if Date().timeIntervalSince(rankedAt) > 30 {
+                relays = liveRelays()
+                rankedAt = Date()
+            }
+            var changed = board != lastBoard
+            lastBoard = board
+            if let relay = relays.first {
+                let (code, data) = liveRequest("\(relay)/inbox-since/\(tag)/0", timeout: 3)
+                if code == 200, let data, let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                   let notes = o["typing"] as? [[String: Any]] {
+                    var there = Set<String>()
+                    for n in notes {
+                        // a note is told by its sealed box (a dictionary's keys come back in any order)
+                        guard let box = n["b"] as? String, let ns = lvString(n) else { continue }
+                        there.insert(box)
+                        guard seen.insert(box).inserted else { continue }
+                        guard let r = lvParse(SealCore.liveOpenComment(inv.stream, inv.keysJson(), ns)), (r["ok"] as? Bool) == true,
+                              (r["from"] as? String) == inv.from, (r["name"] as? String) == "board" else { continue }
+                        let ts = (r["ts"] as? NSNumber)?.int64Value ?? 0
+                        if ts < newest - 4 { continue } // an old one the relay still holds
+                        newest = max(newest, ts)
+                        if fastInk.take(r["text"] as? String ?? "", now: Date()) { changed = true }
+                    }
+                    seen = seen.intersection(there) // the relay has forgotten the rest
+                }
+            }
+            if fastInk.prune(now: Date()) { changed = true }
+            if changed {
+                let items = fastInk.items(board)
+                DispatchQueue.main.async { self.fast = items }
+            }
+            Thread.sleep(forTimeInterval: 0.14)
+        }
+    }
+
     /// The segment's show frame (or none: nothing is shown). Something new is fetched on its own thread.
     private func onShow(_ data: Data?) {
         // a whiteboard or a note: everything is in the frame
@@ -1646,6 +1736,7 @@ final class LiveWatch: ObservableObject, @unchecked Sendable {
                 lock.withLock {
                     extraFrame = data
                     shownMeta = nil
+                    if case .board(let id, _) = x { boardNow = id } else { boardNow = nil }
                 }
                 DispatchQueue.main.async {
                     self.extra = x
@@ -1657,6 +1748,7 @@ final class LiveWatch: ObservableObject, @unchecked Sendable {
         let hadExtra = lock.withLock { () -> Bool in
             let had = extraFrame != nil
             extraFrame = nil
+            boardNow = nil
             return had
         }
         if hadExtra { DispatchQueue.main.async { self.extra = nil } }

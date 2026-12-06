@@ -502,6 +502,11 @@ internal class LiveSession(
     val extra = MutableStateFlow<LiveExtra?>(null)
     /** The board as I left it, so it's there again when I go back to it. */
     @Volatile var lastBoard: LiveExtra.Board? = null
+    /** The board's quick path (LiveBoard.kt): sealed in order, then each relay in order. */
+    private val fastSeal = Executors.newSingleThreadExecutor { r -> Thread(r, "live-fast-seal").apply { isDaemon = true } }
+    private val fastPosters = ConcurrentHashMap<String, java.util.concurrent.ExecutorService>()
+    /** The relay tag the quick notes go under (made from the live's id on first use). */
+    @Volatile private var fastTag = ""
     /** Being sealed and sent: item id -> how much (0..1). */
     val sendingShow = MutableStateFlow<Map<String, Float>>(emptyMap())
     /** Something couldn't go out (shown once, then cleared by the screen). */
@@ -979,6 +984,30 @@ internal class LiveSession(
         folder.update { it + item }
     }
 
+    /**
+     * A quick board note (LiveBoard.kt): sealed under the live's key and signed like a message,
+     * then to every relay, so viewers see a line as it's drawn instead of two seconds later.
+     */
+    fun fastInk(payload: String) {
+        if (!running.get()) return
+        val ep = epoch
+        val key = keys[ep] ?: return
+        runCatching {
+            fastSeal.execute {
+                val r = runCatching { JSONObject(SealCore.liveComment(LiveMe.identitySeed, stream, ep, key, "board", payload)) }.getOrNull()
+                if (r == null || !r.optBoolean("ok")) return@execute
+                val note = r.getJSONObject("note").toString()
+                val tag = fastTag.ifEmpty { boardFastTag(stream).also { fastTag = it } }
+                for (relay in Server.relays) {
+                    val poster = fastPosters.getOrPut(relay) {
+                        Executors.newSingleThreadExecutor { x -> Thread(x, "live-fast-post").apply { isDaemon = true } }
+                    }
+                    runCatching { poster.execute { httpPost("$relay/typing/$tag", note) } }
+                }
+            }
+        }
+    }
+
     /** Show a whiteboard or a note (LiveBoard.kt): it goes in the show frame itself, at once. */
     fun showExtra(x: LiveExtra) {
         if (!running.get()) return
@@ -1126,6 +1155,8 @@ internal class LiveSession(
         showing.value = null
         extra.value = null
         encoder.showFrame = null
+        fastSeal.shutdownNow()
+        fastPosters.values.forEach { it.shutdownNow() }
         showSender.shutdownNow()
         screen?.stop() // the screen stops feeding the encoder before the encoder goes
         camera?.stop()
@@ -1196,6 +1227,57 @@ internal class LiveWatch(ctx: Context, val inv: LiveInvite) {
     val extra = MutableStateFlow<LiveExtra?>(null)
     /** The last board / note frame, so an unchanged one isn't read again every segment. */
     @Volatile private var extraFrame: ByteArray? = null
+    /** The quick path's lines and text for the board on show (LiveBoard.kt), newer than the live's. */
+    val fast = MutableStateFlow<List<BoardItem>>(emptyList())
+    private val fastInk = FastInk()
+    init {
+        Thread({ fastLoop() }, "live-fast-ink").apply { isDaemon = true }.start()
+    }
+
+    /**
+     * While a board is on show: the nearest relay, several times a second, for the streamer's quick
+     * notes. Each is opened with the live's key and must be signed by the streamer.
+     */
+    private fun fastLoop() {
+        val tag = boardFastTag(inv.stream)
+        val seen = HashSet<String>()
+        var newest = 0L
+        var lastBoard: String? = null
+        while (running.get()) {
+            val board = extra.value as? LiveExtra.Board
+            if (board == null) {
+                lastBoard = null
+                if (fast.value.isNotEmpty()) fast.value = emptyList()
+                runCatching { Thread.sleep(400) }
+                continue
+            }
+            val body = runCatching { Pieces.relays().firstOrNull()?.let { httpGet("$it/inbox-since/$tag/0") } }.getOrNull()
+            val notes = body?.let { runCatching { JSONObject(it).optJSONArray("typing") }.getOrNull() }
+            val now = SystemClock.elapsedRealtime()
+            var changed = board.id != lastBoard
+            lastBoard = board.id
+            if (notes != null) {
+                val there = HashSet<String>()
+                for (i in 0 until notes.length()) {
+                    val obj = notes.optJSONObject(i) ?: continue
+                    val n = obj.toString()
+                    val box = obj.optString("b") // a note is told by its sealed box
+                    there += box
+                    if (!seen.add(box)) continue
+                    val r = runCatching { JSONObject(SealCore.liveOpenComment(inv.stream, inv.keysJson(), n)) }.getOrNull() ?: continue
+                    if (!r.optBoolean("ok") || r.optString("from") != inv.from || r.optString("name") != "board") continue
+                    val ts = r.optLong("ts")
+                    if (ts < newest - 4) continue // an old one the relay still holds
+                    newest = maxOf(newest, ts)
+                    if (fastInk.take(r.optString("text"), now)) changed = true
+                }
+                seen.retainAll(there) // the relay has forgotten the rest
+            }
+            if (fastInk.prune(now)) changed = true
+            if (changed) fast.value = fastInk.items(board.id)
+            runCatching { Thread.sleep(140) }
+        }
+    }
     internal data class Shown(val meta: ShowMeta, val file: File? = null, val progress: Float = 0f, val failed: Boolean = false)
     private val showDir = File(ctx.cacheDir, "live-show").apply { mkdirs() }
     /** Fetched already, by first piece: shown again, it's there at once. */
