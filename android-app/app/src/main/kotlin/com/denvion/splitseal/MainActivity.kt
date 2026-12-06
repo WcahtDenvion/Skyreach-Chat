@@ -3869,7 +3869,7 @@ private fun hasMediaRead(ctx: Context) =
  * — they say so when tapped rather than failing silently.
  */
 @Composable
-private fun AttachPanel(
+internal fun AttachPanel(
     onPhotos: () -> Unit,
     onCamera: () -> Unit,
     onDocument: () -> Unit,
@@ -4488,7 +4488,7 @@ private fun ImageContent(m: Msg, glow: Boolean = false) {
 }
 
 /** Hand a decrypted file to a player/viewer via a FileProvider-free content-less intent. */
-private fun openExternally(ctx: Context, path: String, mime: String) {
+internal fun openExternally(ctx: Context, path: String, mime: String) {
     runCatching {
         val f = java.io.File(path)
         val uri = androidx.core.content.FileProvider.getUriForFile(ctx, "${ctx.packageName}.files", f)

@@ -65,6 +65,20 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.PersonRemove
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.InsertDriveFile
+import androidx.compose.material.icons.outlined.Keyboard
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.runtime.produceState
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.PanTool
 import androidx.compose.material.icons.filled.Pause
@@ -391,6 +405,8 @@ private fun MeetFull(session: MeetSession, status: MeetStatus, onMinimize: () ->
     var removing by remember { mutableStateOf<MeetPerson?>(null) }
     // someone the host tapped: mute them, or remove them
     var acting by remember { mutableStateOf<MeetPerson?>(null) }
+    // a photo from the chat, full screen
+    var viewing by remember { mutableStateOf<ChatFile?>(null) }
     var presentOpen by remember { mutableStateOf(false) }
 
     // The host's Present: Android's own pickers, then the meeting shows what was picked.
@@ -609,7 +625,7 @@ private fun MeetFull(session: MeetSession, status: MeetStatus, onMinimize: () ->
         }
 
         when (sheet) {
-            "chat" -> ChatSheet(session) { sheet = null }
+            "chat" -> ChatSheet(session, onView = { viewing = it }) { sheet = null }
             "people" -> PeopleSheet(session, people, onInvite = { sheet = "invite" }, onRemove = { removing = it }) { sheet = null }
             "invite" -> InviteSheet(session, people) { sheet = null }
         }
@@ -617,6 +633,7 @@ private fun MeetFull(session: MeetSession, status: MeetStatus, onMinimize: () ->
             presentOpen = false
             session.stopPresenting()
         }) { presentOpen = false }
+        viewing?.let { f -> ChatFilePhotoView(f, onClose = { viewing = null }, onOpen = { openExternally(ctx, f.path, f.mime) }) }
     }
 
     if (confirmLeave) AlertDialog(
@@ -1034,11 +1051,16 @@ private fun Sheet(title: String, onClose: () -> Unit, actions: @Composable () ->
 }
 
 @Composable
-private fun ChatSheet(session: MeetSession, onClose: () -> Unit) {
+private fun ChatSheet(session: MeetSession, onView: (ChatFile) -> Unit, onClose: () -> Unit) {
     val chat by session.chat.collectAsState()
     val state = rememberLazyListState()
     var draft by remember { mutableStateOf("") }
+    // The + panel (MainActivity's, as in a chat), in the keyboard's place under the message box.
+    var attachOpen by remember { mutableStateOf(false) }
+    var fullSize by remember { mutableStateOf(false) }
     val ctx = LocalContext.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val focus = LocalFocusManager.current
     LaunchedEffect(chat.size) {
         session.chatSeen()
         if (chat.isNotEmpty()) state.animateScrollToItem(chat.size - 1)
@@ -1047,10 +1069,42 @@ private fun ChatSheet(session: MeetSession, onClose: () -> Unit) {
         val why = session.say(draft)
         if (why != null) android.widget.Toast.makeText(ctx, why, android.widget.Toast.LENGTH_SHORT).show() else draft = ""
     }
+    // What's picked goes at once, with what's typed as its caption.
+    fun sendPicked(uri: android.net.Uri, nameHint: String = "", mimeHint: String = "", drop: java.io.File? = null) {
+        attachOpen = false
+        session.sendFile(uri, draft, fullSize, nameHint, mimeHint, drop)
+        draft = ""
+    }
+    val pickMedia = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri -> if (uri != null) sendPicked(uri) }
+    val pickDoc = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> if (uri != null) sendPicked(uri) }
+    // The camera: one app at a time can use it, so the meeting's camera pauses while the phone's
+    // camera app takes the photo, and comes back after.
+    var shot by remember { mutableStateOf<java.io.File?>(null) }
+    var camWasOn by remember { mutableStateOf(false) }
+    val takePicture = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
+        if (camWasOn) session.setCam(true)
+        val f = shot
+        shot = null
+        if (ok && f != null && f.length() > 0) sendPicked(android.net.Uri.fromFile(f), "Photo.jpg", "image/jpeg", drop = f)
+        else f?.delete()
+    }
+    fun openCamera() {
+        attachOpen = false
+        val f = java.io.File(java.io.File(ctx.filesDir, "capture").apply { mkdirs() }, "meet-${System.currentTimeMillis()}.jpg")
+        shot = f
+        camWasOn = session.cam.value
+        if (camWasOn) session.setCam(false)
+        runCatching {
+            takePicture.launch(androidx.core.content.FileProvider.getUriForFile(ctx, "${ctx.packageName}.files", f))
+        }.onFailure {
+            if (camWasOn) session.setCam(true)
+            session.notice.value = "There's no camera app to take it with"
+        }
+    }
     Sheet("Chat", onClose) {
         Column(Modifier.fillMaxSize()) {
             if (chat.isEmpty()) Text(
-                "Messages here are only for the people in this meeting, encrypted end to end.",
+                "Messages, photos, videos and files here are only for the people in this meeting, encrypted end to end.",
                 color = LiveSub, fontSize = 13.sp, textAlign = TextAlign.Center,
                 modifier = Modifier.fillMaxWidth().weight(1f).padding(32.dp),
             ) else LazyColumn(Modifier.weight(1f), state = state, contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)) {
@@ -1060,27 +1114,125 @@ private fun ChatSheet(session: MeetSession, onClose: () -> Unit) {
                         horizontalAlignment = if (m.mine) Alignment.End else Alignment.Start,
                     ) {
                         if (!m.mine) Text(m.name, color = LiveSub, fontSize = 11.sp, modifier = Modifier.padding(start = 4.dp, bottom = 2.dp))
-                        Text(
+                        val f = m.file
+                        if (f != null) MeetFileBubble(m, f) {
+                            if (f.isImage) onView(ChatFile("meet-${m.n}", m.path, f.mime, f.name, f.size, m.at, m.name, asFile = false))
+                            else openExternally(ctx, m.path, f.mime)
+                        }
+                        // the caption under a file (its label alone says nothing the picture doesn't)
+                        if (f == null || m.text != f.label()) Text(
                             m.text, color = if (m.mine) Color.White else LiveInk, fontSize = 15.sp,
-                            modifier = Modifier.clip(RoundedCornerShape(16.dp)).background(if (m.mine) MeetBlue else Color(0xFFF1F4F7))
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            modifier = Modifier.padding(top = if (f != null) 4.dp else 0.dp).clip(RoundedCornerShape(16.dp))
+                                .background(if (m.mine) MeetBlue else Color(0xFFF1F4F7)).padding(horizontal = 12.dp, vertical = 8.dp),
                         )
                     }
                 }
             }
-            Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 20.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 8.dp, top = 6.dp, bottom = if (attachOpen) 6.dp else 20.dp), verticalAlignment = Alignment.CenterVertically) {
+                // + : photos, the camera, documents… as in a chat. A keyboard while its panel is open.
+                IconButton(onClick = {
+                    if (attachOpen) attachOpen = false
+                    else {
+                        keyboard?.hide()
+                        focus.clearFocus()
+                        attachOpen = true
+                    }
+                }) {
+                    if (attachOpen) Icon(Icons.Outlined.Keyboard, "Keyboard", tint = MeetBlue, modifier = Modifier.size(25.dp))
+                    else Icon(Icons.Filled.Add, "Attach", tint = LiveSub, modifier = Modifier.size(26.dp))
+                }
                 Box(Modifier.weight(1f).clip(RoundedCornerShape(20.dp)).background(Color(0xFFF1F4F7)).padding(horizontal = 14.dp, vertical = 10.dp)) {
                     if (draft.isEmpty()) Text("Message everyone", color = LiveSub, fontSize = 15.sp)
                     BasicTextField(
                         draft, { draft = it.take(MEET_CHAT_MAX) },
                         textStyle = TextStyle(color = LiveInk, fontSize = 15.sp), cursorBrush = SolidColor(MeetBlue), maxLines = 4,
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send), keyboardActions = KeyboardActions(onSend = { send() }),
-                        modifier = Modifier.fillMaxWidth(),
+                        // typing again puts the panel away
+                        modifier = Modifier.fillMaxWidth().onFocusChanged { if (it.isFocused) attachOpen = false },
                     )
                 }
                 IconButton(onClick = { send() }, enabled = draft.isNotBlank()) {
                     Icon(Icons.AutoMirrored.Filled.Send, "Send", tint = if (draft.isNotBlank()) MeetBlue else LiveSub)
                 }
+            }
+            if (attachOpen) AttachPanel(
+                onPhotos = { pickMedia.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) },
+                onCamera = { openCamera() },
+                onDocument = { pickDoc.launch(arrayOf("*/*")) },
+                onPickRecent = { sendPicked(it) },
+                fullSize = fullSize,
+                onFullSize = { fullSize = it },
+                onDismiss = { attachOpen = false },
+            )
+        }
+    }
+}
+
+/** A photo, video or file in the meeting chat: its picture (or name), and how far it is. */
+@Composable
+private fun MeetFileBubble(m: MeetChat, f: MeetFile, onOpen: () -> Unit) {
+    val ready = m.path.isNotBlank() && m.progress >= 1f && !m.failed
+    val percent = "${(m.progress * 100).toInt().coerceIn(0, 99)} %"
+    if (f.isImage || f.isVideo) {
+        // the photo itself once it's here; until then the small picture the message carried
+        val pic by produceState<ImageBitmap?>(null, m.path, ready, f.thumb) {
+            value = withContext(Dispatchers.IO) {
+                val file = java.io.File(m.path)
+                when {
+                    f.isImage && m.path.isNotBlank() && file.exists() && (ready || m.mine) -> decodeForScreen(file, 720)?.asImageBitmap()
+                    f.thumb.isNotBlank() -> runCatching {
+                        val b = android.util.Base64.decode(f.thumb, android.util.Base64.NO_WRAP)
+                        android.graphics.BitmapFactory.decodeByteArray(b, 0, b.size)?.asImageBitmap()
+                    }.getOrNull()
+                    else -> null
+                }
+            }
+        }
+        val ratio = if (f.w > 0 && f.h > 0) (f.w.toFloat() / f.h).coerceIn(0.6f, 1.8f) else 1.33f
+        Box(
+            Modifier.width(220.dp).aspectRatio(ratio).clip(RoundedCornerShape(14.dp)).background(Color(0xFF1B222B))
+                .clickable(enabled = ready, onClick = onOpen),
+            contentAlignment = Alignment.Center,
+        ) {
+            pic?.let { Image(it, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize()) }
+            when {
+                m.failed -> Text(
+                    if (m.mine) "Didn't send" else "Couldn't get it", color = Color.White, fontSize = 13.sp,
+                    modifier = Modifier.clip(RoundedCornerShape(10.dp)).background(Color(0x99000000)).padding(horizontal = 10.dp, vertical = 5.dp),
+                )
+                !ready -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    CircularProgressIndicator(color = Color.White, strokeWidth = 2.5.dp, modifier = Modifier.size(34.dp))
+                    Text(
+                        percent, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(top = 6.dp).clip(RoundedCornerShape(8.dp)).background(Color(0x66000000)).padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
+                f.isVideo -> Box(Modifier.size(46.dp).clip(CircleShape).background(Color(0x99000000)), contentAlignment = Alignment.Center) {
+                    Icon(Icons.Filled.PlayArrow, "Play", tint = Color.White, modifier = Modifier.size(28.dp))
+                }
+            }
+        }
+    } else {
+        Row(
+            Modifier.widthIn(max = 270.dp).clip(RoundedCornerShape(14.dp)).background(if (m.mine) Color(0xFFDCEEFD) else Color(0xFFF1F4F7))
+                .clickable(enabled = ready, onClick = onOpen).padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(Modifier.size(42.dp).clip(RoundedCornerShape(10.dp)).background(Color.White), contentAlignment = Alignment.Center) {
+                if (!ready && !m.failed) CircularProgressIndicator(color = MeetBlue, strokeWidth = 2.5.dp, modifier = Modifier.size(24.dp))
+                else Icon(Icons.Filled.InsertDriveFile, null, tint = if (m.failed) LiveSub else MeetBlue, modifier = Modifier.size(24.dp))
+            }
+            Spacer(Modifier.width(10.dp))
+            Column {
+                Text(f.name, color = LiveInk, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(
+                    when {
+                        m.failed -> if (m.mine) "Didn't send" else "Couldn't get it"
+                        !ready -> "$percent · ${sizeText(f.size)}"
+                        else -> "${sizeText(f.size)} · tap to open"
+                    },
+                    color = LiveSub, fontSize = 12.sp,
+                )
             }
         }
     }

@@ -355,8 +355,18 @@ struct MeetChat: Identifiable, Equatable {
     let text: String
     let mine: Bool
     let at: Date
+    /// A photo, video or file (MeetFiles.swift); `text` is then its caption, or what it is.
+    var file: MeetFile? = nil
+    /// Where the file is on this phone (being sent, or fetched).
+    var path = ""
+    /// How far its sending or fetching is (1 = done).
+    var progress: Double = 1
+    var failed = false
     var id: Int { n }
 }
+
+/// The longest chat message the node passes on (meet-node MAX_CHAT, 12,000), with room to spare.
+private let MEET_CHAT_WIRE_MAX = 11_900
 
 struct MeetReaction: Equatable {
     let emoji: String
@@ -490,6 +500,8 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
     // on `q` only
     private var attempts = 0
     private var chatN = 0
+    /// Each chat line's number (lines come from the meeting's queue and from file tasks).
+    private func nextChatN() -> Int { lock.withLock { chatN += 1; return chatN } }
     private var micOn = true
     private var camOn = true
     private var handUp = false
@@ -1058,10 +1070,23 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
                 }
                 return
             }
+            // A photo, video or file: its pieces come from the relays (MeetFiles.swift).
+            if let fd = o["f"] as? [String: Any] {
+                guard let f = MeetFile.from(fd) else { return }
+                let cap = String((o["cap"] as? String ?? "").prefix(MEET_CHAT_MAX)).trimmingCharacters(in: .whitespacesAndNewlines)
+                let n = nextChatN()
+                let m = MeetChat(n: n, from: from, name: nameOf(from), text: cap.isEmpty ? f.label() : cap, mine: false, at: Date(),
+                                 file: f, progress: 0)
+                ui {
+                    self.chat = Array((self.chat + [m]).suffix(200))
+                    self.unread += 1
+                }
+                fetchFile(n, from, f)
+                return
+            }
             let words = String((o["x"] as? String ?? "").prefix(MEET_CHAT_MAX))
             guard !words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-            chatN += 1
-            let m = MeetChat(n: chatN, from: from, name: nameOf(from), text: words, mine: false, at: Date())
+            let m = MeetChat(n: nextChatN(), from: from, name: nameOf(from), text: words, mine: false, at: Date())
             ui {
                 self.chat = Array((self.chat + [m]).suffix(200))
                 self.unread += 1
@@ -1183,8 +1208,7 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
         if status == .connecting { return "Not connected yet" }
         onWorker { [self] in
             if let c = seal(t), send(["t": "chat", "c": c]) {
-                chatN += 1
-                let m = MeetChat(n: chatN, from: myId, name: "You", text: t, mine: true, at: Date())
+                let m = MeetChat(n: nextChatN(), from: myId, name: "You", text: t, mine: true, at: Date())
                 ui { self.chat = Array((self.chat + [m]).suffix(200)) }
             } else {
                 ui { self.notice = "Your message didn't go: not connected" }
@@ -1194,6 +1218,87 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
     }
 
     func chatSeen() { unread = 0 }
+
+    // ── photos, videos and files in the chat (MeetFiles.swift) ──
+
+    /// The key the meeting's files are sealed under (made from the meeting key).
+    private var fileKeyHex: String { meetFileKey(key) }
+
+    private func updateChat(_ n: Int, _ change: @escaping (inout MeetChat) -> Void) {
+        ui {
+            if let i = self.chat.firstIndex(where: { $0.n == n }) { change(&self.chat[i]) }
+        }
+    }
+
+    /// Send a photo, video or file to everyone, with `caption` if one was typed. It shows in the chat
+    /// at once and fills in as it goes.
+    func sendFile(_ src: URL, mime: String, name: String, caption: String, fullSize: Bool) {
+        let room = self.room
+        let seed = LiveMe.current.identitySeed
+        let fileKey = fileKeyHex
+        Task.detached { [self] in
+            let (prepared, why) = prepareMeetFile(src, mime: mime, name: name, room: room, fullSize: fullSize)
+            guard let out = prepared else {
+                ui { self.notice = why ?? "Couldn't send that" }
+                return
+            }
+            let cap = String(caption.trimmingCharacters(in: .whitespacesAndNewlines).prefix(MEET_CHAT_MAX))
+            let local = out.meta([])
+            let n = nextChatN()
+            let me = myId
+            let line = MeetChat(n: n, from: me, name: "You", text: cap.isEmpty ? local.label() : cap, mine: true, at: Date(),
+                                file: local, path: out.file.path, progress: 0)
+            ui { self.chat = Array((self.chat + [line]).suffix(200)) }
+            let pieces = await sealAndUploadMeetFile(out.file, room: room, identitySeed: seed, fileKey: fileKey) { p in
+                self.updateChat(n) { $0.progress = p * 0.97 }
+            }
+            guard let pieces else {
+                updateChat(n) { $0.failed = true }
+                ui { self.notice = "\(local.label()) didn't go: couldn't reach the server" }
+                return
+            }
+            let meta = out.meta(pieces)
+            onWorker { [self] in
+                // "x" is for older apps, which show only text
+                let x = [meta.label(), String(cap.prefix(200))].filter { !$0.isEmpty }.joined(separator: " · ")
+                var c = sealDict(["x": x, "cap": cap, "f": meta.dict()])
+                if (c?.count ?? 0) > MEET_CHAT_WIRE_MAX {
+                    var small = meta
+                    small.thumb = "" // the node's limit: drop the little picture
+                    c = sealDict(["x": x, "cap": cap, "f": small.dict()])
+                }
+                var ok = false
+                if let c, c.count <= MEET_CHAT_WIRE_MAX { ok = send(["t": "chat", "c": c]) }
+                updateChat(n) {
+                    $0.file = meta
+                    $0.progress = 1
+                    $0.failed = !ok
+                }
+                if !ok { ui { self.notice = "\(meta.label()) didn't go: not connected" } }
+            }
+        }
+    }
+
+    /// Fetch and open someone's file, showing how far it is.
+    private func fetchFile(_ n: Int, _ from: String, _ f: MeetFile) {
+        let room = self.room
+        let fileKey = fileKeyHex
+        Task.detached { [self] in
+            let out = meetFileDir(room).appendingPathComponent("in-\(n)-\(f.name)")
+            let ok = await fetchMeetFile(f, room: room, from: from, fileKey: fileKey, out: out) { p in
+                self.updateChat(n) { $0.progress = p * 0.99 }
+            }
+            updateChat(n) {
+                if ok {
+                    $0.path = out.path
+                    $0.progress = 1
+                } else {
+                    $0.failed = true
+                }
+            }
+            if !ok { print("Meet: a file didn't come (\(f.pieces.count) pieces)") }
+        }
+    }
 
     func clearNotice() { notice = nil }
 

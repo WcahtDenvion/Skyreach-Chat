@@ -1,4 +1,5 @@
 import AVFoundation
+import QuickLook
 import PhotosUI
 import SwiftUI
 import UIKit
@@ -985,13 +986,23 @@ private struct MeetChatSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var draft = ""
     @State private var why: String?
+    /// The + panel (Attach.swift, as in a chat), in the keyboard's place under the message box.
+    @State private var attachOpen = false
+    @State private var fullSize = false
+    @State private var pickedItem: PhotosPickerItem?
+    @State private var pickingDoc = false
+    @State private var shooting = false
+    @State private var camWasOn = false
+    /// A photo, video or file opened from the chat (Quick Look).
+    @State private var looking: URL?
+    @FocusState private var typing: Bool
 
     var body: some View {
         VStack(spacing: 0) {
             sheetHeader("Chat") { dismiss() }
             if session.chat.isEmpty {
                 Spacer()
-                Text("Messages here are only for the people in this meeting, encrypted end to end.")
+                Text("Messages, photos, videos and files here are only for the people in this meeting, encrypted end to end.")
                     .font(.system(size: 13)).foregroundColor(.dvSub).multilineTextAlignment(.center).padding(32)
                 Spacer()
             } else {
@@ -999,11 +1010,17 @@ private struct MeetChatSheet: View {
                     ScrollView {
                         LazyVStack(spacing: 8) {
                             ForEach(session.chat) { m in
-                                VStack(alignment: m.mine ? .trailing : .leading, spacing: 2) {
+                                VStack(alignment: m.mine ? .trailing : .leading, spacing: 4) {
                                     if !m.mine { Text(m.name).font(.system(size: 11)).foregroundColor(.dvSub).padding(.leading, 4) }
-                                    Text(m.text).font(.system(size: 15)).foregroundColor(m.mine ? .white : .dvInk)
-                                        .padding(.horizontal, 12).padding(.vertical, 8)
-                                        .background(m.mine ? meetBlue : fieldBg).clipShape(RoundedRectangle(cornerRadius: 16))
+                                    if let f = m.file {
+                                        MeetFileBubble(m: m, f: f) { if !m.path.isEmpty { looking = URL(fileURLWithPath: m.path) } }
+                                    }
+                                    // the caption under a file (its label alone says nothing the picture doesn't)
+                                    if m.file == nil || m.text != m.file?.label() {
+                                        Text(m.text).font(.system(size: 15)).foregroundColor(m.mine ? .white : .dvInk)
+                                            .padding(.horizontal, 12).padding(.vertical, 8)
+                                            .background(m.mine ? meetBlue : fieldBg).clipShape(RoundedRectangle(cornerRadius: 16))
+                                    }
                                 }
                                 .frame(maxWidth: .infinity, alignment: m.mine ? .trailing : .leading)
                                 .id(m.n)
@@ -1018,9 +1035,24 @@ private struct MeetChatSheet: View {
                 }
             }
             if let why { Text(why).font(.system(size: 12)).foregroundColor(meetRed).padding(.top, 4) }
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                // + : photos, the camera, documents… as in a chat. A keyboard while its panel is open.
+                Button(action: {
+                    if attachOpen {
+                        attachOpen = false
+                        typing = true
+                    } else {
+                        typing = false
+                        attachOpen = true
+                    }
+                }) {
+                    Image(systemName: attachOpen ? "keyboard" : "plus").font(.system(size: 21))
+                        .foregroundColor(attachOpen ? meetBlue : .dvSub).frame(width: 36, height: 40)
+                }
+                .accessibilityLabel(attachOpen ? "Keyboard" : "Attach")
                 TextField("Message everyone", text: $draft, axis: .vertical)
                     .lineLimit(1...4).font(.system(size: 15))
+                    .focused($typing)
                     .padding(.horizontal, 14).padding(.vertical, 10).background(fieldBg).clipShape(RoundedRectangle(cornerRadius: 20))
                     .onChange(of: draft) { _, v in if v.count > MEET_CHAT_MAX { draft = String(v.prefix(MEET_CHAT_MAX)) } }
                     .onSubmit(send)
@@ -1031,15 +1063,173 @@ private struct MeetChatSheet: View {
                 .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 .accessibilityLabel("Send")
             }
-            .padding(.horizontal, 16).padding(.top, 6).padding(.bottom, 12)
+            .padding(.horizontal, 12).padding(.top, 6).padding(.bottom, attachOpen ? 6 : 12)
+            if attachOpen {
+                AttachPanel(pickedItem: $pickedItem, fullSize: $fullSize,
+                            onCamera: { openCamera() },
+                            onDocument: {
+                                attachOpen = false
+                                pickingDoc = true
+                            },
+                            onPickRecent: { url, mime in sendPicked(url, mime: mime, name: url.lastPathComponent) },
+                            onClose: { attachOpen = false })
+            }
         }
         .onAppear { session.chatSeen() }
         .onChange(of: session.chat.count) { _, _ in session.chatSeen() }
+        // typing again puts the panel away
+        .onChange(of: typing) { _, t in if t { attachOpen = false } }
+        .onChange(of: pickedItem) { _, item in
+            guard let item else { return }
+            pickedItem = nil
+            attachOpen = false
+            Task {
+                let isVideo = item.supportedContentTypes.contains { $0.conforms(to: .movie) }
+                if isVideo, let movie = try? await item.loadTransferable(type: PickedMovie.self) {
+                    await MainActor.run { sendPicked(movie.url, mime: fileMime(movie.url), name: movie.url.lastPathComponent) }
+                } else if !isVideo, let data = try? await item.loadTransferable(type: Data.self) {
+                    let raw = FileManager.default.temporaryDirectory.appendingPathComponent("meet-pick-\(UUID().uuidString)")
+                    try? data.write(to: raw)
+                    let jpg = jpegFile(raw)
+                    await MainActor.run { sendPicked(jpg, mime: "image/jpeg", name: "Photo.jpg") }
+                } else {
+                    await MainActor.run { why = "Couldn't read that item" }
+                }
+            }
+        }
+        .fileImporter(isPresented: $pickingDoc, allowedContentTypes: [.item]) { result in
+            guard case .success(let url) = result else { return }
+            // a copy of our own: the picked file is only ours while it's being opened
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            let copy = FileManager.default.temporaryDirectory.appendingPathComponent("meet-doc-\(UUID().uuidString)-\(safeFileName(url.lastPathComponent))")
+            do {
+                try FileManager.default.copyItem(at: url, to: copy)
+                sendPicked(copy, mime: fileMime(url), name: url.lastPathComponent)
+            } catch {
+                why = "That file couldn't be opened"
+            }
+        }
+        // the camera: one app at a time can use it, so the meeting's camera pauses meanwhile
+        .fullScreenCover(isPresented: $shooting, onDismiss: { if camWasOn { session.setCam(true) } }) {
+            MeetCameraShot { img in
+                shooting = false
+                guard let img, let data = img.jpegData(compressionQuality: 0.9) else { return }
+                let f = FileManager.default.temporaryDirectory.appendingPathComponent("meet-shot-\(UUID().uuidString).jpg")
+                if (try? data.write(to: f)) != nil { sendPicked(f, mime: "image/jpeg", name: "Photo.jpg") }
+            }
+            .ignoresSafeArea()
+        }
+        .quickLookPreview($looking)
         .presentationDetents([.fraction(0.72), .large])
     }
 
     private func send() {
         if let w = session.say(draft) { why = w } else { draft = ""; why = nil }
+    }
+
+    /// What's picked goes at once, with what's typed as its caption.
+    private func sendPicked(_ url: URL, mime: String, name: String) {
+        attachOpen = false
+        session.sendFile(url, mime: mime, name: name, caption: draft, fullSize: fullSize)
+        draft = ""
+        why = nil
+    }
+
+    private func openCamera() {
+        attachOpen = false
+        guard UIImagePickerController.isSourceTypeAvailable(.camera) else {
+            why = "There's no camera here to take it with"
+            return
+        }
+        camWasOn = session.cam
+        if camWasOn { session.setCam(false) }
+        shooting = true
+    }
+}
+
+/// A photo, video or file in the meeting chat: its picture (or name), and how far it is.
+private struct MeetFileBubble: View {
+    let m: MeetChat
+    let f: MeetFile
+    let onOpen: () -> Void
+    @State private var pic: UIImage?
+
+    private var ready: Bool { !m.path.isEmpty && m.progress >= 1 && !m.failed }
+    private var percent: String { "\(min(99, max(0, Int(m.progress * 100)))) %" }
+    private var picKey: String { "\(m.path)|\(ready)" }
+
+    var body: some View {
+        Group {
+            if f.isImage || f.isVideo { media } else { document }
+        }
+        .onAppear { load() }
+        .onChange(of: picKey) { _, _ in load() }
+    }
+
+    private var media: some View {
+        let ratio: CGFloat = f.w > 0 && f.h > 0 ? min(1.8, max(0.6, CGFloat(f.w) / CGFloat(f.h))) : 1.33
+        return ZStack {
+            Color(hex: 0x1B222B)
+            if let pic { Image(uiImage: pic).resizable().scaledToFill() }
+            if m.failed {
+                Text(m.mine ? "Didn't send" : "Couldn't get it").font(.system(size: 13)).foregroundColor(.white)
+                    .padding(.horizontal, 10).padding(.vertical, 5).background(Color.black.opacity(0.6)).clipShape(Capsule())
+            } else if !ready {
+                VStack(spacing: 6) {
+                    ProgressView().tint(.white).scaleEffect(1.3)
+                    Text(percent).font(.system(size: 12, weight: .semibold)).foregroundColor(.white)
+                        .padding(.horizontal, 6).padding(.vertical, 2).background(Color.black.opacity(0.4)).clipShape(Capsule())
+                }
+            } else if f.isVideo {
+                Image(systemName: "play.fill").font(.system(size: 22)).foregroundColor(.white)
+                    .frame(width: 46, height: 46).background(Color.black.opacity(0.6)).clipShape(Circle())
+            }
+        }
+        .frame(width: 220, height: 220 / ratio)
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+        .contentShape(Rectangle())
+        .onTapGesture { if ready { onOpen() } }
+    }
+
+    private var document: some View {
+        HStack(spacing: 10) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 10).fill(Color.white)
+                if !ready && !m.failed {
+                    ProgressView().tint(meetBlue)
+                } else {
+                    Image(systemName: "doc.fill").font(.system(size: 20)).foregroundColor(m.failed ? .dvSub : meetBlue)
+                }
+            }
+            .frame(width: 42, height: 42)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(f.name).font(.system(size: 14, weight: .semibold)).foregroundColor(.dvInk).lineLimit(2)
+                Text(m.failed ? (m.mine ? "Didn't send" : "Couldn't get it")
+                     : (ready ? "\(sizeLabel(f.size)) · tap to open" : "\(percent) · \(sizeLabel(f.size))"))
+                    .font(.system(size: 12)).foregroundColor(.dvSub)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: 270, alignment: .leading)
+        .background(m.mine ? chipOn : fieldBg).clipShape(RoundedRectangle(cornerRadius: 14))
+        .contentShape(Rectangle())
+        .onTapGesture { if ready { onOpen() } }
+    }
+
+    /// The photo itself once it's here (or mine); until then the small picture the message carried.
+    private func load() {
+        let path = m.path, isImage = f.isImage, thumb = f.thumb, show = ready || m.mine
+        Task.detached {
+            var img: UIImage?
+            if isImage, show, !path.isEmpty, let full = UIImage(contentsOfFile: path) {
+                img = full.preparingThumbnail(of: CGSize(width: 720, height: 720 * full.size.height / max(full.size.width, 1))) ?? full
+            } else if !thumb.isEmpty, let d = Data(base64Encoded: thumb) {
+                img = UIImage(data: d)
+            }
+            let got = img
+            await MainActor.run { pic = got }
+        }
     }
 }
 

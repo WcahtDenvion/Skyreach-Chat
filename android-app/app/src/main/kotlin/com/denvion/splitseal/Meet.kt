@@ -346,7 +346,19 @@ internal data class MeetPerson(
     val share: String = "",
 )
 
-internal data class MeetChat(val n: Long, val from: String, val name: String, val text: String, val mine: Boolean, val at: Long)
+internal data class MeetChat(
+    val n: Long, val from: String, val name: String, val text: String, val mine: Boolean, val at: Long,
+    /** A photo, video or file (MeetFiles.kt); [text] is then its caption, or what it is. */
+    val file: MeetFile? = null,
+    /** Where the file is on this phone (being sent, or fetched). */
+    val path: String = "",
+    /** How far its sending or fetching is (1 = done). */
+    val progress: Float = 1f,
+    val failed: Boolean = false,
+)
+
+/** The longest chat message the node passes on (meet-node MAX_CHAT, 12,000), with room to spare. */
+private const val MEET_CHAT_WIRE_MAX = 11_900
 
 internal data class MeetReaction(val emoji: String, val at: Long)
 
@@ -460,7 +472,8 @@ internal class MeetSession(
     /** Each connection attempt's number: callbacks from an older connection are ignored. */
     private val generation = AtomicInteger(0)
     private var attempts = 0
-    private var chatN = 0L
+    /** Each chat line's number (lines are added from the meeting's thread and from file threads). */
+    private val chatSeq = java.util.concurrent.atomic.AtomicLong(0)
 
     // media (touched on the worker thread; the WebRTC objects are thread safe for these calls)
     private var factory: PeerConnectionFactory? = null
@@ -1006,8 +1019,21 @@ internal class MeetSession(
                     }
                     return
                 }
+                // A photo, video or file: its pieces come from the relays (MeetFiles.kt).
+                o.optJSONObject("f")?.let { fj ->
+                    val f = MeetFile.fromJson(fj) ?: return
+                    val cap = o.optString("cap").take(MEET_CHAT_MAX).trim()
+                    val n = chatSeq.incrementAndGet()
+                    chat.update {
+                        (it + MeetChat(n, from, nameOf(from), cap.ifBlank { f.label() }, false, System.currentTimeMillis(), file = f, progress = 0f))
+                            .takeLast(200)
+                    }
+                    unread.update { it + 1 }
+                    fetchFile(n, from, f)
+                    return
+                }
                 val words = o.optString("x").take(MEET_CHAT_MAX).takeIf { it.isNotBlank() } ?: return
-                chat.update { (it + MeetChat(++chatN, from, nameOf(from), words, false, System.currentTimeMillis())).takeLast(200) }
+                chat.update { (it + MeetChat(chatSeq.incrementAndGet(), from, nameOf(from), words, false, System.currentTimeMillis())).takeLast(200) }
                 unread.update { it + 1 }
             }
             "please_mute" -> {
@@ -1101,7 +1127,7 @@ internal class MeetSession(
         if (dc?.state() != DataChannel.State.OPEN) return "Not connected yet"
         onWorker {
             if (send(JSONObject().put("t", "chat").put("c", seal(t)))) {
-                chat.update { (it + MeetChat(++chatN, myId, "You", t, true, System.currentTimeMillis())).takeLast(200) }
+                chat.update { (it + MeetChat(chatSeq.incrementAndGet(), myId, "You", t, true, System.currentTimeMillis())).takeLast(200) }
             } else {
                 notice.value = "Your message didn't go: not connected"
             }
@@ -1111,6 +1137,69 @@ internal class MeetSession(
 
     fun chatSeen() {
         unread.value = 0
+    }
+
+    // ── photos, videos and files in the chat (MeetFiles.kt) ──
+
+    /** The key the meeting's files are sealed under (made from the meeting key). */
+    private val fileKey: String by lazy { meetFileKey(key) }
+
+    private fun updateChat(n: Long, change: (MeetChat) -> MeetChat) =
+        chat.update { list -> list.map { if (it.n == n) change(it) else it } }
+
+    /**
+     * Send a photo, video or file to everyone, with [caption] if one was typed. It shows in the
+     * chat at once and fills in as it goes. [dropSource]: a file of mine to delete once copied in
+     * (the camera's capture).
+     */
+    fun sendFile(
+        uri: Uri, caption: String = "", fullSize: Boolean = false,
+        nameHint: String = "", mimeHint: String = "", dropSource: java.io.File? = null,
+    ) {
+        Thread({
+            val prep = prepareMeetFile(app, uri, room, fullSize, nameHint, mimeHint)
+            dropSource?.delete()
+            val out = prep.getOrElse {
+                notice.value = it.message ?: "Couldn't send that"
+                return@Thread
+            }
+            val cap = caption.trim().take(MEET_CHAT_MAX)
+            val local = out.meta(emptyList())
+            val n = chatSeq.incrementAndGet()
+            chat.update {
+                (it + MeetChat(n, myId, "You", cap.ifBlank { local.label() }, true, System.currentTimeMillis(), file = local, path = out.file.path, progress = 0f))
+                    .takeLast(200)
+            }
+            val pieces = sealAndUploadMeetFile(out.file, room, LiveMe.identitySeed, fileKey) { p -> updateChat(n) { it.copy(progress = p * 0.97f) } }
+            if (pieces == null) {
+                updateChat(n) { it.copy(failed = true) }
+                notice.value = "${local.label()} didn't go: couldn't reach the server"
+                return@Thread
+            }
+            val meta = out.meta(pieces)
+            onWorker {
+                // "x" is for older apps, which show only text
+                fun body(m: MeetFile) = sealJson(
+                    JSONObject().put("x", listOf(m.label(), cap.take(200)).filter { it.isNotBlank() }.joinToString(" · "))
+                        .put("cap", cap).put("f", m.toJson()),
+                )
+                var c = body(meta)
+                if (c.length > MEET_CHAT_WIRE_MAX) c = body(meta.copy(thumb = "")) // the node's limit: drop the little picture
+                val ok = c.length <= MEET_CHAT_WIRE_MAX && send(JSONObject().put("t", "chat").put("c", c))
+                updateChat(n) { it.copy(file = meta, progress = 1f, failed = !ok) }
+                if (!ok) notice.value = "${meta.label()} didn't go: not connected"
+            }
+        }, "meet-file-out").start()
+    }
+
+    /** Fetch and open someone's file, showing how far it is. */
+    private fun fetchFile(n: Long, from: String, f: MeetFile) {
+        Thread({
+            val out = java.io.File(meetFileDir(app, room), "in-$n-${f.name}")
+            val ok = fetchMeetFile(f, room, from, fileKey, out) { p -> updateChat(n) { it.copy(progress = p * 0.99f) } }
+            updateChat(n) { if (ok) it.copy(path = out.path, progress = 1f) else it.copy(failed = true) }
+            if (!ok) Log.w(TAG, "a meeting file didn't come (${f.pieces.size} pieces)")
+        }, "meet-file-in").start()
     }
 
     // ── presenting (the host): a photo, a video, a document or the screen, to everyone ──
