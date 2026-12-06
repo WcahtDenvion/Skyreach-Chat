@@ -579,7 +579,9 @@ private struct MeetFullView: View {
                     kind: session.presenting?.kind ?? MeetShareKind(rawValue: presenter.share),
                     track: session.presenting != nil ? session.localShare : session.shares[presenter.id],
                     mine: session.presenting,
-                    onPage: { session.turnPage($0) }, onPlay: { session.playVideo($0) }, onStop: { session.stopPresenting() }
+                    ink: session.inkPage,
+                    onPage: { session.turnPage($0) }, onPlay: { session.playVideo($0) }, onStop: { session.stopPresenting() },
+                    onInk: { session.drawInk($0, $1) }, inkItems: { session.inkItems($0) }
                 )
                 .frame(height: geo.size.height - 6 - rowH)
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -839,17 +841,46 @@ private func shareIcon(_ kind: MeetShareKind?) -> String {
     }
 }
 
-/// What is presented, big, on the top three quarters of the meeting. The presenter's own controls on it.
+/// What is presented, big, on the top three quarters of the meeting. The presenter's own controls on
+/// it; on a photo or a document page, Draw (owner 12-06): the whiteboard's tools over the picture, and
+/// what's drawn goes onto it for everyone (MeetSession.drawInk). As on Android.
 private struct MeetStageView: View {
     let presenter: MeetPerson
     let kind: MeetShareKind?
     let track: RTCVideoTrack?
     let mine: MeetPresenting?
+    let ink: MeetInkPage?
     let onPage: (Int) -> Void
     let onPlay: (Bool) -> Void
     let onStop: () -> Void
+    let onInk: (String, [BoardItem]) -> Void
+    let inkItems: (String) -> [BoardItem]
+    @State private var drawing = false
+    /// The pen as picked stays from page to page.
+    @StateObject private var pen = BoardTools()
+
+    private var canDraw: Bool { ink != nil && (mine?.kind == .doc || mine?.kind == .photo) }
 
     var body: some View {
+        Group {
+            if drawing, canDraw, let ink, let mine {
+                // drawing: the tools on top, the picture with its drawing under them (as everyone sees it), my controls under it
+                VStack(spacing: 4) {
+                    BoardEditor(id: ink.id, items: inkItems(ink.id), ratio: ink.ratio, paper: ink.paper, every: 0.06, tools: pen) { onInk(ink.id, $0) }
+                        .id(ink.id)
+                    controls(mine).padding(.bottom, 6)
+                }
+                .padding(.top, 6)
+                .background(Color.black)
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+            } else {
+                presented
+            }
+        }
+        .onChange(of: mine?.kind) { drawing = false }
+    }
+
+    private var presented: some View {
         ZStack {
             Color.black
             if let track {
@@ -910,6 +941,16 @@ private struct MeetStageView: View {
                         .frame(width: 40, height: 40)
                 }
                 .accessibilityLabel(mine.playing ? "Pause" : "Play")
+            }
+            // draw on it: the pen lit while the tools are up
+            if canDraw {
+                Button(action: { drawing.toggle() }) {
+                    Image(systemName: "pencil.tip").font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(drawing ? .dvInk : .white)
+                        .frame(width: 38, height: 38).background(drawing ? Color.white : Color.clear).clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(drawing ? "Done drawing" : "Draw on it")
             }
             Button(action: onStop) {
                 Text("Stop presenting").font(.system(size: 13, weight: .semibold)).foregroundColor(.white)

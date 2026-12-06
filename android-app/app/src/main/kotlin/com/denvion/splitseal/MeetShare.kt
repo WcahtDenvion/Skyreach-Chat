@@ -16,6 +16,7 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import android.view.Surface
+import androidx.compose.ui.graphics.ImageBitmap
 import android.media.ExifInterface
 import org.webrtc.CapturerObserver
 import org.webrtc.JavaI420Buffer
@@ -71,6 +72,17 @@ internal const val SHARE_PHOTO_SIDE = 1280
 internal const val SHARE_DOC_SIDE = 1600
 /** A still picture is sent this often: enough for someone joining to get it at once. */
 internal const val SHARE_STILL_FPS = 5
+/**
+ * At most this many pictures a second of a still: while the host draws on it (owner 12-06), each
+ * change goes out as a new picture at once, and lines move smoothly at this rate.
+ */
+internal const val SHARE_INK_FPS = 20
+
+/**
+ * The photo or document page I present, to draw on: [id] is "<presentation>-<page>" (each page
+ * keeps its own drawing: MeetSession.inkItems), [paper] the clean picture, [ratio] its width / height.
+ */
+internal data class MeetInkPage(val id: String, val paper: ImageBitmap, val ratio: Float)
 
 /** Width and height rounded down to a multiple of 16 (some hardware encoders want it), at most `side` long. */
 private fun fit(w: Int, h: Int, side: Int): Pair<Int, Int> {
@@ -117,6 +129,12 @@ internal class MeetStillFrames : VideoCapturer {
     private var timer: ScheduledExecutorService? = null
     /** The picture, ready for the encoder. Guarded by `this`. */
     private var frame: JavaI420Buffer? = null
+    /** The last picture's RGBA bytes, kept for the next of the same size (a drawing sends many a second). */
+    private val rgbaLock = Any()
+    private var rgba: ByteBuffer? = null
+    /** When a picture last went (System.nanoTime), and whether this has stopped for good. Guarded by `this`. */
+    private var lastTick = 0L
+    private var gone = false
 
     /** Show this picture from now on (any size: it's scaled to a multiple of 16). */
     fun show(b: Bitmap) {
@@ -125,13 +143,20 @@ internal class MeetStillFrames : VideoCapturer {
         else Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { out ->
             Canvas(out).drawBitmap(b, null, android.graphics.Rect(0, 0, w, h), Paint(Paint.FILTER_BITMAP_FLAG))
         }
-        val rgba = ByteBuffer.allocateDirect(w * h * 4)
-        sized.copyPixelsToBuffer(rgba) // bytes R, G, B, A: what libyuv calls ABGR
-        rgba.rewind()
+        val buf = JavaI420Buffer.allocate(w, h) // new each time: the encoder may still hold the last one
+        synchronized(rgbaLock) {
+            val bytes = rgba?.takeIf { it.capacity() == w * h * 4 } ?: ByteBuffer.allocateDirect(w * h * 4).also { rgba = it }
+            bytes.clear()
+            sized.copyPixelsToBuffer(bytes) // bytes R, G, B, A: what libyuv calls ABGR
+            bytes.rewind()
+            YuvHelper.ABGRToI420(bytes, w * 4, buf.dataY, buf.strideY, buf.dataU, buf.strideU, buf.dataV, buf.strideV, w, h)
+        }
         if (sized !== b) sized.recycle()
-        val buf = JavaI420Buffer.allocate(w, h)
-        YuvHelper.ABGRToI420(rgba, w * 4, buf.dataY, buf.strideY, buf.dataU, buf.strideU, buf.dataV, buf.strideV, w, h)
         synchronized(this) {
+            if (gone) { // a drawing that came after presenting stopped
+                buf.release()
+                return
+            }
             frame?.release()
             frame = buf
         }
@@ -147,7 +172,7 @@ internal class MeetStillFrames : VideoCapturer {
         if (timer != null) return
         observer?.onCapturerStarted(true)
         timer = Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "meet-still") }.also {
-            it.scheduleAtFixedRate({ runCatching { tick() } }, 0, 1000L / SHARE_STILL_FPS, TimeUnit.MILLISECONDS)
+            it.scheduleAtFixedRate({ runCatching { tick(again = true) } }, 0, 1000L / SHARE_STILL_FPS, TimeUnit.MILLISECONDS)
         }
     }
 
@@ -165,16 +190,24 @@ internal class MeetStillFrames : VideoCapturer {
     override fun dispose() {
         runCatching { stopCapture() }
         synchronized(this) {
+            gone = true
             frame?.release()
             frame = null
         }
+        synchronized(rgbaLock) { rgba = null }
     }
 
     override fun isScreencast() = true
 
-    private fun tick() {
+    /** Send the picture. `again`: the timer's repeat, skipped while drawing sends new ones anyway. */
+    private fun tick(again: Boolean = false) {
         val obs = observer ?: return
-        val buf = synchronized(this) { frame?.also { it.retain() } } ?: return
+        val buf = synchronized(this) {
+            val now = System.nanoTime()
+            if (gone || (again && now - lastTick < 150_000_000L)) return
+            lastTick = now
+            frame?.also { it.retain() }
+        } ?: return
         val f = VideoFrame(buf, 0, System.nanoTime()) // takes the reference retained above
         obs.onFrameCaptured(f)
         f.release()

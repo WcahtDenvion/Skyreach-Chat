@@ -51,6 +51,21 @@ let SHARE_STILL_FPS = 5
 /// A presented video's pictures are taken this often.
 let SHARE_VIDEO_FPS = 24
 
+/// A clean picture to present (a photo, a document page) and the size it goes out at.
+struct MeetPicture {
+    let image: UIImage
+    let w: Int
+    let h: Int
+}
+
+/// The photo or document page I present, to draw on: `id` is "<presentation>-<page>" (each page keeps
+/// its own drawing: MeetSession.inkItems), `paper` the clean picture, `ratio` its width / height.
+struct MeetInkPage {
+    let id: String
+    let paper: UIImage
+    let ratio: CGFloat
+}
+
 /// Width and height rounded down to a multiple of 16 (some encoders want it), at most `side` long.
 func meetFit(_ w: CGFloat, _ h: CGFloat, _ side: CGFloat) -> (Int, Int) {
     let s = min(1, side / max(w, h, 1))
@@ -58,8 +73,8 @@ func meetFit(_ w: CGFloat, _ h: CGFloat, _ side: CGFloat) -> (Int, Int) {
 }
 
 /// A picture as a pixel buffer the encoder takes: `w` x `h`, the image drawn whole and centred
-/// (the right way up: UIImage keeps its orientation) on `background`.
-func meetPixelBuffer(_ image: UIImage, _ w: Int, _ h: Int, background: UIColor = .black) -> CVPixelBuffer? {
+/// (the right way up: UIImage keeps its orientation) on `background`, and what the host drew on it over it.
+func meetPixelBuffer(_ image: UIImage, _ w: Int, _ h: Int, background: UIColor = .black, ink: [BoardItem] = []) -> CVPixelBuffer? {
     var pb: CVPixelBuffer?
     let attrs = [kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()] as CFDictionary
     guard CVPixelBufferCreate(kCFAllocatorDefault, w, h, kCVPixelFormatType_32BGRA, attrs, &pb) == kCVReturnSuccess,
@@ -81,14 +96,15 @@ func meetPixelBuffer(_ image: UIImage, _ w: Int, _ h: Int, background: UIColor =
     let s = min(CGFloat(w) / max(image.size.width, 1), CGFloat(h) / max(image.size.height, 1))
     let dw = image.size.width * s, dh = image.size.height * s
     image.draw(in: CGRect(x: (CGFloat(w) - dw) / 2, y: (CGFloat(h) - dh) / 2, width: dw, height: dh))
+    if !ink.isEmpty { drawBoardUIKit(CGSize(width: w, height: h), ink) }
     return pb
 }
 
 /// A picked photo, ready to present: the right way up, at most SHARE_PHOTO_SIDE on its long side.
-func meetPhotoPicture(_ data: Data) -> CVPixelBuffer? {
+func meetPhotoPicture(_ data: Data) -> MeetPicture? {
     guard let img = UIImage(data: data) else { return nil }
     let (w, h) = meetFit(img.size.width * img.scale, img.size.height * img.scale, SHARE_PHOTO_SIDE)
-    return meetPixelBuffer(img, w, h)
+    return MeetPicture(image: img, w: w, h: h)
 }
 
 /// Sends one still picture (a photo, a document page) over and over, a few times a second. `show`
@@ -100,6 +116,9 @@ final class MeetStillFrames: @unchecked Sendable {
     // Only `q` touches these.
     private var timer: DispatchSourceTimer?
     private var picture: RTCCVPixelBuffer?
+    /// When a picture last went (uptime ns), and whether this has stopped for good.
+    private var lastTick: UInt64 = 0
+    private var gone = false
 
     init(source: RTCVideoSource) {
         self.source = source
@@ -109,6 +128,7 @@ final class MeetStillFrames: @unchecked Sendable {
     /// Show this picture from now on (at once, not up to 200 ms later).
     func show(_ pb: CVPixelBuffer) {
         q.async { [self] in
+            if gone { return } // a drawing that came after presenting stopped
             picture = RTCCVPixelBuffer(pixelBuffer: pb)
             tick()
         }
@@ -119,7 +139,7 @@ final class MeetStillFrames: @unchecked Sendable {
             if timer != nil { return }
             let t = DispatchSource.makeTimerSource(queue: q)
             t.schedule(deadline: .now(), repeating: .milliseconds(1000 / SHARE_STILL_FPS))
-            t.setEventHandler { [weak self] in self?.tick() }
+            t.setEventHandler { [weak self] in self?.tick(again: true) }
             t.resume()
             timer = t
         }
@@ -129,12 +149,17 @@ final class MeetStillFrames: @unchecked Sendable {
         q.sync {
             timer?.cancel()
             timer = nil
+            gone = true
         }
     }
 
-    private func tick() {
-        guard let p = picture else { return }
-        let ts = Int64(DispatchTime.now().uptimeNanoseconds)
+    /// Send the picture. `again`: the timer's repeat, skipped while drawing sends new ones anyway.
+    private func tick(again: Bool = false) {
+        guard !gone, let p = picture else { return }
+        let now = DispatchTime.now().uptimeNanoseconds
+        if again && now &- lastTick < 150_000_000 { return }
+        lastTick = now
+        let ts = Int64(now)
         source.capturer(capturer, didCapture: RTCVideoFrame(buffer: p, rotation: ._0, timeStampNs: ts))
     }
 }
@@ -150,15 +175,14 @@ final class MeetDoc {
         pages = d.pageCount
     }
 
-    /// Page `i` (from 0) on white, at most SHARE_DOC_SIDE on its long side.
-    func render(_ i: Int) -> CVPixelBuffer? {
-        guard let page = pdf.page(at: i) else { return nil }
-        var size = page.bounds(for: .mediaBox).size
-        if page.rotation % 180 != 0 { size = CGSize(width: size.height, height: size.width) }
+    /// Page `i` (from 0), at most SHARE_DOC_SIDE on its long side (it goes out on white).
+    func page(_ i: Int) -> MeetPicture? {
+        guard let pg = pdf.page(at: i) else { return nil }
+        var size = pg.bounds(for: .mediaBox).size
+        if pg.rotation % 180 != 0 { size = CGSize(width: size.height, height: size.width) }
         // points are small: draw it big, then fit
         let (w, h) = meetFit(size.width * 4, size.height * 4, SHARE_DOC_SIDE)
-        let img = page.thumbnail(of: CGSize(width: w, height: h), for: .mediaBox)
-        return meetPixelBuffer(img, w, h, background: .white)
+        return MeetPicture(image: pg.thumbnail(of: CGSize(width: w, height: h), for: .mediaBox), w: w, h: h)
     }
 }
 

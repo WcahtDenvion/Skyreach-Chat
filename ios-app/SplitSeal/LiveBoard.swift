@@ -299,12 +299,61 @@ func mergeFast(_ items: [BoardItem], _ fast: [BoardItem]) -> [BoardItem] {
     return out
 }
 
-/// The board's size inside a space: 3:4, as big as fits.
-private func boardFit(_ size: CGSize) -> CGSize {
-    guard size.width > 0, size.height > 0 else { return .zero }
-    return size.width / size.height > BOARD_RATIO
-        ? CGSize(width: size.height * BOARD_RATIO, height: size.height)
-        : CGSize(width: size.width, height: size.width / BOARD_RATIO)
+/// The pen: its ink, highlighter, thick. An editor keeps its own unless given one that should outlive
+/// it: a meeting's document gets a fresh editor for each page, and the pen stays as picked.
+final class BoardTools: ObservableObject {
+    @Published var ink = 0
+    @Published var marker = false
+    @Published var wide = false
+}
+
+/// The board's size inside a space: 3:4 (or `ratio`, width / height: a slide's), as big as fits.
+private func boardFit(_ size: CGSize, _ ratio: CGFloat = BOARD_RATIO) -> CGSize {
+    guard size.width > 0, size.height > 0, ratio > 0 else { return .zero }
+    return size.width / size.height > ratio
+        ? CGSize(width: size.height * ratio, height: size.height)
+        : CGSize(width: size.width, height: size.width / ratio)
+}
+
+/// The inks as UIKit colours, for drawing onto a picture away from the screen.
+private let boardUIInks: [UIColor] = [0x111827, 0x2E7CF6, 0xE0403A, 0x16A34A, 0xF5B400].map { (v: Int) in
+    UIColor(red: CGFloat((v >> 16) & 0xFF) / 255, green: CGFloat((v >> 8) & 0xFF) / 255, blue: CGFloat(v & 0xFF) / 255, alpha: 1)
+}
+
+/// The board's lines and text drawn with UIKit into the current context (pushed, counting from the
+/// top), `size` big and sized by it as on screen: a meeting's slide or photo the host draws on goes
+/// out to everyone like this (MeetSession.drawInk). Any thread.
+func drawBoardUIKit(_ size: CGSize, _ items: [BoardItem]) {
+    for item in items {
+        guard case .stroke(let s) = item, !s.points.isEmpty else { continue }
+        let color = s.marker ? boardUIInks[MARKER_INK].withAlphaComponent(0.4) : boardUIInks[min(max(s.ink, 0), boardUIInks.count - 1)]
+        let width = size.width * (s.marker ? 0.04 : (s.wide ? 0.016 : 0.0065))
+        let first = CGPoint(x: s.points[0].x * size.width, y: s.points[0].y * size.height)
+        color.set()
+        if s.points.count == 1 {
+            UIBezierPath(ovalIn: CGRect(x: first.x - width / 2, y: first.y - width / 2, width: width, height: width)).fill()
+            continue
+        }
+        let path = UIBezierPath()
+        path.move(to: first)
+        for p in s.points.dropFirst() { path.addLine(to: CGPoint(x: p.x * size.width, y: p.y * size.height)) }
+        path.lineWidth = width
+        path.lineCapStyle = .round
+        path.lineJoinStyle = .round
+        path.stroke()
+    }
+    for item in items {
+        guard case .label(let l) = item, !l.text.isEmpty else { continue }
+        let origin = CGPoint(x: l.at.x * size.width, y: l.at.y * size.height)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.systemFont(ofSize: labelSize(l.big, size.width), weight: .semibold),
+            .foregroundColor: boardUIInks[min(max(l.ink, 0), boardUIInks.count - 1)],
+        ]
+        (l.text as NSString).draw(
+            with: CGRect(x: origin.x, y: origin.y, width: max(1, size.width - origin.x), height: max(1, size.height - origin.y)),
+            options: [.usesLineFragmentOrigin], attributes: attrs, context: nil
+        )
+    }
 }
 
 /// The size text is on the board, for a board this wide.
@@ -352,16 +401,33 @@ struct BoardView: View {
 /// type right there. Everything goes to viewers two ways: on the quick path (`onFast`, about a tenth
 /// of a second apart) and in the live itself (`onChange`, a few times a second; what a viewer who
 /// joins later sees). Undo (the last line or text) and clear.
+///
+/// In a meeting the host draws on what they present with it (MeetViews.swift): the board is then the
+/// slide's or photo's shape (`ratio`, width / height) with the picture under the ink (`paper`), and
+/// `onChange` comes every `every` seconds while drawing (a meeting's picture is live, not seconds behind).
 struct BoardEditor: View {
+    let ratio: CGFloat
+    let paper: UIImage?
+    let every: TimeInterval
     let onFast: (String) -> Void
     let onChange: ([BoardItem]) -> Void
     /// The board as I draw it, kept here: a quick next line builds on the last one even before the
     /// live has handed it back (it would otherwise start from the board as it was, and lose a line).
     @State private var items: [BoardItem]
     @State private var boardId: String
-    @State private var ink = 0
-    @State private var marker = false
-    @State private var wide = false
+    @StateObject private var tools: BoardTools
+    private var ink: Int {
+        get { tools.ink }
+        nonmutating set { tools.ink = newValue }
+    }
+    private var marker: Bool {
+        get { tools.marker }
+        nonmutating set { tools.marker = newValue }
+    }
+    private var wide: Bool {
+        get { tools.wide }
+        nonmutating set { tools.wide = newValue }
+    }
     /// The line being drawn, its number, and the board as it was when it started.
     @State private var current: [CGPoint] = []
     @State private var strokeK = 0
@@ -378,7 +444,14 @@ struct BoardEditor: View {
     @State private var typing: BoardLabel?
     @FocusState private var typingFocus: Bool
 
-    init(id: String, items: [BoardItem], onFast: @escaping (String) -> Void = { _ in }, onChange: @escaping ([BoardItem]) -> Void) {
+    init(
+        id: String, items: [BoardItem], ratio: CGFloat? = nil, paper: UIImage? = nil, every: TimeInterval = 0.25,
+        tools: BoardTools? = nil, onFast: @escaping (String) -> Void = { _ in }, onChange: @escaping ([BoardItem]) -> Void
+    ) {
+        _tools = StateObject(wrappedValue: tools ?? BoardTools())
+        self.ratio = ratio ?? BOARD_RATIO
+        self.paper = paper
+        self.every = every
         self.onFast = onFast
         self.onChange = onChange
         _items = State(initialValue: items)
@@ -424,7 +497,7 @@ struct BoardEditor: View {
         now.text = String(t.prefix(LABEL_MAX_CHARS))
         typing = now
         if let note = fastLabelNote(boardId, now) { onFast(note) } // every letter, on the quick path
-        if Date().timeIntervalSince(lastSent) > 0.25 {
+        if Date().timeIntervalSince(lastSent) > every {
             lastSent = Date()
             onChange(items + [.label(now)])
         }
@@ -489,11 +562,12 @@ struct BoardEditor: View {
                 .padding(.horizontal, 12)
             }
             GeometryReader { geo in
-                let fit = boardFit(geo.size)
+                let fit = boardFit(geo.size, ratio)
                 ZStack(alignment: .topLeading) {
                     Canvas { ctx, size in drawBoard(&ctx, size, shown) }
                         .frame(width: fit.width, height: fit.height)
-                        .background(Color.white).clipShape(RoundedRectangle(cornerRadius: 12))
+                        .background(paperLayer) // a meeting's slide or photo, under the ink
+                        .background(Color.white).clipShape(RoundedRectangle(cornerRadius: paper == nil ? 12 : 4))
                         .contentShape(Rectangle())
                         .gesture(
                             DragGesture(minimumDistance: 0)
@@ -517,7 +591,7 @@ struct BoardEditor: View {
                                         lastFast = Date()
                                         flushFast(drawingStroke) // the quick path
                                     }
-                                    if Date().timeIntervalSince(lastSent) > 0.25 {
+                                    if Date().timeIntervalSince(lastSent) > every {
                                         lastSent = Date()
                                         onChange(b + [.stroke(drawingStroke)]) // the live itself
                                     }
@@ -559,6 +633,10 @@ struct BoardEditor: View {
                 .frame(width: geo.size.width, height: geo.size.height)
             }
         }
+    }
+
+    @ViewBuilder private var paperLayer: some View {
+        if let paper { Image(uiImage: paper).resizable() }
     }
 
     private func tool(_ icon: String, _ label: String, on: Bool = false, enabled: Bool = true, _ action: @escaping () -> Void) -> some View {

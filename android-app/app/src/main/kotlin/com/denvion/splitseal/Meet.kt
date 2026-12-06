@@ -2,6 +2,7 @@ package com.denvion.splitseal
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.media.AudioManager
 import android.media.projection.MediaProjection
 import android.net.Uri
@@ -9,6 +10,11 @@ import android.os.Build
 import android.os.SystemClock
 import android.util.Base64
 import android.util.Log
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.text.TextMeasurer
+import androidx.compose.ui.text.font.createFontFamilyResolver
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.LayoutDirection
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import org.json.JSONObject
@@ -460,6 +466,8 @@ internal class MeetSession(
     val localShare = MutableStateFlow<VideoTrack?>(null)
     /** id -> what they present, while the node forwards it (the roster says when it's on). */
     val shares = MutableStateFlow<Map<String, VideoTrack>>(emptyMap())
+    /** The photo or document page I present, to draw on (the host's Draw), or null. */
+    val inkPage = MutableStateFlow<MeetInkPage?>(null)
     /** Friends invited to this meeting from this phone (they get the end notice when I end it). */
     private val invited: MutableSet<LiveFriend> = ConcurrentHashMap.newKeySet()
 
@@ -492,6 +500,19 @@ internal class MeetSession(
     private var shareTextures: SurfaceTextureHelper? = null
     private var stills: MeetStillFrames? = null
     private var doc: MeetDoc? = null
+    // Drawing on what I present (owner 12-06): the clean picture and what's drawn on each page, all
+    // under inkLock; the picture with the drawing on it is made on its own thread, the latest only.
+    private val inkLock = Any()
+    private var inkStills: MeetStillFrames? = null
+    private var inkClean: Bitmap? = null
+    private var inkId = ""
+    private var inkSerial = 0
+    private val inkPages = HashMap<String, List<BoardItem>>()
+    private var inkQueued = false
+    private val inkWorker = Executors.newSingleThreadExecutor { r -> Thread(r, "meet-ink") }
+    /** Text on the drawing, measured at one pixel a point, and the picture it's drawn on (the ink thread's own). */
+    private var inkText: TextMeasurer? = null
+    private var inkOut: Bitmap? = null
     /** Android's screen-share permission, from the screen until the meeting's service takes it. */
     @Volatile private var screenGrant: Intent? = null
     @Volatile private var pc: PeerConnection? = null
@@ -1214,9 +1235,9 @@ internal class MeetSession(
         }
         val st = MeetStillFrames()
         st.show(b)
-        b.recycle()
-        if (startShare(st, null, SHARE_STILL_FPS)) {
+        if (startShare(st, null, SHARE_INK_FPS)) {
             stills = st
+            inkOn(st, b, 0) // kept: the host may draw on it
             setPresenting(MeetPresenting(MeetShareKind.PHOTO, pickedName(app, uri)))
         }
     }
@@ -1241,10 +1262,10 @@ internal class MeetSession(
             return@onWorker
         }
         st.show(first)
-        first.recycle()
-        if (startShare(st, null, SHARE_STILL_FPS)) {
+        if (startShare(st, null, SHARE_INK_FPS)) {
             stills = st
             doc = d
+            inkOn(st, first, 0)
             setPresenting(MeetPresenting(MeetShareKind.DOC, pickedName(app, uri), page = 0, pages = d.pages))
         } else {
             d.close()
@@ -1259,9 +1280,84 @@ internal class MeetSession(
         val to = (now.page + by).coerceIn(0, d.pages - 1)
         if (to == now.page) return@onWorker
         val b = runCatching { d.render(to) }.getOrNull() ?: return@onWorker
-        st.show(b)
-        b.recycle()
+        inkOn(st, b, to) // with what was drawn on that page before
         presenting.value = now.copy(page = to)
+    }
+
+    // ── drawing on what I present (the host's Draw, owner 12-06) ──
+    //
+    // The host draws on a photo or a document page with the whiteboard's tools (LiveBoard.kt). The
+    // drawing goes onto the picture itself, so everyone gets it in the presented video, live, as it
+    // is drawn: nothing new on the wire, the node or other phones (older apps see it too). Each page
+    // keeps its own drawing while the document is up; stopping presenting drops them all.
+
+    /** Worker: present this clean picture (page [page]), with what was drawn on it. */
+    private fun inkOn(st: MeetStillFrames, b: Bitmap, page: Int) {
+        val p = synchronized(inkLock) {
+            inkStills = st
+            inkClean = b
+            inkId = "$inkSerial-$page"
+            MeetInkPage(inkId, b.asImageBitmap(), b.width.toFloat() / b.height)
+        }
+        inkPage.value = p
+        paintInk()
+    }
+
+    /** The host drew on page [id] (from the editor): everyone sees it a moment later. */
+    fun drawInk(id: String, items: List<BoardItem>) {
+        synchronized(inkLock) {
+            if (id != inkId || inkStills == null) return
+            inkPages[id] = items
+        }
+        paintInk()
+    }
+
+    /** What's drawn on page [id] so far (for the editor, when it opens). */
+    fun inkItems(id: String): List<BoardItem> = synchronized(inkLock) { inkPages[id].orEmpty() }
+
+    /** Make the picture with the drawing on it and send it; the newest drawing only, one at a time. */
+    private fun paintInk() {
+        synchronized(inkLock) {
+            if (inkQueued) return
+            inkQueued = true
+        }
+        runCatching {
+            inkWorker.execute {
+                val (st, clean, items) = synchronized(inkLock) {
+                    inkQueued = false
+                    Triple(inkStills, inkClean, inkPages[inkId].orEmpty())
+                }
+                if (st == null || clean == null) return@execute
+                if (items.isEmpty()) {
+                    st.show(clean)
+                    return@execute
+                }
+                try {
+                    // one picture, drawn over again each time (show() copies it out before returning)
+                    val out = inkOut?.takeIf { it.width == clean.width && it.height == clean.height }
+                        ?: Bitmap.createBitmap(clean.width, clean.height, Bitmap.Config.ARGB_8888).also { inkOut = it }
+                    out.eraseColor(android.graphics.Color.BLACK)
+                    android.graphics.Canvas(out).drawBitmap(clean, 0f, 0f, null)
+                    val tm = inkText ?: TextMeasurer(createFontFamilyResolver(app), Density(1f), LayoutDirection.Ltr).also { inkText = it }
+                    drawBoardOnto(out, items, tm)
+                    st.show(out)
+                } catch (e: Exception) {
+                    Log.w(TAG, "drawing not sent: ${e.message}")
+                }
+            }
+        }
+    }
+
+    private fun inkOff() {
+        synchronized(inkLock) {
+            inkStills = null
+            inkClean = null // not recycled: the screen may still be drawing it
+            inkId = ""
+            inkSerial += 1
+            inkPages.clear()
+        }
+        inkPage.value = null
+        runCatching { inkWorker.execute { inkOut = null } } // its picture goes too
     }
 
     /** Present a video from the phone (it plays here; its pictures go to everyone). */
@@ -1365,6 +1461,7 @@ internal class MeetSession(
         stills = null
         doc?.close()
         doc = null
+        inkOff()
     }
 
     private fun setPresenting(p: MeetPresenting?) {
@@ -1470,6 +1567,7 @@ internal class MeetSession(
             @Suppress("DEPRECATION")
             am.isSpeakerphoneOn = speakerBefore
         }
+        inkWorker.shutdown()
         worker.shutdown()
     }
 

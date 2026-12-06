@@ -58,6 +58,7 @@ import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Draw
 import androidx.compose.material.icons.filled.EmojiEmotions
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.KeyboardArrowDown
@@ -112,6 +113,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -402,6 +404,7 @@ private fun MeetFull(session: MeetSession, status: MeetStatus, onMinimize: () ->
     val presenting by session.presenting.collectAsState()
     val localShare by session.localShare.collectAsState()
     val shares by session.shares.collectAsState()
+    val inkPage by session.inkPage.collectAsState()
     val chat by session.chat.collectAsState()
     var now by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
     LaunchedEffect(Unit) {
@@ -527,8 +530,9 @@ private fun MeetFull(session: MeetSession, status: MeetStatus, onMinimize: () ->
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 MeetStage(
-                    presenter, stageKind, stageTrack, presenting,
+                    presenter, stageKind, stageTrack, presenting, inkPage,
                     onPage = { session.turnPage(it) }, onPlay = { session.playVideo(it) }, onStop = { session.stopPresenting() },
+                    onInk = { id, items -> session.drawInk(id, items) }, inkItems = { session.inkItems(it) },
                     modifier = Modifier.weight(STAGE_SHARE).fillMaxWidth(),
                 )
                 LazyRow(Modifier.weight(1f - STAGE_SHARE).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -893,19 +897,77 @@ private fun shareIcon(kind: MeetShareKind?): ImageVector = when (kind) {
     MeetShareKind.SCREEN, null -> Icons.AutoMirrored.Filled.ScreenShare
 }
 
-/** What is presented, big, on the top three quarters of the meeting. The presenter's own controls on it. */
+/**
+ * What is presented, big, on the top three quarters of the meeting. The presenter's own controls on
+ * it; on a photo or a document page, Draw (owner 12-06): the whiteboard's tools over the picture, and
+ * what's drawn goes onto it for everyone ([MeetSession.drawInk]).
+ */
 @Composable
 private fun MeetStage(
     presenter: MeetPerson,
     kind: MeetShareKind?,
     track: VideoTrack?,
     mine: MeetPresenting?,
+    ink: MeetInkPage?,
     onPage: (Int) -> Unit,
     onPlay: (Boolean) -> Unit,
     onStop: () -> Unit,
+    onInk: (String, List<BoardItem>) -> Unit,
+    inkItems: (String) -> List<BoardItem>,
     modifier: Modifier,
 ) {
-    Box(modifier.clip(RoundedCornerShape(14.dp)).background(Color.Black)) {
+    val canDraw = ink != null && (mine?.kind == MeetShareKind.DOC || mine?.kind == MeetShareKind.PHOTO)
+    var drawing by remember(mine?.kind) { mutableStateOf(false) }
+    // the pen as picked stays from page to page
+    val pen = remember { BoardTools() }
+
+    @Composable
+    fun controls(mine: MeetPresenting, modifier: Modifier) {
+        Row(
+            modifier.clip(RoundedCornerShape(24.dp)).background(Color(0xE61E242C)).padding(horizontal = 6.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (mine.kind == MeetShareKind.DOC) {
+                IconButton(onClick = { onPage(-1) }, enabled = mine.page > 0) {
+                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, "Page before", tint = if (mine.page > 0) Color.White else MeetSub)
+                }
+                Text("${mine.page + 1} / ${mine.pages}", color = Color.White, fontSize = 13.sp, fontFamily = FontFamily.Monospace)
+                IconButton(onClick = { onPage(1) }, enabled = mine.page < mine.pages - 1) {
+                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, "Next page", tint = if (mine.page < mine.pages - 1) Color.White else MeetSub)
+                }
+            }
+            if (mine.kind == MeetShareKind.VIDEO) IconButton(onClick = { onPlay(!mine.playing) }) {
+                Icon(if (mine.playing) Icons.Filled.Pause else Icons.Filled.PlayArrow, if (mine.playing) "Pause" else "Play", tint = Color.White)
+            }
+            // draw on it: the pen lit while the tools are up
+            if (canDraw) Box(
+                Modifier.padding(horizontal = 2.dp).size(38.dp).clip(CircleShape)
+                    .background(if (drawing) Color.White else Color.Transparent).clickable { drawing = !drawing },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(Icons.Filled.Draw, if (drawing) "Done drawing" else "Draw on it", tint = if (drawing) LiveInk else Color.White, modifier = Modifier.size(21.dp))
+            }
+            Text(
+                "Stop presenting", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(start = 4.dp).clip(RoundedCornerShape(18.dp)).background(LiveRed)
+                    .clickable(onClick = onStop).padding(horizontal = 14.dp, vertical = 8.dp),
+            )
+        }
+    }
+
+    if (canDraw && drawing && ink != null && mine != null) {
+        // drawing: the tools on top, the picture with its drawing under them (as everyone sees it), my controls under it
+        Column(modifier.clip(RoundedCornerShape(14.dp)).background(Color.Black), horizontalAlignment = Alignment.CenterHorizontally) {
+            // a fresh editor for each page (as iOS's .id): nothing of one page's drawing or typing lingers on the next
+            key(ink.id) {
+                BoardEditor(
+                    LiveExtra.Board(ink.id, inkItems(ink.id)), Modifier.weight(1f).fillMaxWidth().padding(bottom = 4.dp),
+                    ratio = ink.ratio, paper = ink.paper, every = 60L, tools = pen,
+                ) { onInk(ink.id, it.items) }
+            }
+            controls(mine, Modifier.padding(bottom = 8.dp))
+        }
+    } else Box(modifier.clip(RoundedCornerShape(14.dp)).background(Color.Black)) {
         when {
             // my own screen inside my own screen would only repeat itself: say so instead
             mine?.kind == MeetShareKind.SCREEN -> Column(
@@ -940,29 +1002,7 @@ private fun MeetStage(
                 color = Color.White, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
         }
-        if (mine != null) Row(
-            Modifier.align(Alignment.BottomCenter).padding(10.dp).clip(RoundedCornerShape(24.dp))
-                .background(Color(0xE61E242C)).padding(horizontal = 6.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (mine.kind == MeetShareKind.DOC) {
-                IconButton(onClick = { onPage(-1) }, enabled = mine.page > 0) {
-                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, "Page before", tint = if (mine.page > 0) Color.White else MeetSub)
-                }
-                Text("${mine.page + 1} / ${mine.pages}", color = Color.White, fontSize = 13.sp, fontFamily = FontFamily.Monospace)
-                IconButton(onClick = { onPage(1) }, enabled = mine.page < mine.pages - 1) {
-                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, "Next page", tint = if (mine.page < mine.pages - 1) Color.White else MeetSub)
-                }
-            }
-            if (mine.kind == MeetShareKind.VIDEO) IconButton(onClick = { onPlay(!mine.playing) }) {
-                Icon(if (mine.playing) Icons.Filled.Pause else Icons.Filled.PlayArrow, if (mine.playing) "Pause" else "Play", tint = Color.White)
-            }
-            Text(
-                "Stop presenting", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.padding(start = 4.dp).clip(RoundedCornerShape(18.dp)).background(LiveRed)
-                    .clickable(onClick = onStop).padding(horizontal = 14.dp, vertical = 8.dp),
-            )
-        }
+        if (mine != null) controls(mine, Modifier.align(Alignment.BottomCenter).padding(10.dp))
     }
 }
 

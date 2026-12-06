@@ -58,6 +58,11 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.CanvasDrawScope
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -72,7 +77,10 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.json.JSONArray
@@ -325,8 +333,30 @@ internal fun mergeFast(board: LiveExtra.Board, fast: List<BoardItem>): LiveExtra
     return board.copy(items = out)
 }
 
-/** The board's size inside a space: 3:4, as big as fits. */
-private fun boardFit(w: Dp, h: Dp): Pair<Dp, Dp> = if (w / h > BOARD_RATIO) (h * BOARD_RATIO) to h else w to (w / BOARD_RATIO)
+/**
+ * The pen: its ink, highlighter, thick. An editor keeps its own unless given one that should outlive
+ * it: a meeting's document gets a fresh editor for each page, and the pen stays as picked.
+ */
+internal class BoardTools {
+    var ink by mutableIntStateOf(0)
+    var marker by mutableStateOf(false)
+    var wide by mutableStateOf(false)
+}
+
+/** The board's size inside a space: 3:4 (or `ratio`, width / height: a slide's), as big as fits. */
+private fun boardFit(w: Dp, h: Dp, ratio: Float = BOARD_RATIO): Pair<Dp, Dp> = if (w / h > ratio) (h * ratio) to h else w to (w / ratio)
+
+/**
+ * The board's lines and text drawn onto a picture, sized by the picture as on screen: a meeting's
+ * slide or photo the host draws on goes out to everyone like this (MeetSession.drawInk).
+ * [b] must be mutable; [tm] measures at one pixel a point (`Density(1f)`).
+ */
+internal fun drawBoardOnto(b: android.graphics.Bitmap, items: List<BoardItem>, tm: TextMeasurer) {
+    val canvas = androidx.compose.ui.graphics.Canvas(b.asImageBitmap())
+    CanvasDrawScope().draw(Density(1f), LayoutDirection.Ltr, canvas, Size(b.width.toFloat(), b.height.toFloat())) {
+        drawBoard(items, tm)
+    }
+}
 
 /** The size text is on the board, in pixels, for a board this wide. */
 private fun labelPx(big: Boolean, boardWidthPx: Float) = boardWidthPx * (if (big) 0.075f else 0.05f)
@@ -383,17 +413,26 @@ internal fun BoardView(board: LiveExtra.Board, modifier: Modifier) {
  * and type right there. Everything goes to viewers two ways: on the quick path ([onFast], about
  * a tenth of a second apart) and in the live itself ([onChange], a few times a second; what a
  * viewer who joins later sees). Undo (the last line or text) and clear.
+ *
+ * In a meeting the host draws on what they present with it (MeetScreens.kt): the board is then
+ * the slide's or photo's shape ([ratio], width / height) with the picture under the ink ([paper]),
+ * and [onChange] comes every [every] ms while drawing (a meeting's picture is live, not seconds behind).
  */
 @Composable
 internal fun BoardEditor(
     board: LiveExtra.Board,
     modifier: Modifier,
+    ratio: Float = BOARD_RATIO,
+    paper: ImageBitmap? = null,
+    every: Long = 250L,
+    tools: BoardTools? = null,
     onFast: (String) -> Unit = {},
     onChange: (LiveExtra.Board) -> Unit,
 ) {
-    var ink by remember { mutableIntStateOf(0) }
-    var marker by remember { mutableStateOf(false) }
-    var wide by remember { mutableStateOf(false) }
+    val pen = tools ?: remember { BoardTools() }
+    var ink by pen::ink
+    var marker by pen::marker
+    var wide by pen::wide
     // the line being drawn, its number, and the board as it was when it started
     var current by remember { mutableStateOf<List<Offset>>(emptyList()) }
     var strokeK by remember { mutableIntStateOf(0) }
@@ -444,7 +483,7 @@ internal fun BoardEditor(
         typing = now
         fastLabelNote(mine.id, now)?.let { fast(it) } // every letter, on the quick path
         val clock = System.currentTimeMillis()
-        if (clock - lastSent > 250) {
+        if (clock - lastSent > every) {
             lastSent = clock
             send(mine.copy(items = mine.items + now))
         }
@@ -519,10 +558,10 @@ internal fun BoardEditor(
             }
         }
         BoxWithConstraints(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-            val (w, h) = boardFit(maxWidth, maxHeight)
+            val (w, h) = boardFit(maxWidth, maxHeight, ratio)
             Box(Modifier.size(w, h)) {
                 Canvas(
-                    Modifier.fillMaxSize().clip(RoundedCornerShape(12.dp)).background(Color.White)
+                    Modifier.fillMaxSize().clip(RoundedCornerShape(if (paper != null) 4.dp else 12.dp)).background(Color.White)
                         .pointerInput(ink, marker, wide, texting, typing != null) {
                             fun norm(p: Offset) = Offset((p.x / size.width).coerceIn(0f, 1f), (p.y / size.height).coerceIn(0f, 1f))
                             if (texting || typing != null) {
@@ -572,7 +611,7 @@ internal fun BoardEditor(
                                             lastFast = now
                                             flushFast(stroke()) // the quick path
                                         }
-                                        if (now - lastSent > 250) {
+                                        if (now - lastSent > every) {
                                             lastSent = now
                                             send(b.copy(items = b.items + stroke())) // the live itself
                                         }
@@ -583,6 +622,10 @@ internal fun BoardEditor(
                             )
                         },
                 ) {
+                    // a meeting's slide or photo, under the ink
+                    paper?.let { p ->
+                        drawImage(p, dstSize = IntSize(size.width.roundToInt(), size.height.roundToInt()), filterQuality = FilterQuality.Medium)
+                    }
                     val b = base
                     drawBoard(if (b != null) b.items + stroke() else mine.items, tm)
                 }

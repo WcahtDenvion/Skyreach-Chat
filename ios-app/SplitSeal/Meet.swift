@@ -3,6 +3,7 @@ import CoreMedia
 import CryptoKit
 import Foundation
 import Security
+import UIKit
 import WebRTC
 
 // ───────────────────────────── Denvion Meet ──────────────────────────────────────
@@ -479,6 +480,8 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
     @Published private(set) var localShare: RTCVideoTrack?
     /// id -> what they present, while the node forwards it (the roster says when it's on).
     @Published private(set) var shares: [String: RTCVideoTrack] = [:]
+    /// The photo or document page I present, to draw on (the host's Draw), or nil.
+    @Published private(set) var inkPage: MeetInkPage?
 
     private let q = DispatchQueue(label: "meet", qos: .userInitiated)
     private let lock = NSLock()
@@ -521,6 +524,16 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
     private var shareVideo: MeetVideoFile?
     private var doc: MeetDoc?
     private var presentingNow: MeetPresenting?
+    // Drawing on what I present (owner 12-06): the clean picture and what's drawn on each page, all
+    // under `lock`; the picture with the drawing on it is made on `inkQ`, the latest only.
+    private let inkQ = DispatchQueue(label: "meet-ink", qos: .userInitiated)
+    private var inkStills: MeetStillFrames?
+    private var inkClean: MeetPicture?
+    private var inkBackground: UIColor = .black
+    private var inkId = ""
+    private var inkSerial = 0
+    private var inkPages: [String: [BoardItem]] = [:]
+    private var inkQueued = false
     private var pc: RTCPeerConnection?
     private var dc: RTCDataChannel?
     private var pcEvents: MeetPcEvents?
@@ -1308,7 +1321,7 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
     func presentPhoto(_ data: Data, name: String) {
         onWorker { [self] in
             guard isHost, !isOver, let src = shareSource else { return }
-            guard let pb = meetPhotoPicture(data) else {
+            guard let pic = meetPhotoPicture(data), let pb = meetPixelBuffer(pic.image, pic.w, pic.h) else {
                 ui { self.notice = "That photo couldn't be opened" }
                 return
             }
@@ -1317,6 +1330,7 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
             st.show(pb)
             st.start()
             stills = st
+            inkOn(st, pic, background: .black, page: 0) // kept: the host may draw on it
             setPresenting(MeetPresenting(kind: .photo, name: name))
         }
     }
@@ -1325,7 +1339,7 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
     func presentDoc(_ url: URL, name: String) {
         onWorker { [self] in
             guard isHost, !isOver, let src = shareSource else { return }
-            guard let d = MeetDoc(url: url), let first = d.render(0) else {
+            guard let d = MeetDoc(url: url), let pic = d.page(0), let first = meetPixelBuffer(pic.image, pic.w, pic.h, background: .white) else {
                 ui { self.notice = "That document couldn't be opened" }
                 return
             }
@@ -1335,6 +1349,7 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
             st.start()
             stills = st
             doc = d
+            inkOn(st, pic, background: .white, page: 0)
             setPresenting(MeetPresenting(kind: .doc, name: name, page: 0, pages: d.pages))
         }
     }
@@ -1344,12 +1359,77 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
         onWorker { [self] in
             guard let d = doc, let st = stills, var now = presentingNow else { return }
             let to = max(0, min(d.pages - 1, now.page + by))
-            guard to != now.page, let pb = d.render(to) else { return }
-            st.show(pb)
+            guard to != now.page, let pic = d.page(to) else { return }
+            inkOn(st, pic, background: .white, page: to) // with what was drawn on that page before
             now.page = to
             presentingNow = now
             ui { self.presenting = now }
         }
+    }
+
+    // ── drawing on what I present (the host's Draw, owner 12-06) ──
+    //
+    // The host draws on a photo or a document page with the whiteboard's tools (LiveBoard.swift). The
+    // drawing goes onto the picture itself, so everyone gets it in the presented video, live, as it is
+    // drawn: nothing new on the wire, the node or other phones (older apps see it too). Each page keeps
+    // its own drawing while the document is up; stopping presenting drops them all. As on Android.
+
+    /// On `q`: present this clean picture (page `page`), with what was drawn on it.
+    private func inkOn(_ st: MeetStillFrames, _ pic: MeetPicture, background: UIColor, page: Int) {
+        let p: MeetInkPage = lock.withLock {
+            inkStills = st
+            inkClean = pic
+            inkBackground = background
+            inkId = "\(inkSerial)-\(page)"
+            return MeetInkPage(id: inkId, paper: pic.image, ratio: CGFloat(pic.w) / CGFloat(max(pic.h, 1)))
+        }
+        ui { self.inkPage = p }
+        paintInk()
+    }
+
+    /// The host drew on page `id` (from the editor, on the main thread): everyone sees it a moment later.
+    func drawInk(_ id: String, _ items: [BoardItem]) {
+        let ok: Bool = lock.withLock {
+            guard id == inkId, inkStills != nil else { return false }
+            inkPages[id] = items
+            return true
+        }
+        guard ok else { return }
+        paintInk()
+    }
+
+    /// What's drawn on page `id` so far (for the editor, when it opens).
+    func inkItems(_ id: String) -> [BoardItem] { lock.withLock { inkPages[id] ?? [] } }
+
+    /// Make the picture with the drawing on it and send it; the newest drawing only, one at a time.
+    private func paintInk() {
+        let go: Bool = lock.withLock {
+            if inkQueued { return false }
+            inkQueued = true
+            return true
+        }
+        guard go else { return }
+        inkQ.async { [weak self] in
+            guard let self else { return }
+            let (st, pic, bg, items) = self.lock.withLock { () -> (MeetStillFrames?, MeetPicture?, UIColor, [BoardItem]) in
+                self.inkQueued = false
+                return (self.inkStills, self.inkClean, self.inkBackground, self.inkPages[self.inkId] ?? [])
+            }
+            guard let st, let pic, let pb = meetPixelBuffer(pic.image, pic.w, pic.h, background: bg, ink: items) else { return }
+            st.show(pb)
+        }
+    }
+
+    /// On `q`: presenting stopped; the drawings go.
+    private func inkOff() {
+        lock.withLock {
+            inkStills = nil
+            inkClean = nil
+            inkId = ""
+            inkSerial += 1
+            inkPages = [:]
+        }
+        ui { self.inkPage = nil }
     }
 
     /// Present a video file (it plays here; its pictures go to everyone).
@@ -1393,6 +1473,7 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
         shareVideo?.stop()
         shareVideo = nil
         doc = nil
+        inkOff()
     }
 
     /// On `q`.
