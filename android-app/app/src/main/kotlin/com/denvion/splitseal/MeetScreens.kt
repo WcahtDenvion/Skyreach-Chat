@@ -684,20 +684,46 @@ private fun MeetFull(session: MeetSession, status: MeetStatus, onMinimize: () ->
 /** How long a chat message shows above the controls. */
 private const val CHAT_TICKER_MS = 6_000L
 
-/** A chat message above the controls: who, and the first two lines. */
+/** A chat message above the controls: who, the first two lines, and a photo or video small (owner 2026-12-06). */
 @Composable
 private fun ChatTickerBubble(m: MeetChat, onOpen: () -> Unit) {
     Row(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Color(0xD91B222B))
             .clickable(onClick = onOpen).padding(horizontal = 10.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.Top,
+        verticalAlignment = Alignment.CenterVertically,
     ) {
         Avatar(m.name, 26.dp)
         Spacer(Modifier.width(8.dp))
-        Column {
+        Column(Modifier.weight(1f)) {
             Text(m.name, color = Color(0xFF8FC9FF), fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
             Text(m.text, color = Color.White, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
+        m.file?.takeIf { it.isImage || it.isVideo }?.let { f ->
+            Spacer(Modifier.width(8.dp))
+            TickerThumb(m, f)
+        }
+    }
+}
+
+/** The photo (or the video's first frame) small: the picture the message carried, at once. */
+@Composable
+private fun TickerThumb(m: MeetChat, f: MeetFile) {
+    val pic by produceState<ImageBitmap?>(null, f.thumb, m.path, m.progress >= 1f) {
+        value = withContext(Dispatchers.IO) {
+            val file = java.io.File(m.path)
+            when {
+                f.thumb.isNotBlank() -> runCatching {
+                    val b = android.util.Base64.decode(f.thumb, android.util.Base64.NO_WRAP)
+                    android.graphics.BitmapFactory.decodeByteArray(b, 0, b.size)?.asImageBitmap()
+                }.getOrNull()
+                f.isImage && m.path.isNotBlank() && file.exists() && (m.mine || m.progress >= 1f) -> decodeForScreen(file, 160)?.asImageBitmap()
+                else -> null
+            }
+        }
+    }
+    Box(Modifier.size(46.dp).clip(RoundedCornerShape(8.dp)).background(Color(0xFF2A323C)), contentAlignment = Alignment.Center) {
+        pic?.let { Image(it, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize()) }
+        if (f.isVideo) Icon(Icons.Filled.PlayArrow, null, tint = Color.White, modifier = Modifier.size(20.dp))
     }
 }
 

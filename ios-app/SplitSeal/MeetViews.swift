@@ -309,6 +309,11 @@ private struct MeetPill: View {
 /// How long a chat message shows above the controls.
 private let CHAT_TICKER_S: TimeInterval = 6
 
+/// The chat bar's small pictures, decoded once (the bar redraws twice a second).
+private enum TickerThumbs {
+    static let cache = NSCache<NSString, UIImage>()
+}
+
 private enum MeetSheet: String, Identifiable {
     case chat, people, invite
     var id: String { rawValue }
@@ -616,17 +621,36 @@ private struct MeetFullView: View {
             .onTapGesture { if session.isHost && !p.me { acting = p } }
     }
 
+    /// The small picture a photo or video message carried (decoded once, then kept).
+    private func tickerThumb(_ f: MeetFile) -> UIImage? {
+        guard !f.thumb.isEmpty else { return nil }
+        if let hit = TickerThumbs.cache.object(forKey: f.thumb as NSString) { return hit }
+        guard let d = Data(base64Encoded: f.thumb), let img = UIImage(data: d) else { return nil }
+        TickerThumbs.cache.setObject(img, forKey: f.thumb as NSString)
+        return img
+    }
+
     /// New chat messages, above the controls for a few seconds; a tap opens the chat.
     @ViewBuilder private var chatTicker: some View {
         let recent: [MeetChat] = sheet == .chat ? [] : Array(session.chat.filter { now.timeIntervalSince($0.at) < CHAT_TICKER_S }.suffix(3))
         VStack(alignment: .leading, spacing: 6) {
             ForEach(recent) { m in
                 Button(action: { sheet = .chat }) {
-                    HStack(alignment: .top, spacing: 8) {
+                    HStack(alignment: .center, spacing: 8) {
                         Avatar(m.name, 26)
                         VStack(alignment: .leading, spacing: 1) {
                             Text(m.name).font(.system(size: 12, weight: .semibold)).foregroundColor(Color(hex: 0x8FC9FF)).lineLimit(1)
                             Text(m.text).font(.system(size: 14)).foregroundColor(.white).lineLimit(2).multilineTextAlignment(.leading)
+                        }
+                        // a photo or video small: the picture the message carried, at once (owner 2026-12-06)
+                        if let f = m.file, f.isImage || f.isVideo {
+                            Spacer(minLength: 0)
+                            ZStack {
+                                Color(hex: 0x2A323C)
+                                if let img = tickerThumb(f) { Image(uiImage: img).resizable().scaledToFill() }
+                                if f.isVideo { Image(systemName: "play.fill").font(.system(size: 14)).foregroundColor(.white) }
+                            }
+                            .frame(width: 46, height: 46).clipShape(RoundedRectangle(cornerRadius: 8))
                         }
                     }
                     .padding(.horizontal, 10).padding(.vertical, 8)
