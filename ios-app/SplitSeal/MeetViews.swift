@@ -1019,6 +1019,8 @@ private struct MeetChatSheet: View {
     @State private var camWasOn = false
     /// A photo, video or file opened from the chat (Quick Look).
     @State private var looking: URL?
+    /// "Saved to Photos", for a moment.
+    @State private var note: String?
     @FocusState private var typing: Bool
 
     var body: some View {
@@ -1037,13 +1039,18 @@ private struct MeetChatSheet: View {
                                 VStack(alignment: m.mine ? .trailing : .leading, spacing: 4) {
                                     if !m.mine { Text(m.name).font(.system(size: 11)).foregroundColor(.dvSub).padding(.leading, 4) }
                                     if let f = m.file {
-                                        MeetFileBubble(m: m, f: f) { if !m.path.isEmpty { looking = URL(fileURLWithPath: m.path) } }
+                                        MeetFileBubble(m: m, f: f, onOpen: { if !m.path.isEmpty { looking = URL(fileURLWithPath: m.path) } },
+                                                       onNote: { show($0) })
                                     }
                                     // the caption under a file (its label alone says nothing the picture doesn't)
                                     if m.file == nil || m.text != m.file?.label() {
                                         Text(m.text).font(.system(size: 15)).foregroundColor(m.mine ? .white : .dvInk)
                                             .padding(.horizontal, 12).padding(.vertical, 8)
                                             .background(m.mine ? meetBlue : fieldBg).clipShape(RoundedRectangle(cornerRadius: 16))
+                                            .contextMenu {
+                                                Button(action: { UIPasteboard.general.string = m.text }) { Label("Copy", systemImage: "doc.on.doc") }
+                                                ShareLink(item: m.text) { Label("Share", systemImage: "square.and.arrow.up") }
+                                            }
                                     }
                                 }
                                 .frame(maxWidth: .infinity, alignment: m.mine ? .trailing : .leading)
@@ -1059,6 +1066,7 @@ private struct MeetChatSheet: View {
                 }
             }
             if let why { Text(why).font(.system(size: 12)).foregroundColor(meetRed).padding(.top, 4) }
+            if let note { Text(note).font(.system(size: 12)).foregroundColor(.dvSub).padding(.top, 4) }
             HStack(spacing: 6) {
                 // + : photos, the camera, documents… as in a chat. A keyboard while its panel is open.
                 Button(action: {
@@ -1152,6 +1160,12 @@ private struct MeetChatSheet: View {
         if let w = session.say(draft) { why = w } else { draft = ""; why = nil }
     }
 
+    /// A short note under the chat ("Saved to Photos"), gone after a moment.
+    private func show(_ text: String) {
+        note = text
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { if note == text { note = nil } }
+    }
+
     /// What's picked goes at once, with what's typed as its caption.
     private func sendPicked(_ url: URL, mime: String, name: String) {
         attachOpen = false
@@ -1172,11 +1186,14 @@ private struct MeetChatSheet: View {
     }
 }
 
-/// A photo, video or file in the meeting chat: its picture (or name), and how far it is.
+/// A photo, video or file in the meeting chat: its picture (or name), and how far it is. Tap opens it;
+/// press and hold, or its ⋯, to save or share.
 private struct MeetFileBubble: View {
     let m: MeetChat
     let f: MeetFile
     let onOpen: () -> Void
+    /// "Saved to Photos" (or why not), for the sheet to show.
+    let onNote: (String) -> Void
     @State private var pic: UIImage?
 
     private var ready: Bool { !m.path.isEmpty && m.progress >= 1 && !m.failed }
@@ -1187,8 +1204,34 @@ private struct MeetFileBubble: View {
         Group {
             if f.isImage || f.isVideo { media } else { document }
         }
+        .contextMenu { if ready { actions } }
         .onAppear { load() }
         .onChange(of: picKey) { _, _ in load() }
+    }
+
+    /// Open, save (a photo or video to Photos), share (which also saves to Files).
+    @ViewBuilder private var actions: some View {
+        let url = URL(fileURLWithPath: m.path)
+        Button(action: onOpen) { Label("Open", systemImage: "arrow.up.forward.app") }
+        if f.isImage || f.isVideo {
+            Button(action: {
+                Task {
+                    let why = await saveShownToPhotos(url, ShowMeta(id: "", kind: f.isVideo ? .video : .image, mime: f.mime,
+                                                                     name: f.name, size: f.size, save: true, pieces: []))
+                    await MainActor.run { onNote(why ?? "Saved to Photos") }
+                }
+            }) { Label("Save to Photos", systemImage: "square.and.arrow.down") }
+        }
+        ShareLink(item: url) { Label("Share or save to Files", systemImage: "square.and.arrow.up") }
+    }
+
+    /// The ⋯ on a bubble: the same as press and hold.
+    private var moreButton: some View {
+        Menu { actions } label: {
+            Image(systemName: "ellipsis").font(.system(size: 14, weight: .bold)).foregroundColor(.white)
+                .frame(width: 30, height: 30).background(Color.black.opacity(0.55)).clipShape(Circle())
+        }
+        .accessibilityLabel("Save or share")
     }
 
     private var media: some View {
@@ -1210,6 +1253,7 @@ private struct MeetFileBubble: View {
                     .frame(width: 46, height: 46).background(Color.black.opacity(0.6)).clipShape(Circle())
             }
         }
+        .overlay(alignment: .topTrailing) { if ready { moreButton.padding(6) } }
         .frame(width: 220, height: 220 / ratio)
         .clipShape(RoundedRectangle(cornerRadius: 14))
         .contentShape(Rectangle())
@@ -1233,9 +1277,15 @@ private struct MeetFileBubble: View {
                      : (ready ? "\(sizeLabel(f.size)) · tap to open" : "\(percent) · \(sizeLabel(f.size))"))
                     .font(.system(size: 12)).foregroundColor(.dvSub)
             }
+            if ready {
+                Menu { actions } label: {
+                    Image(systemName: "ellipsis").font(.system(size: 15, weight: .bold)).foregroundColor(.dvSub).frame(width: 32, height: 32)
+                }
+                .accessibilityLabel("Save or share")
+            }
         }
         .padding(10)
-        .frame(maxWidth: 270, alignment: .leading)
+        .frame(maxWidth: 290, alignment: .leading)
         .background(m.mine ? chipOn : fieldBg).clipShape(RoundedRectangle(cornerRadius: 14))
         .contentShape(Rectangle())
         .onTapGesture { if ready { onOpen() } }

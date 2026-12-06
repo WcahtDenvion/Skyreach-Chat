@@ -1,6 +1,7 @@
 package com.denvion.splitseal
 
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.net.Uri
@@ -255,5 +256,36 @@ internal fun fetchMeetFile(
     } finally {
         part.delete()
         work.deleteRecursively()
+    }
+}
+
+/** Save a meeting file to the phone (LiveShow.kt saveShown): null, or why it couldn't. Blocking. */
+internal fun saveMeetFile(ctx: Context, path: String, f: MeetFile): String? =
+    saveShown(ctx, File(path), ShowMeta("", showKindOf(f.mime), f.mime, f.name, f.size, true, emptyList()))
+
+/** Where [saveMeetFile] puts it, in words. */
+internal fun savedWhere(f: MeetFile): String = when {
+    f.isImage -> "Pictures › Denvion"
+    f.isVideo -> "Movies › Denvion"
+    else -> "Downloads › Denvion"
+}
+
+/** Hand a meeting file to another app (the phone's share sheet: messages, mail, Drive…). */
+internal fun shareMeetFile(ctx: Context, path: String, mime: String) {
+    runCatching {
+        val uri = androidx.core.content.FileProvider.getUriForFile(ctx, "${ctx.packageName}.files", File(path))
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = mime
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        ctx.startActivity(Intent.createChooser(send, null).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+    }
+}
+
+/** Hand some text to another app. */
+internal fun shareText(ctx: Context, text: String) {
+    runCatching {
+        ctx.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text), null))
     }
 }

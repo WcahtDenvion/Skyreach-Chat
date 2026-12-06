@@ -67,6 +67,17 @@ import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.PersonRemove
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.InsertDriveFile
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import kotlinx.coroutines.launch
 import androidx.compose.material.icons.outlined.Keyboard
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.widthIn
@@ -1076,9 +1087,14 @@ private fun Sheet(title: String, onClose: () -> Unit, actions: @Composable () ->
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ChatSheet(session: MeetSession, onView: (ChatFile) -> Unit, onClose: () -> Unit) {
     val chat by session.chat.collectAsState()
+    // a message pressed and held (or a file's ⋮): open, save, share, copy
+    var menuFor by remember { mutableStateOf<MeetChat?>(null) }
+    val scope = rememberCoroutineScope()
+    val clipboard = LocalClipboardManager.current
     val state = rememberLazyListState()
     var draft by remember { mutableStateOf("") }
     // The + panel (MainActivity's, as in a chat), in the keyboard's place under the message box.
@@ -1141,7 +1157,7 @@ private fun ChatSheet(session: MeetSession, onView: (ChatFile) -> Unit, onClose:
                     ) {
                         if (!m.mine) Text(m.name, color = LiveSub, fontSize = 11.sp, modifier = Modifier.padding(start = 4.dp, bottom = 2.dp))
                         val f = m.file
-                        if (f != null) MeetFileBubble(m, f) {
+                        if (f != null) MeetFileBubble(m, f, onMenu = { menuFor = m }) {
                             if (f.isImage) onView(ChatFile("meet-${m.n}", m.path, f.mime, f.name, f.size, m.at, m.name, asFile = false))
                             else openExternally(ctx, m.path, f.mime)
                         }
@@ -1149,6 +1165,7 @@ private fun ChatSheet(session: MeetSession, onView: (ChatFile) -> Unit, onClose:
                         if (f == null || m.text != f.label()) Text(
                             m.text, color = if (m.mine) Color.White else LiveInk, fontSize = 15.sp,
                             modifier = Modifier.padding(top = if (f != null) 4.dp else 0.dp).clip(RoundedCornerShape(16.dp))
+                                .combinedClickable(onClick = {}, onLongClick = { menuFor = m })
                                 .background(if (m.mine) MeetBlue else Color(0xFFF1F4F7)).padding(horizontal = 12.dp, vertical = 8.dp),
                         )
                     }
@@ -1192,11 +1209,64 @@ private fun ChatSheet(session: MeetSession, onView: (ChatFile) -> Unit, onClose:
             )
         }
     }
+    menuFor?.let { m ->
+        val f = m.file
+        val ready = f != null && m.path.isNotBlank() && m.progress >= 1f && !m.failed
+        val words = if (f == null) m.text else m.text.takeIf { it != f.label() }.orEmpty()
+        fun toast(t: String) = android.widget.Toast.makeText(ctx, t, android.widget.Toast.LENGTH_SHORT).show()
+        AlertDialog(
+            onDismissRequest = { menuFor = null },
+            title = { Text(f?.name ?: m.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            text = {
+                Column {
+                    if (f != null && ready) {
+                        HostAction("Open", Icons.AutoMirrored.Filled.OpenInNew, LiveInk) {
+                            menuFor = null
+                            if (f.isImage) onView(ChatFile("meet-${m.n}", m.path, f.mime, f.name, f.size, m.at, m.name, asFile = false))
+                            else openExternally(ctx, m.path, f.mime)
+                        }
+                        HostAction("Save to phone", Icons.Filled.Download, LiveInk) {
+                            menuFor = null
+                            scope.launch {
+                                val why = withContext(Dispatchers.IO) { saveMeetFile(ctx, m.path, f) }
+                                toast(why ?: "Saved to ${savedWhere(f)}")
+                            }
+                        }
+                        HostAction("Share", Icons.Filled.Share, LiveInk) {
+                            menuFor = null
+                            shareMeetFile(ctx, m.path, f.mime)
+                        }
+                    }
+                    if (f != null && !ready) Text(
+                        if (m.failed) "It didn't come through." else "Still on its way…",
+                        color = LiveSub, fontSize = 14.sp, modifier = Modifier.padding(vertical = 8.dp),
+                    )
+                    if (words.isNotBlank()) {
+                        HostAction("Copy text", Icons.Filled.ContentCopy, LiveInk) {
+                            menuFor = null
+                            clipboard.setText(AnnotatedString(words))
+                            toast("Copied")
+                        }
+                        if (f == null) HostAction("Share text", Icons.Filled.Share, LiveInk) {
+                            menuFor = null
+                            shareText(ctx, words)
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = { TextButton(onClick = { menuFor = null }) { Text("Cancel") } },
+        )
+    }
 }
 
-/** A photo, video or file in the meeting chat: its picture (or name), and how far it is. */
+/**
+ * A photo, video or file in the meeting chat: its picture (or name), and how far it is. Tap opens
+ * it; press and hold, or its ⋮, for save / share ([onMenu]).
+ */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun MeetFileBubble(m: MeetChat, f: MeetFile, onOpen: () -> Unit) {
+private fun MeetFileBubble(m: MeetChat, f: MeetFile, onMenu: () -> Unit, onOpen: () -> Unit) {
     val ready = m.path.isNotBlank() && m.progress >= 1f && !m.failed
     val percent = "${(m.progress * 100).toInt().coerceIn(0, 99)} %"
     if (f.isImage || f.isVideo) {
@@ -1217,10 +1287,16 @@ private fun MeetFileBubble(m: MeetChat, f: MeetFile, onOpen: () -> Unit) {
         val ratio = if (f.w > 0 && f.h > 0) (f.w.toFloat() / f.h).coerceIn(0.6f, 1.8f) else 1.33f
         Box(
             Modifier.width(220.dp).aspectRatio(ratio).clip(RoundedCornerShape(14.dp)).background(Color(0xFF1B222B))
-                .clickable(enabled = ready, onClick = onOpen),
+                .combinedClickable(onClick = { if (ready) onOpen() }, onLongClick = onMenu),
             contentAlignment = Alignment.Center,
         ) {
             pic?.let { Image(it, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize()) }
+            // save / share, without having to know to press and hold
+            if (ready) Box(
+                Modifier.align(Alignment.TopEnd).padding(6.dp).size(30.dp).clip(CircleShape).background(Color(0x8C000000))
+                    .clickable(onClick = onMenu),
+                contentAlignment = Alignment.Center,
+            ) { Icon(Icons.Filled.MoreVert, "Save or share", tint = Color.White, modifier = Modifier.size(18.dp)) }
             when {
                 m.failed -> Text(
                     if (m.mine) "Didn't send" else "Couldn't get it", color = Color.White, fontSize = 13.sp,
@@ -1240,8 +1316,8 @@ private fun MeetFileBubble(m: MeetChat, f: MeetFile, onOpen: () -> Unit) {
         }
     } else {
         Row(
-            Modifier.widthIn(max = 270.dp).clip(RoundedCornerShape(14.dp)).background(if (m.mine) Color(0xFFDCEEFD) else Color(0xFFF1F4F7))
-                .clickable(enabled = ready, onClick = onOpen).padding(10.dp),
+            Modifier.widthIn(max = 290.dp).clip(RoundedCornerShape(14.dp)).background(if (m.mine) Color(0xFFDCEEFD) else Color(0xFFF1F4F7))
+                .combinedClickable(onClick = { if (ready) onOpen() }, onLongClick = onMenu).padding(10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(Modifier.size(42.dp).clip(RoundedCornerShape(10.dp)).background(Color.White), contentAlignment = Alignment.Center) {
@@ -1260,6 +1336,10 @@ private fun MeetFileBubble(m: MeetChat, f: MeetFile, onOpen: () -> Unit) {
                     color = LiveSub, fontSize = 12.sp,
                 )
             }
+            if (ready) Box(
+                Modifier.padding(start = 6.dp).size(32.dp).clip(CircleShape).clickable(onClick = onMenu),
+                contentAlignment = Alignment.Center,
+            ) { Icon(Icons.Filled.MoreVert, "Save or share", tint = LiveSub, modifier = Modifier.size(20.dp)) }
         }
     }
 }
