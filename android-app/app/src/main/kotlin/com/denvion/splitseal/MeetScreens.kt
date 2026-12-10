@@ -405,6 +405,8 @@ private fun MeetFull(session: MeetSession, status: MeetStatus, onMinimize: () ->
     val localShare by session.localShare.collectAsState()
     val shares by session.shares.collectAsState()
     val inkPage by session.inkPage.collectAsState()
+    val deckView by session.deckView.collectAsState()
+    val deckFast by session.deckFast.collectAsState()
     val chat by session.chat.collectAsState()
     var now by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
     LaunchedEffect(Unit) {
@@ -462,8 +464,10 @@ private fun MeetFull(session: MeetSession, status: MeetStatus, onMinimize: () ->
         ?: MeetPerson(session.myId, "You", session.isHost, mic, cam, hand, me = true)
     val others = people.filter { !it.me }
     // Who presents (the host; me, if I do): the top three quarters show it, everyone else underneath.
+    // (the host's document on this phone keeps the stage up through a reconnect's roster without them)
     val presenter = if (presenting != null) me else others.firstOrNull { it.share.isNotEmpty() }
-    val stageKind = presenting?.kind ?: presenter?.let { MeetShareKind.of(it.share) }
+        ?: deckView?.let { others.firstOrNull { it.host } }
+    val stageKind = presenting?.kind ?: presenter?.let { MeetShareKind.of(it.share) } ?: deckView?.let { MeetShareKind.DOC }
     val stageTrack = if (presenting != null) localShare else presenter?.let { shares[it.id] }
     fun reactionOf(id: String) = reactions[id]?.takeIf { now - it.at < REACTION_MS }
     // keyed on the half-second tick, so the clock moves
@@ -530,9 +534,10 @@ private fun MeetFull(session: MeetSession, status: MeetStatus, onMinimize: () ->
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 MeetStage(
-                    presenter, stageKind, stageTrack, presenting, inkPage,
+                    presenter, stageKind, stageTrack, presenting, inkPage, deckView, deckFast,
                     onPage = { session.turnPage(it) }, onPlay = { session.playVideo(it) }, onStop = { session.stopPresenting() },
                     onInk = { id, items -> session.drawInk(id, items) }, inkItems = { session.inkItems(it) },
+                    onInkFast = { session.inkFast(it) },
                     modifier = Modifier.weight(STAGE_SHARE).fillMaxWidth(),
                 )
                 LazyRow(Modifier.weight(1f - STAGE_SHARE).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -909,13 +914,18 @@ private fun MeetStage(
     track: VideoTrack?,
     mine: MeetPresenting?,
     ink: MeetInkPage?,
+    /** The host's document on this phone (MeetDeck.kt), shown in place of the video once it's here. */
+    deck: MeetDeckView?,
+    deckFast: List<BoardItem>,
     onPage: (Int) -> Unit,
     onPlay: (Boolean) -> Unit,
     onStop: () -> Unit,
     onInk: (String, List<BoardItem>) -> Unit,
     inkItems: (String) -> List<BoardItem>,
+    onInkFast: (String) -> Unit,
     modifier: Modifier,
 ) {
+    val ownCopy = mine == null && deck != null && (kind == MeetShareKind.DOC || kind == MeetShareKind.PHOTO)
     val canDraw = ink != null && (mine?.kind == MeetShareKind.DOC || mine?.kind == MeetShareKind.PHOTO)
     var drawing by remember(mine?.kind) { mutableStateOf(false) }
     // the pen as picked stays from page to page
@@ -962,7 +972,7 @@ private fun MeetStage(
             key(ink.id) {
                 BoardEditor(
                     LiveExtra.Board(ink.id, inkItems(ink.id)), Modifier.weight(1f).fillMaxWidth().padding(bottom = 4.dp),
-                    ratio = ink.ratio, paper = ink.paper, every = 60L, tools = pen,
+                    ratio = ink.ratio, paper = ink.paper, every = 60L, tools = pen, onFast = onInkFast,
                 ) { onInk(ink.id, it.items) }
             }
             controls(mine, Modifier.padding(bottom = 8.dp))
@@ -982,6 +992,10 @@ private fun MeetStage(
                     color = MeetSub, fontSize = 13.sp, textAlign = TextAlign.Center,
                 )
             }
+            // the document on this phone: the page drawn here, sharp, with the host's ink (no video on the way)
+            ownCopy && deck != null -> PageView(
+                deck.paper, deck.ratio, mergeFast(LiveExtra.Board(deck.board, deck.items), deckFast).items, Modifier.fillMaxSize(),
+            )
             track != null -> MeetVideo(track, mirror = false, overlay = false, modifier = Modifier.fillMaxSize(), fit = true)
             else -> Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
                 CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(26.dp))
@@ -998,7 +1012,9 @@ private fun MeetStage(
             Icon(shareIcon(kind), null, tint = Color.White, modifier = Modifier.size(14.dp))
             Spacer(Modifier.width(6.dp))
             Text(
-                if (mine != null) "You're presenting ${if (mine.kind == MeetShareKind.SCREEN) "your screen" else mine.kind.label}" else "${presenter.name} is presenting ${kind?.label ?: ""}".trim(),
+                if (mine != null) "You're presenting ${if (mine.kind == MeetShareKind.SCREEN) "your screen" else mine.kind.label}"
+                else "${presenter.name} is presenting ${kind?.label ?: ""}".trim() +
+                    if (ownCopy && deck != null && deck.pages > 1) " · ${deck.page + 1} / ${deck.pages}" else "",
                 color = Color.White, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
         }

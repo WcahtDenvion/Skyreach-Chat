@@ -64,6 +64,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.CanvasDrawScope
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.inset
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
@@ -304,6 +305,18 @@ internal class FastInk {
         return lines.size + texts.size != before
     }
 
+    /**
+     * A board's drawing came from the streamer or host: its lines and texts numbered up to [upTo]
+     * that aren't in it ([present]) were undone or cleared, so the quick ones go too. True if any went.
+     */
+    @Synchronized
+    fun dropAbsent(boardId: String, upTo: Int, present: Set<Int>): Boolean {
+        val before = lines.size + texts.size
+        lines.keys.removeAll { it.first == boardId && it.second <= upTo && it.second !in present }
+        texts.keys.removeAll { it.first == boardId && it.second <= upTo && it.second !in present }
+        return lines.size + texts.size != before
+    }
+
     @Synchronized
     fun items(boardId: String): List<BoardItem> {
         val out = ArrayList<BoardItem>()
@@ -395,6 +408,24 @@ private fun DrawScope.drawStrokes(strokes: List<BoardStroke>) {
             for (p in s.points.drop(1)) lineTo(p.x * size.width, p.y * size.height)
         }
         drawPath(path, color, style = Stroke(width, cap = StrokeCap.Round, join = StrokeJoin.Round))
+    }
+}
+
+/**
+ * A meeting's page as the others see it on their own phone (MeetDeck.kt): the page's picture, as
+ * big as fits in [modifier] at its shape ([ratio], width / height), with [items] drawn over it.
+ */
+@Composable
+internal fun PageView(paper: ImageBitmap, ratio: Float, items: List<BoardItem>, modifier: Modifier) {
+    val tm = rememberTextMeasurer()
+    Canvas(modifier) {
+        if (size.width <= 0f || size.height <= 0f || ratio <= 0f) return@Canvas
+        val w = if (size.width / size.height > ratio) size.height * ratio else size.width
+        val h = w / ratio
+        inset((size.width - w) / 2f, (size.height - h) / 2f) {
+            drawImage(paper, dstSize = IntSize(size.width.roundToInt(), size.height.roundToInt()), filterQuality = FilterQuality.Medium)
+            drawBoard(items, tm)
+        }
     }
 }
 

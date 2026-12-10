@@ -265,6 +265,21 @@ final class FastInk: @unchecked Sendable {
         }
     }
 
+    /// A board's drawing came from the streamer or host: its lines and texts numbered up to `upTo` that aren't
+    /// in it (`present`) were undone or cleared, so the quick ones go too. True if any went.
+    func dropAbsent(_ boardId: String, upTo: Int, present: Set<Int>) -> Bool {
+        lock.withLock {
+            let before = lines.count + texts.count
+            func gone(_ key: String) -> Bool {
+                guard key.hasPrefix(boardId + ":"), let k = Int(key.dropFirst(boardId.count + 1)) else { return false }
+                return k <= upTo && !present.contains(k)
+            }
+            lines = lines.filter { !gone($0.key) }
+            texts = texts.filter { !gone($0.key) }
+            return lines.count + texts.count != before
+        }
+    }
+
     func items(_ boardId: String) -> [BoardItem] {
         lock.withLock {
             var out: [BoardItem] = []
@@ -380,6 +395,23 @@ private func drawBoard(_ ctx: inout GraphicsContext, _ size: CGSize, _ items: [B
         let text = Text(l.text).font(.system(size: labelSize(l.big, size.width), weight: .semibold)).foregroundColor(boardInks[l.ink])
         let origin = CGPoint(x: l.at.x * size.width, y: l.at.y * size.height)
         ctx.draw(text, in: CGRect(x: origin.x, y: origin.y, width: max(1, size.width - origin.x), height: max(1, size.height - origin.y)))
+    }
+}
+
+/// A meeting's page as the others see it on their own phone (MeetDeck.swift): the page's picture, as big as
+/// fits at its shape (`ratio`, width / height), with `items` drawn over it.
+struct PageView: View {
+    let paper: UIImage
+    let ratio: CGFloat
+    let items: [BoardItem]
+    var body: some View {
+        GeometryReader { geo in
+            let fit = boardFit(geo.size, ratio)
+            Canvas { ctx, size in drawBoard(&ctx, size, items) }
+                .frame(width: fit.width, height: fit.height)
+                .background(Image(uiImage: paper).resizable())
+                .frame(width: geo.size.width, height: geo.size.height)
+        }
     }
 }
 

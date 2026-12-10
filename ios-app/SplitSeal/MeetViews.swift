@@ -344,7 +344,9 @@ private struct MeetFullView: View {
                                                        cam: session.cam, hand: session.hand, me: true)
         let others = people.filter { !$0.me }
         // Who presents (the host; me, if I do): the top three quarters show it, everyone else underneath.
-        let presenter: MeetPerson? = session.presenting != nil ? me : others.first(where: { !$0.share.isEmpty })
+        // (the host's document on this phone keeps the stage up through a reconnect's roster without them)
+        let presenter: MeetPerson? = session.presenting != nil ? me
+            : (others.first(where: { !$0.share.isEmpty }) ?? (session.deckView != nil ? others.first(where: { $0.host }) : nil))
         VStack(spacing: 0) {
             header(people)
             Group {
@@ -576,12 +578,15 @@ private struct MeetFullView: View {
             VStack(spacing: 6) {
                 MeetStageView(
                     presenter: presenter,
-                    kind: session.presenting?.kind ?? MeetShareKind(rawValue: presenter.share),
+                    kind: session.presenting?.kind ?? MeetShareKind(rawValue: presenter.share) ?? (session.deckView != nil ? MeetShareKind.doc : nil),
                     track: session.presenting != nil ? session.localShare : session.shares[presenter.id],
                     mine: session.presenting,
                     ink: session.inkPage,
+                    deck: session.deckView,
+                    deckFast: session.deckFast,
                     onPage: { session.turnPage($0) }, onPlay: { session.playVideo($0) }, onStop: { session.stopPresenting() },
-                    onInk: { session.drawInk($0, $1) }, inkItems: { session.inkItems($0) }
+                    onInk: { session.drawInk($0, $1) }, inkItems: { session.inkItems($0) },
+                    onInkFast: { session.inkFast($0) }
                 )
                 .frame(height: geo.size.height - 6 - rowH)
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -850,23 +855,28 @@ private struct MeetStageView: View {
     let track: RTCVideoTrack?
     let mine: MeetPresenting?
     let ink: MeetInkPage?
+    /// The host's document on this phone (MeetDeck.swift), shown in place of the video once it's here.
+    let deck: MeetDeckView?
+    let deckFast: [BoardItem]
     let onPage: (Int) -> Void
     let onPlay: (Bool) -> Void
     let onStop: () -> Void
     let onInk: (String, [BoardItem]) -> Void
     let inkItems: (String) -> [BoardItem]
+    let onInkFast: (String) -> Void
     @State private var drawing = false
     /// The pen as picked stays from page to page.
     @StateObject private var pen = BoardTools()
 
     private var canDraw: Bool { ink != nil && (mine?.kind == .doc || mine?.kind == .photo) }
+    private var ownCopy: Bool { mine == nil && deck != nil && (kind == .doc || kind == .photo) }
 
     var body: some View {
         Group {
             if drawing, canDraw, let ink, let mine {
                 // drawing: the tools on top, the picture with its drawing under them (as everyone sees it), my controls under it
                 VStack(spacing: 4) {
-                    BoardEditor(id: ink.id, items: inkItems(ink.id), ratio: ink.ratio, paper: ink.paper, every: 0.06, tools: pen) { onInk(ink.id, $0) }
+                    BoardEditor(id: ink.id, items: inkItems(ink.id), ratio: ink.ratio, paper: ink.paper, every: 0.06, tools: pen, onFast: onInkFast) { onInk(ink.id, $0) }
                         .id(ink.id)
                     controls(mine).padding(.bottom, 6)
                 }
@@ -883,7 +893,10 @@ private struct MeetStageView: View {
     private var presented: some View {
         ZStack {
             Color.black
-            if let track {
+            if ownCopy, let deck {
+                // the document on this phone: the page drawn here, sharp, with the host's ink (no video on the way)
+                PageView(paper: deck.paper, ratio: deck.ratio, items: mergeFast(deck.items, deckFast))
+            } else if let track {
                 MeetVideo(track: track, mirror: false, fit: true)
             } else {
                 VStack(spacing: 10) {
@@ -895,7 +908,8 @@ private struct MeetStageView: View {
                 HStack {
                     HStack(spacing: 6) {
                         Image(systemName: shareIcon(kind)).font(.system(size: 12)).foregroundColor(.white)
-                        Text(mine != nil ? "You're presenting \(mine!.kind == .screen ? "your screen" : mine!.kind.label)" : "\(presenter.name) is presenting \(kind?.label ?? "")")
+                        Text(mine != nil ? "You're presenting \(mine!.kind == .screen ? "your screen" : mine!.kind.label)"
+                             : "\(presenter.name) is presenting \(kind?.label ?? "")" + pageNote)
                             .font(.system(size: 12)).foregroundColor(.white).lineLimit(1)
                     }
                     .padding(.horizontal, 8).padding(.vertical, 4).background(Color.black.opacity(0.6))
@@ -908,6 +922,12 @@ private struct MeetStageView: View {
             .padding(8)
         }
         .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    /// " · 2 / 5" while this phone shows the host's document itself.
+    private var pageNote: String {
+        guard ownCopy, let deck, deck.pages > 1 else { return "" }
+        return " · \(deck.page + 1) / \(deck.pages)"
     }
 
     private var noun: String {

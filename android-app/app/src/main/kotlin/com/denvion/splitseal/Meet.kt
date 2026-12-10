@@ -468,6 +468,9 @@ internal class MeetSession(
     val shares = MutableStateFlow<Map<String, VideoTrack>>(emptyMap())
     /** The photo or document page I present, to draw on (the host's Draw), or null. */
     val inkPage = MutableStateFlow<MeetInkPage?>(null)
+    /** The host's document as this phone shows it (MeetDeck.kt), and the lines being drawn on it. */
+    val deckView = MutableStateFlow<MeetDeckView?>(null)
+    val deckFast = MutableStateFlow<List<BoardItem>>(emptyList())
     /** Friends invited to this meeting from this phone (they get the end notice when I end it). */
     private val invited: MutableSet<LiveFriend> = ConcurrentHashMap.newKeySet()
 
@@ -1165,6 +1168,25 @@ internal class MeetSession(
     /** The key the meeting's files are sealed under (made from the meeting key). */
     private val fileKey: String by lazy { meetFileKey(key) }
 
+    // ── what the host presents, on everyone's phone too (MeetDeck.kt) ──
+
+    /** The host: the document goes up, then where it is. */
+    private val deckOut: DeckOut? = if (isHost) DeckOut(app, room, key, fileKey) else null
+    /** Who hosts (kept through a reconnect's roster without them). */
+    @Volatile private var lastHost: String? = null
+    /** The others: the host's document on this phone. */
+    private val deckIn: DeckIn? = if (isHost) null else DeckIn(
+        app, room, key, fileKey,
+        hostId = { people.value.firstOrNull { it.host && !it.me }?.id?.also { lastHost = it } ?: lastHost },
+        wanted = { people.value.any { it.host && !it.me && (it.share == MeetShareKind.DOC.wire || it.share == MeetShareKind.PHOTO.wire) } },
+        view = deckView, fast = deckFast,
+    )
+
+    /** A quick note from my drawing (a bit of a line, a letter): to everyone's phone at once. */
+    fun inkFast(payload: String) {
+        deckOut?.fast(payload)
+    }
+
     private fun updateChat(n: Long, change: (MeetChat) -> MeetChat) =
         chat.update { list -> list.map { if (it.n == n) change(it) else it } }
 
@@ -1237,6 +1259,9 @@ internal class MeetSession(
         st.show(b)
         if (startShare(st, null, SHARE_INK_FPS)) {
             stills = st
+            deckOut?.start("image", pickedName(app, uri), "image/jpeg", 1) { f ->
+                f.outputStream().use { o -> b.compress(Bitmap.CompressFormat.JPEG, 90, o) }
+            }
             inkOn(st, b, 0) // kept: the host may draw on it
             setPresenting(MeetPresenting(MeetShareKind.PHOTO, pickedName(app, uri)))
         }
@@ -1265,6 +1290,7 @@ internal class MeetSession(
         if (startShare(st, null, SHARE_INK_FPS)) {
             stills = st
             doc = d
+            deckOut?.start("pdf", pickedName(app, uri), "application/pdf", d.pages) { f -> copyAtMost(uri, f, MEET_FILE_MAX_BYTES + 1) }
             inkOn(st, first, 0)
             setPresenting(MeetPresenting(MeetShareKind.DOC, pickedName(app, uri), page = 0, pages = d.pages))
         } else {
@@ -1300,8 +1326,25 @@ internal class MeetSession(
             MeetInkPage(inkId, b.asImageBitmap(), b.width.toFloat() / b.height)
         }
         inkPage.value = p
+        deckOut?.page(p.id, page)
         paintInk()
     }
+
+    /** Copy what [uri] holds into [to], at most [limit] bytes (more means too big to send). */
+    private fun copyAtMost(uri: Uri, to: java.io.File, limit: Long): Boolean =
+        app.contentResolver.openInputStream(uri)?.use { i ->
+            to.outputStream().use { o ->
+                val buf = ByteArray(64 * 1024)
+                var total = 0L
+                while (total < limit) {
+                    val n = i.read(buf)
+                    if (n < 0) break
+                    o.write(buf, 0, n)
+                    total += n
+                }
+            }
+            true
+        } ?: false
 
     /** The host drew on page [id] (from the editor): everyone sees it a moment later. */
     fun drawInk(id: String, items: List<BoardItem>) {
@@ -1309,6 +1352,7 @@ internal class MeetSession(
             if (id != inkId || inkStills == null) return
             inkPages[id] = items
         }
+        deckOut?.ink(id, items)
         paintInk()
     }
 
@@ -1357,6 +1401,7 @@ internal class MeetSession(
             inkPages.clear()
         }
         inkPage.value = null
+        deckOut?.stop()
         runCatching { inkWorker.execute { inkOut = null } } // its picture goes too
     }
 
@@ -1568,6 +1613,8 @@ internal class MeetSession(
             am.isSpeakerphoneOn = speakerBefore
         }
         inkWorker.shutdown()
+        deckOut?.close()
+        deckIn?.close()
         worker.shutdown()
     }
 

@@ -482,12 +482,22 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
     @Published private(set) var shares: [String: RTCVideoTrack] = [:]
     /// The photo or document page I present, to draw on (the host's Draw), or nil.
     @Published private(set) var inkPage: MeetInkPage?
+    /// The host's document as this phone shows it (MeetDeck.swift), and the lines being drawn on it.
+    @Published private(set) var deckView: MeetDeckView?
+    @Published private(set) var deckFast: [BoardItem] = []
 
     private let q = DispatchQueue(label: "meet", qos: .userInitiated)
     private let lock = NSLock()
     private var meId: String
     /// Who hosts, by the node's roster (its "host" comes from the verified pass).
     private var hostIdent = ""
+    /// The host as the roster last had them (kept through a reconnect's roster without them) and what
+    /// they present: for the host's document on this phone (MeetDeck.swift).
+    private var deckHost = ""
+    private var deckShare = ""
+    /// The host: what it presents goes to the others' phones too. The others: the host's document here.
+    private var deckOut: DeckOut?
+    private var deckIn: DeckIn?
     private var begun = false
     private var over = false
     /// Each connection attempt's number: callbacks from an older connection are ignored.
@@ -547,6 +557,29 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
         self.title = title
         self.hostName = hostName
         meId = LiveMe.current.identityPub
+        if !nonce.isEmpty {
+            deckOut = DeckOut(room: room, meetingKey: key, fileKey: meetFileKey(key))
+        } else {
+            deckIn = DeckIn(
+                room: room, meetingKey: key, fileKey: meetFileKey(key),
+                hostId: { [weak self] in
+                    guard let self else { return nil }
+                    let h = lock.withLock { deckHost }
+                    return h.isEmpty ? nil : h
+                },
+                wanted: { [weak self] in
+                    guard let self else { return false }
+                    return lock.withLock { deckShare == MeetShareKind.doc.rawValue || deckShare == MeetShareKind.photo.rawValue }
+                },
+                onView: { [weak self] v in DispatchQueue.main.async { self?.deckView = v } },
+                onFast: { [weak self] f in DispatchQueue.main.async { self?.deckFast = f } }
+            )
+        }
+    }
+
+    /// A quick note from my drawing (a bit of a line, a letter): to everyone's phone at once.
+    func inkFast(_ payload: String) {
+        deckOut?.fast(payload)
     }
 
     /// My id as the node knows it (verified from my pass).
@@ -1056,7 +1089,12 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
                                   cam: (o["cam"] as? Bool) ?? true, hand: (o["hand"] as? Bool) == true, me: id == me,
                                   share: MeetShareKind(rawValue: o["share"] as? String ?? "") != nil ? (o["share"] as? String ?? "") : "")
             }
-            lock.withLock { hostIdent = list.first(where: { $0.host })?.id ?? "" }
+            lock.withLock {
+                hostIdent = list.first(where: { $0.host })?.id ?? ""
+                let h = list.first(where: { $0.host && !$0.me })
+                if let h { deckHost = h.id }
+                deckShare = h?.share ?? ""
+            }
             ui {
                 self.people = list
                 if case .ended = self.status {} else { self.status = .inMeeting }
@@ -1330,6 +1368,9 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
             st.show(pb)
             st.start()
             stills = st
+            deckOut?.start(kind: "image", name: name, mime: "image/jpeg", pages: 1) { out in
+                (meetPictureJPEG(pic).map { (try? $0.write(to: out)) != nil }) ?? false
+            }
             inkOn(st, pic, background: .black, page: 0) // kept: the host may draw on it
             setPresenting(MeetPresenting(kind: .photo, name: name))
         }
@@ -1349,6 +1390,9 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
             st.start()
             stills = st
             doc = d
+            deckOut?.start(kind: "pdf", name: name, mime: "application/pdf", pages: d.pages) { out in
+                (try? FileManager.default.copyItem(at: url, to: out)) != nil
+            }
             inkOn(st, pic, background: .white, page: 0)
             setPresenting(MeetPresenting(kind: .doc, name: name, page: 0, pages: d.pages))
         }
@@ -1384,6 +1428,7 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
             return MeetInkPage(id: inkId, paper: pic.image, ratio: CGFloat(pic.w) / CGFloat(max(pic.h, 1)))
         }
         ui { self.inkPage = p }
+        deckOut?.page(p.id, page)
         paintInk()
     }
 
@@ -1395,6 +1440,7 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
             return true
         }
         guard ok else { return }
+        deckOut?.ink(id, items)
         paintInk()
     }
 
@@ -1430,6 +1476,7 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
             inkPages = [:]
         }
         ui { self.inkPage = nil }
+        deckOut?.stop()
     }
 
     /// Present a video file (it plays here; its pictures go to everyone).
@@ -1596,6 +1643,8 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
         testPicture?.stop()
         testPicture = nil
         stopShare()
+        deckOut?.close()
+        deckIn?.close()
         presentingNow = nil
         shareTrack = nil
         shareSource = nil
