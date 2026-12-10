@@ -561,6 +561,9 @@ struct GroupInfoView: View {
     let onGoLive: () -> Void
     /// Make a member an admin (true) or dismiss them as one (false).
     let onSetAdmin: (GroupMember, Bool) -> Void
+    /// This group is the one on the tab bar; pinning it there (true) or taking it off.
+    let pinned: Bool
+    let onPin: ((Bool) -> Void)?
     @State private var renaming = false
     @State private var newName = ""
     @State private var removing: GroupMember? = nil
@@ -571,10 +574,12 @@ struct GroupInfoView: View {
     init(group: ChatGroup, me: String, nameOf: @escaping (GroupMember) -> String, onBack: @escaping () -> Void,
          onAddMembers: @escaping () -> Void, onRemove: @escaping (GroupMember) -> Void,
          onRename: @escaping (String) -> Void, onLeave: @escaping () -> Void, onDelete: @escaping () -> Void,
-         onGoLive: @escaping () -> Void, onSetAdmin: @escaping (GroupMember, Bool) -> Void = { _, _ in }) {
+         onGoLive: @escaping () -> Void, onSetAdmin: @escaping (GroupMember, Bool) -> Void = { _, _ in },
+         pinned: Bool = false, onPin: ((Bool) -> Void)? = nil) {
         self.group = group; self.me = me; self.nameOf = nameOf; self.onBack = onBack
         self.onAddMembers = onAddMembers; self.onRemove = onRemove; self.onRename = onRename
         self.onLeave = onLeave; self.onDelete = onDelete; self.onGoLive = onGoLive; self.onSetAdmin = onSetAdmin
+        self.pinned = pinned; self.onPin = onPin
     }
 
     private var admin: Bool { group.isAdmin(me) && !group.gone }
@@ -647,6 +652,10 @@ struct GroupInfoView: View {
                 }
                 .card()
                 VStack(spacing: 0) {
+                    if !group.gone, let onPin {
+                        ActionRow(icon: pinned ? "pin.slash" : "pin", label: pinned ? "Unpin from bottom bar" : "Pin to bottom bar") { onPin(!pinned) }
+                        CardDivider()
+                    }
                     if group.gone {
                         ActionRow(icon: "trash", label: "Delete group", tint: dangerRed, onTap: onDelete)
                     } else {

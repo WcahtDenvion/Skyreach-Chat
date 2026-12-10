@@ -323,6 +323,9 @@ enum Store {
         if on { s.insert(key) } else { s.remove(key) }
         d.set(Array(s), forKey: "favourites")
     }
+    /// The one group pinned to the tab bar, between Chats and Settings (its id), or "". Only on this phone.
+    static func pinnedGroup() -> String { d.string(forKey: "pinned_group") ?? "" }
+    static func setPinnedGroup(_ id: String) { d.set(id, forKey: "pinned_group") }
     /// My own lists on the chat list (CustomList, ChatScreens.swift), in the order made. Only on this phone.
     static func customLists() -> [CustomList] {
         guard let data = d.data(forKey: "custom_lists"),
@@ -1246,6 +1249,8 @@ struct ContentView: View {
     @State private var listTick = 0
     /// My own lists on the chat list's top row (CustomList).
     @State private var customLists = Store.customLists()
+    /// The group pinned to the tab bar (PinnedTab), or "". One at a time: pinning another replaces it.
+    @State private var pinnedGroup = Store.pinnedGroup()
     @State private var showNewChat = false
     /// Picking people: "new" for a new group, else the id of the group they join.
     @State private var pickingFor: String? = nil
@@ -1358,6 +1363,7 @@ struct ContentView: View {
             GroupStore.remove(c.group)
             Store.clearThread(c.identityPub)
             Store.setFavourite(c.identityPub, false)
+            pinGroup(c.group, false)
         } else if c.isContact {
             Store.clearInbox(tag: myMailboxTag(), sender: c.identityPub)
             Store.clearThread(c.identityPub)
@@ -1458,7 +1464,23 @@ struct ContentView: View {
         next.gone = true
         GroupStore.save(next)
         groupNote(g, "You left")
+        pinGroup(g.id, false)
         listTick += 1
+    }
+
+    // ── The group pinned to the tab bar ──
+    private func pinGroup(_ id: String, _ on: Bool) {
+        let next = on ? id : (pinnedGroup == id ? "" : pinnedGroup)
+        pinnedGroup = next
+        Store.setPinnedGroup(next)
+    }
+    /// Its tab: gone with the group, or once I'm no longer in it (removed by an admin).
+    private var pinnedTab: PinnedTab? {
+        let _ = listTick // read again whenever a message or a group changes
+        guard !pinnedGroup.isEmpty, let g = GroupStore.get(pinnedGroup), !g.gone else { return nil }
+        return PinnedTab(name: g.name, unread: Store.threadSummary(g.key).unread) {
+            openChat = Chat(name: g.name, last: "", time: "", identityPub: g.key, group: g.id)
+        }
     }
 
     private func saveContact(_ first: String, _ last: String, _ phone: String) {
@@ -1654,7 +1676,9 @@ struct ContentView: View {
                             groupInfo = nil
                             goLiveGroup(g)
                         },
-                        onSetAdmin: { m, on in setAdmin(g, m, on) }
+                        onSetAdmin: { m, on in setAdmin(g, m, on) },
+                        pinned: pinnedGroup == g.id,
+                        onPin: { on in pinGroup(g.id, on) }
                     )
                 } else if let c = openChat {
                     ConversationView(
@@ -1729,10 +1753,14 @@ struct ContentView: View {
                         onLiveNow: { showLiveNow = true },
                         onJoinMeeting: { joinMeeting($0) },
                         lists: customLists,
-                        onSaveLists: { customLists = $0; Store.saveCustomLists($0) }
+                        onSaveLists: { customLists = $0; Store.saveCustomLists($0) },
+                        pinnedGroup: pinnedGroup,
+                        onPin: { c, on in pinGroup(c.group, on) }
                     )
                 }
             }
+            // every tab bar in here shows the pinned group
+            .environment(\.pinnedTab, pinnedTab)
             .opacity(liveCovers ? 0 : 1)
             .accessibilityHidden(liveCovers)
 
@@ -1861,6 +1889,9 @@ struct ChatListView: View {
     /// My own lists (CustomList), and saving them all when one is made, changed or deleted.
     var lists: [CustomList] = []
     var onSaveLists: ([CustomList]) -> Void = { _ in }
+    /// The group pinned to the tab bar (its id, or ""), and pinning (true) or unpinning a group.
+    var pinnedGroup: String = ""
+    var onPin: (Chat, Bool) -> Void = { _, _ in }
     @ObservedObject private var lives = LiveInvites.shared
     @ObservedObject private var meets = MeetInvites.shared
     @ObservedObject private var meetHost = MeetHost.shared
@@ -2039,6 +2070,13 @@ struct ChatListView: View {
                                             Label(c.fav ? "Remove from favourites" : "Add to favourites", systemImage: c.fav ? "star.slash" : "star")
                                         }
                                     }
+                                    // One group on the tab bar, between Chats and Settings: pinning another replaces it.
+                                    if tab == TAB_CHATS && !c.group.isEmpty {
+                                        let pinned = pinnedGroup == c.group
+                                        Button(action: { onPin(c, !pinned) }) {
+                                            Label(pinned ? "Unpin from bottom bar" : "Pin to bottom bar", systemImage: pinned ? "pin.slash" : "pin")
+                                        }
+                                    }
                                     Button(role: .destructive) { confirm = c } label: {
                                         Label(!c.group.isEmpty ? "Leave and delete group" : (tab != TAB_CHATS && c.isContact ? "Delete contact" : "Delete chat"),
                                               systemImage: "trash")
@@ -2157,11 +2195,16 @@ private struct BottomBar: View {
     let onTab: (Int) -> Void
     var chatBadge: Int = 0
     var settingsAlert: Bool = false
+    @Environment(\.pinnedTab) private var pinned
     var body: some View {
         HStack(spacing: 0) {
             NavItem(icon: "person.2", label: "Contacts", active: tab == TAB_CONTACTS) { onTab(TAB_CONTACTS) }
             NavItem(icon: "phone", label: "Calls", active: tab == TAB_CALLS) { onTab(TAB_CALLS) }
             NavItem(icon: "bubble.left.and.bubble.right", label: "Chats", active: tab == TAB_CHATS, badge: chatBadge) { onTab(TAB_CHATS) }
+            // The group pinned here opens in one tap (owner 12-11: "a company has a live feed").
+            if let p = pinned {
+                NavItem(icon: "person.3", label: p.name, active: false, badge: p.unread, onTap: p.open)
+            }
             NavItem(icon: "gearshape", label: "Settings", active: tab == TAB_SETTINGS, dot: settingsAlert) { onTab(TAB_SETTINGS) }
         }
         .padding(5)
@@ -2171,6 +2214,22 @@ private struct BottomBar: View {
         .shadow(color: .black.opacity(0.08), radius: 12, y: 4)
         .padding(.horizontal, 14)
         .padding(.bottom, 4)
+    }
+}
+
+/// The one group pinned to the tab bar, between Chats and Settings (owner 2026-12-11, for a company's group with
+/// its live feed): its name and unread count, and opening its chat. Pinned from the group's press-and-hold menu
+/// or its Group info; kept only on this phone.
+struct PinnedTab {
+    let name: String
+    let unread: Int
+    let open: () -> Void
+}
+private struct PinnedTabKey: EnvironmentKey { static let defaultValue: PinnedTab? = nil }
+extension EnvironmentValues {
+    var pinnedTab: PinnedTab? {
+        get { self[PinnedTabKey.self] }
+        set { self[PinnedTabKey.self] = newValue }
     }
 }
 

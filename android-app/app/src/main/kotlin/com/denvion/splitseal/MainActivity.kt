@@ -453,6 +453,10 @@ private class Store(ctx: Context) {
         p.edit().putStringSet("favourites", s).apply()
     }
 
+    /** The one group pinned to the tab bar, between Chats and Settings (its id), or "". Only on this phone. */
+    fun pinnedGroup(): String = p.getString("pinned_group", "") ?: ""
+    fun setPinnedGroup(id: String) { p.edit().putString("pinned_group", id).apply() }
+
     /** My own lists on the chat list (CustomList, ChatScreens.kt), in the order made. Only on this phone. */
     fun customLists(): List<CustomList> = runCatching {
         val a = JSONArray(p.getString("custom_lists", "[]"))
@@ -1432,6 +1436,13 @@ private fun App(proto: String) {
     var listTick by remember { mutableStateOf(0) }
     /** My own lists on the chat list's top row (CustomList). */
     var customLists by remember { mutableStateOf(store.customLists()) }
+    /** The group pinned to the tab bar (PinnedTab), or "". One at a time: pinning another replaces it. */
+    var pinnedGroup by remember { mutableStateOf(store.pinnedGroup()) }
+    fun pinGroup(id: String, on: Boolean) {
+        val next = if (on) id else if (pinnedGroup == id) "" else pinnedGroup
+        pinnedGroup = next
+        store.setPinnedGroup(next)
+    }
     val myIdentityPub = identity.optString("identity_pub")
     // My own inbox tag — every seal addressed to me lands here; also purged when I delete a chat.
     val myTag = remember {
@@ -1786,6 +1797,7 @@ private fun App(proto: String) {
         groupShout(g, "left", "") // with the group as it was: everyone takes me out of their list
         groupStore.save(withoutMember(g, myIdentityPub).copy(gone = true))
         groupNote(g, "You left")
+        pinGroup(g.id, false)
         listTick++
     }
 
@@ -1807,6 +1819,7 @@ private fun App(proto: String) {
             groupStore.remove(c.group)
             store.clearThread(c.identityPub)
             store.setFavourite(c.identityPub, false)
+            pinGroup(c.group, false)
         } else if (c.isContact) {
             store.clearInboxFrom(myTag, c.identityPub)
             store.clearThread(c.identityPub)
@@ -1818,6 +1831,14 @@ private fun App(proto: String) {
     /** The open chat is gone: the list shows what changed in it. */
     LaunchedEffect(openChat) { if (openChat == null) listTick++ }
     val chatRows = remember(contacts, listTick) { buildChatRows(store, contacts, groupStore.all()) }
+    // The pinned group's tab: gone with the group, or once I'm no longer in it (removed by an admin).
+    val pinnedTab = remember(pinnedGroup, listTick) {
+        groupStore.get(pinnedGroup)?.takeIf { !it.gone }?.let { g ->
+            PinnedTab(g.name, store.threadSummary(g.key).second) {
+                openChat = Chat(g.name, "", "", identityPub = g.key, group = g.id)
+            }
+        }
+    }
 
     // Tell a freshly-added contact they were added: ship a small hello so THEIR device gets a real
     // inbound event → the chat + a notification appear on their side ("X added you").
@@ -1857,6 +1878,8 @@ private fun App(proto: String) {
     val liveCovers = (liveFull && (host != null || watch != null)) || (meetFull && meeting != null)
     Box(Modifier.fillMaxSize()) {
         Box(Modifier.fillMaxSize().graphicsLayer { alpha = if (liveCovers) 0f else 1f }) {
+            // every tab bar below shows the pinned group
+            CompositionLocalProvider(LocalPinnedTab provides pinnedTab) {
             when {
                 setup != null && meetSetup -> MeetSetupScreen(
                     friends = LiveMe.friends,
@@ -1930,6 +1953,8 @@ private fun App(proto: String) {
                                 goLiveGroup(g)
                             },
                             onSetAdmin = { m, on -> setAdmin(g, m, on) },
+                            pinned = pinnedGroup == g.id,
+                            onPin = { on -> pinGroup(g.id, on) },
                         )
                     }
                 }
@@ -2055,7 +2080,10 @@ private fun App(proto: String) {
                     onLiveNow = { showLiveNow = true },
                     lists = customLists,
                     onSaveLists = { customLists = it; store.saveCustomLists(it) },
+                    pinnedGroup = pinnedGroup,
+                    onPin = { c, on -> pinGroup(c.group, on) },
                 )
+            }
             }
         }
         // The live on top: full screen, or floating while the app is used underneath (chats stay as they were).
@@ -2140,9 +2168,21 @@ internal fun BottomBar(
         NavItem(Icons.Filled.People, Icons.Outlined.People, "Contacts", tab == TAB_CONTACTS) { onTab(TAB_CONTACTS) }
         NavItem(Icons.Filled.Phone, PhoneOutline, "Calls", tab == TAB_CALLS) { onTab(TAB_CALLS) }
         NavItem(Icons.Filled.Forum, Icons.Outlined.Forum, "Chats", tab == TAB_CHATS, badge = chatBadge) { onTab(TAB_CHATS) }
+        // The group pinned here opens in one tap (owner 12-11: "a company has a live feed").
+        LocalPinnedTab.current?.let { p ->
+            NavItem(Icons.Filled.Groups, Icons.Outlined.Groups, p.name, false, badge = p.unread, onClick = p.open)
+        }
         NavItem(Icons.Filled.Settings, Icons.Outlined.Settings, "Settings", tab == TAB_SETTINGS, dot = settingsAlert) { onTab(TAB_SETTINGS) }
     }
 }
+
+/**
+ * The one group pinned to the tab bar, between Chats and Settings (owner 2026-12-11, for a
+ * company's group with its live feed): its name and unread count, and opening its chat. Pinned
+ * from the group's press-and-hold menu or its Group info; kept only on this phone.
+ */
+internal class PinnedTab(val name: String, val unread: Int, val open: () -> Unit)
+internal val LocalPinnedTab = compositionLocalOf<PinnedTab?> { null }
 
 /** An outline handset for the Calls tab (Material's is solid only): the same shape, drawn as a line. */
 private val PhoneOutline: ImageVector by lazy {
@@ -2199,7 +2239,10 @@ private fun RowScope.NavItem(
             }
         }
         Spacer(Modifier.height(3.dp))
-        Text(label, color = Ink, fontSize = 12.5.sp, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1)
+        Text(
+            label, color = Ink, fontSize = 12.5.sp, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+            maxLines = 1, overflow = TextOverflow.Ellipsis, // a long pinned group name
+        )
     }
 }
 

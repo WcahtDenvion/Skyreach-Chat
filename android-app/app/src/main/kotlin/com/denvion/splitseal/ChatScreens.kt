@@ -195,6 +195,9 @@ internal fun ChatListScreen(
     /** My own lists (CustomList), and saving them all when one is made, changed or deleted. */
     lists: List<CustomList> = emptyList(),
     onSaveLists: (List<CustomList>) -> Unit = {},
+    /** The group pinned to the tab bar (its id, or ""), and pinning (true) or unpinning a group. */
+    pinnedGroup: String = "",
+    onPin: (Chat, Boolean) -> Unit = { _, _ -> },
 ) {
     SystemBars(Color.White, darkIcons = true)
     var filter by remember { mutableStateOf(ListFilter.ALL) }
@@ -444,6 +447,13 @@ internal fun ChatListScreen(
                             if (c.fav) "Remove from favourites" else "Add to favourites",
                             if (c.fav) Icons.Filled.StarOutline else Icons.Filled.Star, Ink,
                         ) { onFavourite(c, !c.fav); pressed = null }
+                    }
+                    // One group on the tab bar, between Chats and Settings: pinning another replaces it.
+                    if (inChats && c.group.isNotBlank()) {
+                        val pinned = pinnedGroup == c.group
+                        MenuLine(if (pinned) "Unpin from bottom bar" else "Pin to bottom bar", Icons.Filled.PushPin, Ink) {
+                            onPin(c, !pinned); pressed = null
+                        }
                     }
                     MenuLine(
                         when {
@@ -1019,6 +1029,9 @@ internal fun GroupInfoScreen(
     onGoLive: () -> Unit,
     /** Make a member an admin (true) or dismiss them as one (false). */
     onSetAdmin: (GroupMember, Boolean) -> Unit = { _, _ -> },
+    /** This group is the one on the tab bar; pinning it there (true) or taking it off. */
+    pinned: Boolean = false,
+    onPin: ((Boolean) -> Unit)? = null,
 ) {
     SystemBars(SheetBg, darkIcons = true)
     BackHandler(onBack = onBack)
@@ -1104,6 +1117,10 @@ internal fun GroupInfoScreen(
         item {
             Spacer(Modifier.height(20.dp))
             InfoCard {
+                if (!group.gone && onPin != null) {
+                    ActionRow(Icons.Filled.PushPin, if (pinned) "Unpin from bottom bar" else "Pin to bottom bar") { onPin(!pinned) }
+                    CardDivider()
+                }
                 if (!group.gone) ActionRow(Icons.Filled.ExitToApp, "Leave group", Danger) { leaving = true }
                 else ActionRow(Icons.Filled.Delete, "Delete group", Danger, onClick = onDelete)
             }
