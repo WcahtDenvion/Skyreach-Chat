@@ -62,6 +62,9 @@ import androidx.compose.ui.platform.LocalDensity
 import org.json.JSONArray
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -115,6 +118,9 @@ internal val BarActive = Color(0x1A101720)  // pill behind the selected tab (sof
 internal val BarEdge = Color(0x99FFFFFF)    // hairline highlight around the glass
 internal val BarShadow = Color(0x26000000)  // soft drop shadow (API 28+ honours the colour)
 internal val BadgeRed = Color(0xFFF03D3D)
+/** The tab bar's unselected grey and its top hairline (iOS: systemGray, separator). */
+internal val TabGrey = Color(0xFF8E8E93)
+internal val TabHairline = Color(0x4D3C3C43)
 
 /**
  * Frosted-glass for the floating bar, matching iOS `.ultraThinMaterial`: whatever scrolls
@@ -2102,9 +2108,10 @@ private suspend fun sendLiveSummary(store: Store, identity: JSONObject, s: LiveS
 }
 
 /**
- * Floating bottom bar: a white capsule holding the four tabs (search is at the top of the
- * chat list). It overlays the content (the lists pad their bottom for it) instead
- * of docking to the window edge.
+ * The tab bar, iPhone style (owner 12-10: "clean ios style"): full width along the bottom, frosted
+ * (what scrolls under it shows through, blurred), a hairline on top, no shapes or shadows. A tab is
+ * an outline icon and a small label in grey; the open one turns blue with a filled icon. It overlays
+ * the content (the lists pad their bottom for it).
  */
 @Composable
 internal fun BottomBar(
@@ -2114,67 +2121,58 @@ internal fun BottomBar(
     chatBadge: Int = 0,
     settingsAlert: Boolean = false,
 ) {
-    Row(
-        Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 14.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
+    Column(Modifier.fillMaxWidth().hazeChild(state = hazeState, style = Glass)) {
+        Box(Modifier.fillMaxWidth().height(0.5.dp).background(TabHairline))
         Row(
-            Modifier.weight(1f)
-                // Keep this faint: the surface is translucent, so the shadow shows THROUGH the
-                // glass and a normal-strength one greys the whole bar out.
-                .shadow(6.dp, CircleShape, clip = false, ambientColor = BarShadow, spotColor = BarShadow)
-                .hazeChild(state = hazeState, shape = CircleShape, style = Glass)
-                .border(1.dp, BarEdge, CircleShape)
-                .padding(horizontal = 6.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly,
+            Modifier.fillMaxWidth().padding(top = 7.dp, bottom = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            NavItem(Icons.Filled.Person, "Contacts", tab == TAB_CONTACTS) { onTab(TAB_CONTACTS) }
-            NavItem(Icons.Filled.Call, "Calls", tab == TAB_CALLS) { onTab(TAB_CALLS) }
-            NavItem(Icons.Filled.ChatBubble, "Chats", tab == TAB_CHATS, badge = chatBadge) { onTab(TAB_CHATS) }
-            NavItem(Icons.Filled.Settings, "Settings", tab == TAB_SETTINGS, dot = settingsAlert) { onTab(TAB_SETTINGS) }
+            NavItem(Icons.Filled.AccountCircle, Icons.Outlined.AccountCircle, "Contacts", tab == TAB_CONTACTS) { onTab(TAB_CONTACTS) }
+            NavItem(Icons.Filled.Phone, Icons.Outlined.Phone, "Calls", tab == TAB_CALLS) { onTab(TAB_CALLS) }
+            NavItem(Icons.Filled.Forum, Icons.Outlined.Forum, "Chats", tab == TAB_CHATS, badge = chatBadge) { onTab(TAB_CHATS) }
+            NavItem(Icons.Filled.Settings, Icons.Outlined.Settings, "Settings", tab == TAB_SETTINGS, dot = settingsAlert) { onTab(TAB_SETTINGS) }
         }
     }
 }
 
+/** One tab: the whole slot is the tap target, with no ripple (as on an iPhone). */
 @Composable
-private fun NavItem(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
+private fun RowScope.NavItem(
+    iconOn: androidx.compose.ui.graphics.vector.ImageVector,
+    iconOff: androidx.compose.ui.graphics.vector.ImageVector,
     label: String,
     active: Boolean,
     badge: Int = 0,
     dot: Boolean = false,
     onClick: () -> Unit,
 ) {
-    val c = if (active) Blue else Ink
+    val c = if (active) Blue else TabGrey
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier
-            .clip(CircleShape)
-            .background(if (active) BarActive else Color.Transparent)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 7.dp),
+            .weight(1f)
+            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = onClick)
+            .semantics { selected = active },
     ) {
         Box {
-            Icon(icon, null, tint = c, modifier = Modifier.size(23.dp))
+            Icon(if (active) iconOn else iconOff, label, tint = c, modifier = Modifier.size(27.dp))
             if (badge > 0 || dot) {
                 Box(
-                    Modifier.align(Alignment.TopEnd).offset(x = 9.dp, y = (-6).dp)
-                        .defaultMinSize(minWidth = 16.dp, minHeight = 16.dp)
+                    Modifier.align(Alignment.TopEnd).offset(x = 11.dp, y = (-4).dp)
+                        .defaultMinSize(minWidth = 18.dp, minHeight = 18.dp)
                         .clip(CircleShape).background(BadgeRed)
-                        .padding(horizontal = 4.dp),
+                        .padding(horizontal = 5.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        if (dot && badge == 0) "!" else "$badge",
-                        color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold,
+                        if (dot && badge == 0) "!" else if (badge > 99) "99+" else "$badge",
+                        color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold,
                     )
                 }
             }
         }
-        Spacer(Modifier.height(3.dp))
-        Text(label, color = c, fontSize = 11.sp, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium)
+        Spacer(Modifier.height(2.dp))
+        Text(label, color = c, fontSize = 10.5.sp, fontWeight = FontWeight.Medium, letterSpacing = 0.1.sp)
     }
 }
 
@@ -2354,7 +2352,7 @@ private fun ProfileScreen(
                         .padding(vertical = 14.dp),
                     contentAlignment = Alignment.Center,
                 ) { Text("Save server", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold) }
-                Spacer(Modifier.height(96.dp)) // clear the floating bar
+                Spacer(Modifier.height(72.dp)) // clear the tab bar
             }
         }
         }

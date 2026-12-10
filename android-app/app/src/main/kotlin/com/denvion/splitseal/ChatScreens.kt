@@ -306,8 +306,8 @@ internal fun ChatListScreen(
             LazyColumn(
                 Modifier.weight(1f),
                 state = listState,
-                // clear the floating bar so the last row stays tappable
-                contentPadding = PaddingValues(bottom = 110.dp),
+                // clear the tab bar so the last row stays tappable
+                contentPadding = PaddingValues(bottom = 76.dp),
             ) {
                 item {
                     Text(
