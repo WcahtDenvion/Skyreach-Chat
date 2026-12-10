@@ -141,9 +141,9 @@ struct LiveStrip: View {
     }
 }
 
-/// One live in the row: a rounded square in the red-orange live ring showing the live's newest picture
-/// (fading in as each new one comes; the streamer's initial until the first, and for a screen live), LIVE
-/// in the top corner and, for a public live, how many watch.
+/// One live in the row: a rounded square that is the live's newest picture, edge to edge (fading in as each
+/// new one comes; the streamer's initial until the first, and for a screen live), LIVE in the top corner
+/// and, for a public live, how many watch. No ring (owner 12-10): the picture and the LIVE pill say it's live.
 private struct LiveTile: View {
     let name: String
     let pic: UIImage?
@@ -156,17 +156,17 @@ private struct LiveTile: View {
                     .id(ObjectIdentifier(pic))
                     .transition(.opacity)
             } else {
-                Avatar(name, 44)
+                Avatar(name, 48)
             }
         }
-        .frame(width: 72, height: 72)
-        .clipShape(RoundedRectangle(cornerRadius: 15))
+        .frame(width: 78, height: 78)
+        .clipShape(RoundedRectangle(cornerRadius: 18))
         .animation(.easeInOut(duration: 0.45), value: pic.map { ObjectIdentifier($0) })
         .overlay(alignment: .topLeading) {
             Text("LIVE").font(.system(size: 8, weight: .bold)).kerning(0.6).foregroundColor(.white)
                 .padding(.horizontal, 5).padding(.vertical, 2)
                 .background(liveRing).clipShape(RoundedRectangle(cornerRadius: 4))
-                .padding(5)
+                .padding(6)
         }
         .overlay(alignment: .bottomLeading) {
             if viewers > 0 {
@@ -177,11 +177,9 @@ private struct LiveTile: View {
                 .foregroundColor(.white)
                 .padding(.horizontal, 4).padding(.vertical, 1)
                 .background(Color.black.opacity(0.55)).clipShape(RoundedRectangle(cornerRadius: 4))
-                .padding(5)
+                .padding(6)
             }
         }
-        .padding(3)
-        .overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(liveRing, lineWidth: 2))
     }
 }
 

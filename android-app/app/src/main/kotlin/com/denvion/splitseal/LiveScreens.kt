@@ -266,30 +266,31 @@ internal fun LiveStrip(
 }
 
 /**
- * One live in the row: a rounded square in the red-orange live ring showing the live's newest
- * picture (fading in as each new one comes; the streamer's initial until the first, and for a
- * screen live), LIVE in the top corner and, for a public live, how many watch.
+ * One live in the row: a rounded square that is the live's newest picture, edge to edge (fading in
+ * as each new one comes; the streamer's initial until the first, and for a screen live), LIVE in
+ * the top corner and, for a public live, how many watch. No ring (owner 12-10): the picture and
+ * the LIVE pill say it's live.
  */
 @Composable
 private fun LiveTile(inv: LiveInvite, pic: ImageBitmap?, onClick: () -> Unit) {
     StripItem(inv.fromName, onClick = onClick, width = 88.dp, gap = 8.dp) {
-        Box(Modifier.size(78.dp).border(2.dp, LiveRing, TileShape).padding(3.dp).clip(RoundedCornerShape(15.dp))) {
+        Box(Modifier.size(78.dp).clip(TileShape)) {
             Crossfade(pic, animationSpec = tween(450), label = "live tile") { p ->
                 if (p != null) {
                     Image(p, "${inv.fromName}'s live", contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
                 } else {
                     Box(Modifier.fillMaxSize().background(Color(0xFFF1F3F5)), contentAlignment = Alignment.Center) {
-                        Avatar(inv.fromName, 44.dp)
+                        Avatar(inv.fromName, 48.dp)
                     }
                 }
             }
             Text(
                 "LIVE", color = Color.White, fontSize = 8.sp, lineHeight = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.6.sp,
-                modifier = Modifier.align(Alignment.TopStart).padding(5.dp).clip(RoundedCornerShape(4.dp))
+                modifier = Modifier.align(Alignment.TopStart).padding(6.dp).clip(RoundedCornerShape(4.dp))
                     .background(LiveRing).padding(horizontal = 5.dp, vertical = 2.dp),
             )
             if (inv.viewers > 0) Row(
-                Modifier.align(Alignment.BottomStart).padding(5.dp).clip(RoundedCornerShape(4.dp))
+                Modifier.align(Alignment.BottomStart).padding(6.dp).clip(RoundedCornerShape(4.dp))
                     .background(Color(0x8C000000)).padding(horizontal = 4.dp, vertical = 1.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
