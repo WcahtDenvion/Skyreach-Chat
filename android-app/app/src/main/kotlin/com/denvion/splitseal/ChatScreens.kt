@@ -357,7 +357,7 @@ internal fun ChatListScreen(
                         // Who is live: one clean row of pictures (friends, then one "public" circle),
                         // not a banner each and no second bar (owner 2026-12-05).
                         LiveStrip(
-                            LiveInvites.current(lives), LiveInvites.publicNow(lives).size,
+                            LiveInvites.current(lives), LiveInvites.publicNow(lives),
                             onWatch = { focus.clearFocus(); onWatchLive(it) },
                             onPublic = { focus.clearFocus(); onLiveNow() },
                             meetings = MeetInvites.joinable(meets).filter { MeetHost.current.value?.room != it.room },

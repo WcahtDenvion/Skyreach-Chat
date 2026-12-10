@@ -1,6 +1,8 @@
 import CoreGraphics
+import CryptoKit
 import Foundation
 import Security
+import UIKit
 
 // ───────────────────────────── squad live ──────────────────────────────────────
 //
@@ -394,6 +396,14 @@ final class LiveInvite: Identifiable, @unchecked Sendable {
         return lvString(o) ?? "{}"
     }
 
+    /// The keys the live's tile pictures are sealed with (one per epoch), for opening them.
+    func thumbKeysJson() -> String {
+        let k = lock.withLock { keys }
+        var o: [String: String] = [:]
+        for (e, v) in k { o[String(e)] = liveThumbKey(v) }
+        return lvString(o) ?? "{}"
+    }
+
     var fresh: Bool {
         !ended && Int64(Date().timeIntervalSince1970) - started < INVITE_MAX_AGE_S &&
             (invited || Date().timeIntervalSince(cardAt) < CARD_GONE_S)
@@ -601,6 +611,110 @@ struct LiveSummary {
     let audience: [LiveFriend]
 }
 
+// ─────────────── the chat list's live tile (owner 2026-12-10: "live in square mode") ───────────────
+// (mirror of android-app/.../Live.kt)
+//
+// Each live in the row at the top of the chats is a square showing the live: a small picture of the
+// streamer's camera (LiveMedia.swift thumbJPEG, 200 x 200, a ~10 KB JPEG) every 3 s. The streamer seals it
+// (seal-ffi live segment: signed, under a key made from the live's key, so it can't pass for a segment)
+// and puts it on the nearest relay's blob store; a tiny note, sealed and signed like a viewer's message,
+// names the newest one on every relay's short-lived store (POST /typing/<tag>, the tag made from the
+// live's id). The chat list looks every 3 s for each live it shows, checks the note and the picture are
+// the streamer's, and shows it. Screen lives have no camera picture: their tile shows the streamer's
+// initial. Nothing changes on the relays.
+
+private func liveTagged(_ domain: String, _ hex: String) -> String {
+    var data = Data(domain.utf8)
+    let chars = Array(hex.utf8)
+    var i = 0
+    while i + 1 < chars.count {
+        data.append(UInt8(String(bytes: chars[i..<i + 2], encoding: .ascii) ?? "", radix: 16) ?? 0)
+        i += 2
+    }
+    return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+}
+
+/// The relay tag a live's tile pictures are named under, and the key they're sealed with.
+func liveThumbTag(_ stream: String) -> String { liveTagged("DSCP-2/live-thumb", stream) }
+func liveThumbKey(_ key: String) -> String { liveTagged("DSCP-2/live-thumb-key", key) }
+
+/// The chat list's side: each live's newest tile picture, by stream.
+@MainActor final class LiveThumbs: ObservableObject {
+    static let shared = LiveThumbs()
+    @Published private(set) var pics: [String: UIImage] = [:]
+    /// stream -> the picture (its blob name) shown now.
+    private var shown: [String: String] = [:]
+
+    /// Look once for these lives' newest pictures (the fetching off the main thread).
+    func poll(_ lives: [LiveInvite]) async {
+        let known = shown
+        // on a plain queue: the fetching blocks (HTTP), which a Swift task's thread must not
+        let found: [(String, String, UIImage)] = await withCheckedContinuation { done in
+            DispatchQueue.global(qos: .utility).async { done.resume(returning: liveThumbsFetch(lives, known)) }
+        }
+        for (stream, name, img) in found {
+            shown[stream] = name
+            pics[stream] = img
+        }
+        // lives that ended go from the row and their pictures with them
+        let now = Set(lives.map(\.stream))
+        if pics.keys.contains(where: { !now.contains($0) }) { pics = pics.filter { now.contains($0.key) } }
+        shown = shown.filter { now.contains($0.key) }
+    }
+}
+
+/// For each live, its newest tile picture if it isn't the one shown (`known`): (stream, name, picture). Blocking.
+private func liveThumbsFetch(_ lives: [LiveInvite], _ known: [String: String]) -> [(String, String, UIImage)] {
+    let relays = liveRelays()
+    guard let relay = relays.first else { return [] }
+    let fm = FileManager.default
+    let dir = fm.temporaryDirectory.appendingPathComponent("live-tiles", isDirectory: true)
+    try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    var out: [(String, String, UIImage)] = []
+    for inv in lives {
+        let tkeys = inv.thumbKeysJson()
+        guard tkeys != "{}" else { continue }
+        let (code, data) = liveRequest("\(relay)/inbox-since/\(liveThumbTag(inv.stream))/0", timeout: 3)
+        guard code == 200, let data, let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let notes = o["typing"] as? [[String: Any]] else { continue }
+        var bestN: Int64 = -1
+        var best = ""
+        for n in notes {
+            guard let ns = lvString(n), let r = lvParse(SealCore.liveOpenComment(inv.stream, inv.keysJson(), ns)),
+                  (r["ok"] as? Bool) == true, (r["from"] as? String) == inv.from, (r["name"] as? String) == "thumb",
+                  let t = lvParse(r["text"] as? String ?? ""), let name = t["h"] as? String, name.count == 64 else { continue }
+            let num = (t["n"] as? NSNumber)?.int64Value ?? 0
+            if num > bestN {
+                bestN = num
+                best = name
+            }
+        }
+        guard !best.isEmpty, known[inv.stream] != best else { continue }
+        // the nearest relay, else the next (the relays copy pieces between them)
+        var bytes: Data?
+        for r in relays {
+            let (c, d) = liveRequest("\(r)/blob/\(best)", timeout: 6)
+            if c == 200, let d {
+                bytes = d
+                break
+            }
+        }
+        guard let bytes else { continue }
+        let sealed = dir.appendingPathComponent(UUID().uuidString)
+        let plain = dir.appendingPathComponent(UUID().uuidString)
+        defer {
+            try? fm.removeItem(at: sealed)
+            try? fm.removeItem(at: plain)
+        }
+        guard (try? bytes.write(to: sealed)) != nil,
+              let r = lvParse(SealCore.liveOpenSegment(inv.stream, inv.from, tkeys, sealed.path, plain.path)),
+              (r["ok"] as? Bool) == true, (r["name"] as? String) == best,
+              let img = UIImage(contentsOfFile: plain.path) else { continue }
+        out.append((inv.stream, best, img))
+    }
+    return out
+}
+
 final class LiveSession: ObservableObject, @unchecked Sendable {
     let stream: String
     let title: String
@@ -682,6 +796,45 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
     private var showN = SHOW_N0
 
     private(set) lazy var encoder = LiveEncoder { [weak self] seg in self?.enqueue(seg) }
+    /// The chat list's live tile: the camera's small picture, sealed and posted every few seconds (one at a time).
+    private let thumbQ = DispatchQueue(label: "live-thumb")
+    private var thumbBusy = false // under lock
+    private var thumbN: Int64 = 0 // on thumbQ
+
+    /// A small picture of the camera (the encoder's, every 3 s): to the relays for the chat list's tile.
+    private func postThumb(_ jpg: Data) {
+        let go: Bool = lock.withLock {
+            guard running, !thumbBusy else { return false }
+            thumbBusy = true
+            return true
+        }
+        guard go else { return }
+        thumbQ.async { [self] in
+            defer { lock.withLock { thumbBusy = false } }
+            let (ep, key) = lock.withLock { (epoch, keys[epoch]) }
+            guard let key else { return }
+            let fm = FileManager.default
+            let dir = fm.temporaryDirectory.appendingPathComponent("live-thumb", isDirectory: true)
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let plain = dir.appendingPathComponent("p")
+            let sealed = dir.appendingPathComponent("s")
+            defer {
+                try? fm.removeItem(at: plain)
+                try? fm.removeItem(at: sealed)
+            }
+            guard (try? jpg.write(to: plain)) != nil else { return }
+            thumbN += 1
+            let seed = LiveMe.current.identitySeed
+            guard let r = lvParse(SealCore.liveSealSegment(seed, stream, ep, thumbN, "", liveThumbKey(key), plain.path, sealed.path)),
+                  (r["ok"] as? Bool) == true, let name = r["name"] as? String, let bytes = try? Data(contentsOf: sealed),
+                  liveRelays().contains(where: { putBlob($0, name, bytes) }) else { return }
+            guard let text = lvString(["h": name, "n": NSNumber(value: thumbN)]),
+                  let c = lvParse(SealCore.liveComment(seed, stream, ep, key, "thumb", text)), (c["ok"] as? Bool) == true,
+                  let note = c["note"], let body = lvString(note) else { return }
+            let tag = liveThumbTag(stream)
+            for relay in relayURLs { DispatchQueue.global(qos: .utility).async { postJSON("\(relay)/typing/\(tag)", body) } }
+        }
+    }
 
     init?(audience: [LiveFriend], title: String, mode: LiveMode = .pick) {
         guard let s = lvParse(SealCore.liveNew()),
@@ -760,6 +913,7 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
 
     /// Camera, microphone (with `mic`), uploads, invites.
     func start(mic: Bool) {
+        encoder.onThumb = { [weak self] jpg in self?.postThumb(jpg) }
         encoder.start(mic: mic)
         Thread { [self] in makeList(0) }.start() // ready before the first segment is
         let up = Thread { [self] in upload() }
@@ -1324,6 +1478,7 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
     /// End the live: last pieces out, everyone told, pieces wiped from the relays shortly after.
     /// Blocking: call it off the main thread.
     func end() -> LiveSummary {
+        encoder.onThumb = nil
         lock.withLock {
             showingNow = nil
             encoder.showFrame = nil

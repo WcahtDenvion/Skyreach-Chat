@@ -2020,7 +2020,7 @@ struct ChatListView: View {
                         // friends live right now, and you're invited; then public lives anyone can watch
                         // Who is live: one clean row of pictures (friends, then one "public" circle),
                         // not a banner each and no second bar (owner 2026-12-05).
-                        LiveStrip(lives: lives.current, publicCount: lives.publicNow.count,
+                        LiveStrip(lives: lives.current, publicLives: lives.publicNow,
                                   onWatch: { inv in hideKeyboard(); onWatchLive(inv) },
                                   onPublic: { hideKeyboard(); onLiveNow() },
                                   // meetings I can join (not the one I'm in): first, with a blue ring

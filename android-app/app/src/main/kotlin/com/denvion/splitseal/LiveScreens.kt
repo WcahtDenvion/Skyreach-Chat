@@ -82,6 +82,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.animation.core.tween
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.animation.Crossfade
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.foundation.Image
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
@@ -111,6 +116,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.drawscope.Stroke
 import kotlinx.coroutines.Dispatchers
+import java.io.File
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -192,23 +198,42 @@ private val MeetRing = Brush.linearGradient(listOf(Color(0xFF2F9BF0), Color(0xFF
 /** The live ring: red into orange, the look people know a live by (steady, no blinking). */
 private val LiveRing = Brush.linearGradient(listOf(Color(0xFFFF2D55), Color(0xFFFF7A2F)))
 
+/** Public lives shown as tiles in the row; past this many, an "All lives" tile opens the rest. */
+private const val STRIP_PUBLIC_MAX = 12
+private val TileShape = RoundedCornerShape(18.dp)
+
 /**
- * Who is live right now: one clean row of round pictures under the search, newest first, scrolling
- * sideways however many there are (owner 2026-12-05: a banner each stacked up; then "UI sucks, we
- * need a clean look"). No header and no second bar: friends first, then, while public lives are on,
- * one "public" circle that opens them all. Tap to watch.
+ * Who is live right now: one clean row under the search, scrolling sideways (owner 2026-12-05: a
+ * clean look; 2026-12-10: "live in square mode ... more unique"). Each live is a rounded square
+ * showing the live itself (its newest picture, LiveThumbs in Live.kt: every 3 s), LIVE in its
+ * corner and the name under it: friends' lives first, then public ones anyone can watch. Meetings
+ * I can join keep their round blue ring. Tap to watch.
  */
 @Composable
 internal fun LiveStrip(
     lives: List<LiveInvite>,
-    publicCount: Int,
+    publicLives: List<LiveInvite>,
     onWatch: (LiveInvite) -> Unit,
     onPublic: () -> Unit,
     /** Meetings I was invited to and can join (Meet.kt): a blue ring instead of the live one. */
     meetings: List<MeetInvite> = emptyList(),
     onJoinMeeting: (MeetInvite) -> Unit = {},
 ) {
-    if (lives.isEmpty() && publicCount == 0 && meetings.isEmpty()) return
+    // friends' lives, then the public ones not already among them
+    val friends = lives.map { it.stream }.toSet()
+    val others = publicLives.filter { it.stream !in friends }
+    val tiles = lives + others.take(STRIP_PUBLIC_MAX)
+    if (tiles.isEmpty() && meetings.isEmpty()) return
+    val pics by LiveThumbs.pics.collectAsState()
+    val ctx = LocalContext.current
+    val showing by rememberUpdatedState(tiles)
+    LaunchedEffect(Unit) {
+        val dir = File(ctx.cacheDir, "live-tiles")
+        while (true) {
+            withContext(Dispatchers.IO) { runCatching { LiveThumbs.poll(showing, dir) } }
+            delay(3000)
+        }
+    }
     LazyRow(
         Modifier.fillMaxWidth().padding(top = 14.dp, bottom = 2.dp),
         contentPadding = PaddingValues(horizontal = 10.dp),
@@ -228,29 +253,69 @@ internal fun LiveStrip(
                 }
             }
         }
-        items(lives, key = { it.stream }) { inv ->
-            StripItem(inv.fromName, onClick = { onWatch(inv) }) { LiveAvatar(inv.fromName, 64.dp, live = true) }
-        }
-        if (publicCount > 0) item(key = "public") {
-            StripItem("$publicCount public", onClick = onPublic) {
+        items(tiles, key = { it.stream }) { inv -> LiveTile(inv, pics[inv.stream]) { onWatch(inv) } }
+        if (others.size > STRIP_PUBLIC_MAX) item(key = "all-lives") {
+            StripItem("All lives", onClick = onPublic, width = 88.dp, gap = 8.dp) {
                 Box(
-                    Modifier.size(64.dp).clip(CircleShape).background(Color(0xFFF1F3F5)),
+                    Modifier.size(78.dp).clip(TileShape).background(Color(0xFFF1F3F5)),
                     contentAlignment = Alignment.Center,
-                ) { Icon(Icons.Filled.Public, "Public lives", tint = LiveInk, modifier = Modifier.size(28.dp)) }
+                ) { Icon(Icons.Filled.Public, "All public lives", tint = LiveInk, modifier = Modifier.size(28.dp)) }
+            }
+        }
+    }
+}
+
+/**
+ * One live in the row: a rounded square in the red-orange live ring showing the live's newest
+ * picture (fading in as each new one comes; the streamer's initial until the first, and for a
+ * screen live), LIVE in the top corner and, for a public live, how many watch.
+ */
+@Composable
+private fun LiveTile(inv: LiveInvite, pic: ImageBitmap?, onClick: () -> Unit) {
+    StripItem(inv.fromName, onClick = onClick, width = 88.dp, gap = 8.dp) {
+        Box(Modifier.size(78.dp).border(2.dp, LiveRing, TileShape).padding(3.dp).clip(RoundedCornerShape(15.dp))) {
+            Crossfade(pic, animationSpec = tween(450), label = "live tile") { p ->
+                if (p != null) {
+                    Image(p, "${inv.fromName}'s live", contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                } else {
+                    Box(Modifier.fillMaxSize().background(Color(0xFFF1F3F5)), contentAlignment = Alignment.Center) {
+                        Avatar(inv.fromName, 44.dp)
+                    }
+                }
+            }
+            Text(
+                "LIVE", color = Color.White, fontSize = 8.sp, lineHeight = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.6.sp,
+                modifier = Modifier.align(Alignment.TopStart).padding(5.dp).clip(RoundedCornerShape(4.dp))
+                    .background(LiveRing).padding(horizontal = 5.dp, vertical = 2.dp),
+            )
+            if (inv.viewers > 0) Row(
+                Modifier.align(Alignment.BottomStart).padding(5.dp).clip(RoundedCornerShape(4.dp))
+                    .background(Color(0x8C000000)).padding(horizontal = 4.dp, vertical = 1.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.Filled.Visibility, null, tint = Color.White, modifier = Modifier.size(9.dp))
+                Spacer(Modifier.width(2.dp))
+                Text("${inv.viewers}", color = Color.White, fontSize = 8.sp, lineHeight = 10.sp, fontWeight = FontWeight.SemiBold)
             }
         }
     }
 }
 
 @Composable
-private fun StripItem(label: String, onClick: () -> Unit, picture: @Composable () -> Unit) {
+private fun StripItem(
+    label: String,
+    onClick: () -> Unit,
+    width: Dp = 76.dp,
+    gap: Dp = 12.dp,
+    picture: @Composable () -> Unit,
+) {
     Column(
-        Modifier.width(76.dp).clip(RoundedCornerShape(14.dp)).clickable(onClick = onClick)
+        Modifier.width(width).clip(RoundedCornerShape(14.dp)).clickable(onClick = onClick)
             .padding(top = 4.dp, bottom = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         picture()
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(gap))
         Text(
             label, color = Color(0xFF3B4650), fontSize = 12.sp, maxLines = 1,
             overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center,

@@ -1,6 +1,7 @@
 package com.denvion.splitseal
 
 import android.annotation.SuppressLint
+import android.graphics.Bitmap
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioRecord
@@ -60,6 +61,55 @@ internal const val LIVE_PART_SEGMENTS = 60
 private const val FPS = 24
 /** Screen lives: games move fast, and a still screen costs nothing (the encoder repeats frames). */
 private const val SCREEN_FPS = 30
+/** The chat list's live tile (Live.kt LiveThumbs): a square picture this many pixels a side, this often. */
+internal const val LIVE_THUMB_SIDE = 200
+private const val LIVE_THUMB_EVERY_US = 3_000_000L
+
+/**
+ * A small square picture of a camera frame (the middle of it, upright as viewers see it), for the
+ * chat list's live tile. Reads the frame's planes directly, one source pixel per picture pixel, so
+ * it takes a few milliseconds. Turns as [LiveEncoder]'s copyYuvTurned does.
+ */
+private fun thumbOf(img: ImageProxy, rot: Int): Bitmap {
+    val sw = img.width
+    val sh = img.height
+    val sideways = rot == 90 || rot == 270
+    val upW = if (sideways) sh else sw
+    val upH = if (sideways) sw else sh
+    val c = minOf(upW, upH)
+    val ox = (upW - c) / 2
+    val oy = (upH - c) / 2
+    val yP = img.planes[0]
+    val uP = img.planes[1]
+    val vP = img.planes[2]
+    val yB = yP.buffer
+    val uB = uP.buffer
+    val vB = vP.buffer
+    val side = LIVE_THUMB_SIDE
+    val px = IntArray(side * side)
+    for (i in 0 until side) {
+        val y = oy + ((i * 2 + 1) * c) / (2 * side)
+        for (j in 0 until side) {
+            val x = ox + ((j * 2 + 1) * c) / (2 * side)
+            val sx: Int
+            val sy: Int
+            when (rot) {
+                90 -> { sx = y; sy = sh - 1 - x }
+                180 -> { sx = sw - 1 - x; sy = sh - 1 - y }
+                270 -> { sx = sw - 1 - y; sy = x }
+                else -> { sx = x; sy = y }
+            }
+            val lum = yB.get(sy * yP.rowStride + sx * yP.pixelStride).toInt() and 0xFF
+            val u = (uB.get((sy / 2) * uP.rowStride + (sx / 2) * uP.pixelStride).toInt() and 0xFF) - 128
+            val v = (vB.get((sy / 2) * vP.rowStride + (sx / 2) * vP.pixelStride).toInt() and 0xFF) - 128
+            val r = (lum + 1.402f * v).toInt().coerceIn(0, 255)
+            val g = (lum - 0.344f * u - 0.714f * v).toInt().coerceIn(0, 255)
+            val b = (lum + 1.772f * u).toInt().coerceIn(0, 255)
+            px[i * side + j] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+        }
+    }
+    return Bitmap.createBitmap(px, side, side, Bitmap.Config.ARGB_8888)
+}
 private const val AUDIO_RATE = 44_100
 
 internal class LiveFrame(val track: Int, val key: Boolean, val ptsUs: Long, val data: ByteArray)
@@ -174,6 +224,10 @@ internal class LiveEncoder(private val onSegment: (ByteArray) -> Unit) {
     /** Fed from a Surface (screen capture) instead of camera images: frame times come from the display clock. */
     @Volatile private var fromSurface = false
 
+    /** Gets a small square picture of the camera every few seconds (the chat list's live tile); null: none. */
+    @Volatile var onThumb: ((Bitmap) -> Unit)? = null
+    private var thumbAtUs = -LIVE_THUMB_EVERY_US
+
     @Volatile private var asc: ByteArray? = null
     @Volatile private var audioOn = false
     /** Mutes my microphone only: a screen live keeps the game's own sound. */
@@ -222,6 +276,12 @@ internal class LiveEncoder(private val onSegment: (ByteArray) -> Unit) {
             val sideways = rot == 90 || rot == 270
             val w = if (sideways) sh else sw
             val h = if (sideways) sw else sh
+            onThumb?.let { give ->
+                if (t - thumbAtUs >= LIVE_THUMB_EVERY_US) {
+                    thumbAtUs = t
+                    runCatching { thumbOf(image, rot) }.getOrNull()?.let(give)
+                }
+            }
             synchronized(lock) {
                 if (video == null || w != vw || h != vh) startVideo(w, h) // first frame, or the camera flipped
             }

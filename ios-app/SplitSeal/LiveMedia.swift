@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import CoreImage
 import CoreMedia
 import UIKit
 import VideoToolbox
@@ -226,6 +227,10 @@ private func hostUs(_ t: CMTime, since t0: UInt64) -> Int64 {
 
 /// The streamer's side: camera and microphone in, half-second segments out (`onSegment`, on
 /// the cutter's queue). Owns the capture session; the host screen shows `session` as its preview.
+/// The chat list's live tile (Live.swift LiveThumbs): a square picture this many pixels a side, this often.
+let LIVE_THUMB_SIDE = 200
+private let LIVE_THUMB_EVERY_US: Int64 = 3_000_000
+
 final class LiveEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
     AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
     let session = AVCaptureSession()
@@ -240,6 +245,8 @@ final class LiveEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
 
     // guarded by lock
     private var running = true
+    /// Gets a small square JPEG of the camera every few seconds (the chat list's live tile); nil: none.
+    private var thumbSink: ((Data) -> Void)?
     private var pending: [LiveFrame] = []
     private var sps: Data?
     private var pps: Data?
@@ -432,6 +439,31 @@ final class LiveEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
 
     // ── video ──
 
+    /// Who gets the camera's small square picture every 3 s (the chat list's live tile); nil: nobody.
+    var onThumb: ((Data) -> Void)? {
+        get { lock.withLock { thumbSink } }
+        set { lock.withLock { thumbSink = newValue } }
+    }
+    // on the video queue
+    private var thumbAtUs: Int64 = -LIVE_THUMB_EVERY_US
+    private lazy var thumbContext = CIContext()
+
+    /// The middle of a camera frame (upright, as viewers see it), LIVE_THUMB_SIDE square, as a JPEG.
+    private func thumbJPEG(_ px: CVPixelBuffer) -> Data? {
+        let img = CIImage(cvPixelBuffer: px)
+        let e = img.extent
+        let side = min(e.width, e.height)
+        guard side > 0 else { return nil }
+        let crop = img.cropped(to: CGRect(x: e.midX - side / 2, y: e.midY - side / 2, width: side, height: side))
+        let s = CGFloat(LIVE_THUMB_SIDE) / side
+        let small = crop
+            .transformed(by: CGAffineTransform(translationX: -crop.extent.minX, y: -crop.extent.minY))
+            .transformed(by: CGAffineTransform(scaleX: s, y: s))
+        let out = CGRect(x: 0, y: 0, width: LIVE_THUMB_SIDE, height: LIVE_THUMB_SIDE)
+        guard let cg = thumbContext.createCGImage(small, from: out) else { return nil }
+        return UIImage(cgImage: cg).jpegData(compressionQuality: 0.72)
+    }
+
     func captureOutput(_ output: AVCaptureOutput, didOutput sb: CMSampleBuffer, from connection: AVCaptureConnection) {
         if output is AVCaptureAudioDataOutput {
             onAudio(sb)
@@ -440,6 +472,10 @@ final class LiveEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
         guard isRunning, let px = CMSampleBufferGetImageBuffer(sb) else { return }
         let t = hostUs(CMSampleBufferGetPresentationTimeStamp(sb), since: t0)
         if t - lastFrameUs < 1_000_000 / Int64(LIVE_FPS) - 8_000 { return } // keep to ~24 fps
+        if let give = onThumb, t - thumbAtUs >= LIVE_THUMB_EVERY_US {
+            thumbAtUs = t
+            if let jpg = thumbJPEG(px) { give(jpg) }
+        }
         let w = CVPixelBufferGetWidth(px) & ~1
         let h = CVPixelBufferGetHeight(px) & ~1
         let size = lock.withLock { (vw, vh) }

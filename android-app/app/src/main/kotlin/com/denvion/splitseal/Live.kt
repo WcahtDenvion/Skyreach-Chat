@@ -1,6 +1,10 @@
 package com.denvion.splitseal
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import android.content.Intent
 import android.media.projection.MediaProjection
 import android.os.SystemClock
@@ -189,6 +193,80 @@ internal class LiveInvite(
 private class LivesVersion(lives: Map<String, LiveInvite>) : Map<String, LiveInvite> by lives {
     override fun equals(other: Any?) = this === other
     override fun hashCode() = System.identityHashCode(this)
+}
+
+// ─────────────── the chat list's live tile (owner 2026-12-10: "live in square mode") ───────────────
+//
+// Each live in the row at the top of the chats is a square showing the live: a small picture of the
+// streamer's camera (LiveMedia.kt thumbOf, 200 x 200, a ~10 KB JPEG) every 3 s. The streamer seals
+// it (seal-ffi live segment: signed, under a key made from the live's key, so it can't pass for a
+// segment) and puts it on the nearest relay's blob store; a tiny note, sealed and signed like a
+// viewer's message, names the newest one on every relay's short-lived store
+// (POST /typing/<tag>, the tag made from the live's id). The chat list looks every 3 s for each
+// live it shows, checks the note and the picture are the streamer's, and shows it. Screen lives
+// have no camera picture: their tile shows the streamer's initial. Nothing changes on the relays.
+
+private fun liveTagged(domain: String, hex: String): String {
+    val d = java.security.MessageDigest.getInstance("SHA-256")
+    d.update(domain.toByteArray(Charsets.UTF_8))
+    d.update(hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray())
+    return d.digest().joinToString("") { "%02x".format(it) }
+}
+
+/** The relay tag a live's tile pictures are named under, and the key they're sealed with. */
+internal fun liveThumbTag(stream: String) = liveTagged("DSCP-2/live-thumb", stream)
+internal fun liveThumbKey(key: String) = liveTagged("DSCP-2/live-thumb-key", key)
+
+/** The chat list's side: each live's newest tile picture, by stream. */
+internal object LiveThumbs {
+    val pics = MutableStateFlow<Map<String, ImageBitmap>>(emptyMap())
+    /** stream -> the picture (its blob name) shown now. */
+    private val shown = ConcurrentHashMap<String, String>()
+
+    /** Look once for these lives' newest pictures. Blocking: an IO thread. */
+    fun poll(lives: List<LiveInvite>, dir: File) {
+        dir.mkdirs()
+        val relay = Pieces.relays().firstOrNull() ?: return
+        for (inv in lives) {
+            if (inv.keys.isEmpty()) continue
+            val body = httpGet("$relay/inbox-since/${liveThumbTag(inv.stream)}/0") ?: continue
+            val notes = runCatching { JSONObject(body).optJSONArray("typing") }.getOrNull() ?: continue
+            var bestN = -1L
+            var best = ""
+            for (i in 0 until notes.length()) {
+                val note = notes.optJSONObject(i)?.toString() ?: continue
+                val r = runCatching { JSONObject(SealCore.liveOpenComment(inv.stream, inv.keysJson(), note)) }.getOrNull() ?: continue
+                if (!r.optBoolean("ok") || r.optString("from") != inv.from || r.optString("name") != "thumb") continue
+                val t = runCatching { JSONObject(r.optString("text")) }.getOrNull() ?: continue
+                val name = t.optString("h")
+                val n = t.optLong("n")
+                if (name.length == 64 && n > bestN) {
+                    bestN = n
+                    best = name
+                }
+            }
+            if (best.isEmpty() || shown[inv.stream] == best) continue
+            if (!Pieces.fetchInto(dir, best, 0)) continue
+            val sealed = File(dir, best)
+            val out = File(dir, "t-${System.nanoTime()}")
+            try {
+                val keys = JSONObject().apply { for ((e, k) in inv.keys) put(e.toString(), liveThumbKey(k)) }.toString()
+                val r = JSONObject(SealCore.liveOpenSegment(inv.stream, inv.from, keys, sealed.path, out.path))
+                if (!r.optBoolean("ok") || r.optString("name") != best) continue
+                val b = BitmapFactory.decodeFile(out.path) ?: continue
+                shown[inv.stream] = best
+                pics.update { it + (inv.stream to b.asImageBitmap()) }
+            } catch (_: Exception) {
+            } finally {
+                sealed.delete()
+                out.delete()
+            }
+        }
+        // lives that ended go from the row and their pictures with them
+        val now = lives.map { it.stream }.toSet()
+        if (pics.value.keys.any { it !in now }) pics.update { m -> m.filterKeys { it in now } }
+        shown.keys.retainAll(now)
+    }
 }
 
 internal object LiveInvites {
@@ -545,6 +623,44 @@ internal class LiveSession(
     val encoder = LiveEncoder { seg -> enqueue(seg) }
     /** The camera (a camera live), or the screen (a screen live, once the service has the projection). */
     val camera: LiveCamera? = if (sharing) null else LiveCamera(app, encoder)
+    /** The chat list's live tile: the camera's small picture, sealed and posted every few seconds (one at a time). */
+    private val thumbWork = Executors.newSingleThreadExecutor { r -> Thread(r, "live-thumb").apply { isDaemon = true } }
+    private val thumbPost = Executors.newSingleThreadExecutor { r -> Thread(r, "live-thumb-post").apply { isDaemon = true } }
+    private val thumbBusy = AtomicBoolean(false)
+    @Volatile private var thumbN = 0L
+
+    /** A small picture of the camera (the encoder's, every 3 s): to the relays for the chat list's tile. */
+    private fun postThumb(b: Bitmap) {
+        if (!running.get() || !thumbBusy.compareAndSet(false, true)) return
+        runCatching {
+            thumbWork.execute {
+                val dir = File(app.cacheDir, "live-thumb").apply { mkdirs() }
+                val plain = File(dir, "p")
+                val sealed = File(dir, "s")
+                try {
+                    val ep = epoch
+                    val key = keys[ep] ?: return@execute
+                    plain.outputStream().use { b.compress(Bitmap.CompressFormat.JPEG, 72, it) }
+                    thumbN += 1
+                    val r = JSONObject(SealCore.liveSealSegment(LiveMe.identitySeed, stream, ep, thumbN, "", liveThumbKey(key), plain.path, sealed.path))
+                    if (!r.optBoolean("ok")) return@execute
+                    val name = r.optString("name")
+                    if (!Pieces.upload(name, sealed, 0)) return@execute
+                    val c = JSONObject(SealCore.liveComment(LiveMe.identitySeed, stream, ep, key, "thumb", JSONObject().put("h", name).put("n", thumbN).toString()))
+                    if (!c.optBoolean("ok")) return@execute
+                    val note = c.getJSONObject("note").toString()
+                    val tag = liveThumbTag(stream)
+                    for (relay in Server.relays) runCatching { thumbPost.execute { httpPost("$relay/typing/$tag", note) } }
+                } catch (e: Exception) {
+                    Log.w(TAG, "tile picture not sent: ${e.message}")
+                } finally {
+                    plain.delete()
+                    sealed.delete()
+                    thumbBusy.set(false)
+                }
+            }
+        }.onFailure { thumbBusy.set(false) }
+    }
     @Volatile private var screen: LiveScreenCapture? = null
 
     init {
@@ -728,6 +844,7 @@ internal class LiveSession(
     }
 
     private fun start() {
+        encoder.onThumb = { b -> postThumb(b) }
         Thread({ makeList(0) }, "live-list").start() // ready before the first segment is
         uploader.start()
         Thread({ notify(audience.value, 0, keys[0]!!, meta()) }, "live-invite").start()
@@ -1157,6 +1274,9 @@ internal class LiveSession(
         encoder.showFrame = null
         fastSeal.shutdownNow()
         fastPosters.values.forEach { it.shutdownNow() }
+        encoder.onThumb = null
+        thumbWork.shutdownNow()
+        thumbPost.shutdown()
         showSender.shutdownNow()
         screen?.stop() // the screen stops feeding the encoder before the encoder goes
         camera?.stop()

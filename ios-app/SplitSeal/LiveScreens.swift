@@ -80,20 +80,33 @@ struct LiveBanner: View {
 private let liveRing = LinearGradient(colors: [Color(red: 1, green: 0.18, blue: 0.33), Color(red: 1, green: 0.48, blue: 0.18)],
                                       startPoint: .topLeading, endPoint: .bottomTrailing)
 
-/// Who is live right now: one clean row of round pictures under the search, newest first, scrolling
-/// sideways however many there are (owner 2026-12-05: a banner each stacked up; then "UI sucks, we
-/// need a clean look"). No header and no second bar: friends first, then, while public lives are on,
-/// one "public" circle that opens them all. Tap to watch.
+/// Public lives shown as tiles in the row; past this many, an "All lives" tile opens the rest.
+private let STRIP_PUBLIC_MAX = 12
+
+/// Who is live right now: one clean row under the search, scrolling sideways (owner 2026-12-05: a clean
+/// look; 2026-12-10: "live in square mode ... more unique"). Each live is a rounded square showing the live
+/// itself (its newest picture, LiveThumbs in Live.swift: every 3 s), LIVE in its corner and the name under
+/// it: friends' lives first, then public ones anyone can watch. Meetings I can join keep their round blue
+/// ring. Tap to watch. (Mirror of Android's LiveStrip.)
 struct LiveStrip: View {
     let lives: [LiveInvite]
-    let publicCount: Int
+    let publicLives: [LiveInvite]
     let onWatch: (LiveInvite) -> Void
     let onPublic: () -> Void
     /// Meetings I'm invited to and can join now (Meet.swift): first, with a blue ring.
     var meetings: [MeetInvite] = []
     var onJoinMeeting: (MeetInvite) -> Void = { _ in }
+    @ObservedObject private var thumbs = LiveThumbs.shared
+
+    /// Public lives not already among my friends' (a friend's public live shows once).
+    private var others: [LiveInvite] {
+        let friends = Set(lives.map(\.stream))
+        return publicLives.filter { !friends.contains($0.stream) }
+    }
+
     var body: some View {
-        if !lives.isEmpty || publicCount > 0 || !meetings.isEmpty {
+        let tiles = lives + Array(others.prefix(STRIP_PUBLIC_MAX))
+        if !tiles.isEmpty || !meetings.isEmpty {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 2) {
                     ForEach(meetings) { inv in
@@ -101,14 +114,15 @@ struct LiveStrip: View {
                             MeetRingAvatar(name: inv.fromName, size: 64)
                         }
                     }
-                    ForEach(lives) { inv in
-                        LiveStripItem(label: inv.fromName, action: { onWatch(inv) }) {
-                            LiveAvatar(name: inv.fromName, size: 64, live: true)
+                    ForEach(tiles) { inv in
+                        LiveStripItem(label: inv.fromName, width: 88, gap: 8, action: { onWatch(inv) }) {
+                            LiveTile(name: inv.fromName, pic: thumbs.pics[inv.stream], viewers: inv.viewers)
                         }
                     }
-                    if publicCount > 0 {
-                        LiveStripItem(label: "\(publicCount) public", action: onPublic) {
-                            Circle().fill(Color(red: 0.945, green: 0.953, blue: 0.961)).frame(width: 64, height: 64)
+                    if others.count > STRIP_PUBLIC_MAX {
+                        LiveStripItem(label: "All lives", width: 88, gap: 8, action: onPublic) {
+                            RoundedRectangle(cornerRadius: 18).fill(Color(red: 0.945, green: 0.953, blue: 0.961))
+                                .frame(width: 78, height: 78)
                                 .overlay(Image(systemName: "globe").font(.system(size: 26)).foregroundColor(.dvInk))
                         }
                     }
@@ -116,22 +130,75 @@ struct LiveStrip: View {
                 .padding(.horizontal, 10)
             }
             .padding(.top, 14).padding(.bottom, 2)
+            // each live's newest picture, every 3 s while the row is on screen
+            .task(id: tiles.map(\.stream)) {
+                while !Task.isCancelled {
+                    await LiveThumbs.shared.poll(tiles)
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                }
+            }
         }
+    }
+}
+
+/// One live in the row: a rounded square in the red-orange live ring showing the live's newest picture
+/// (fading in as each new one comes; the streamer's initial until the first, and for a screen live), LIVE
+/// in the top corner and, for a public live, how many watch.
+private struct LiveTile: View {
+    let name: String
+    let pic: UIImage?
+    let viewers: Int
+    var body: some View {
+        ZStack {
+            Color(red: 0.945, green: 0.953, blue: 0.961)
+            if let pic {
+                Image(uiImage: pic).resizable().scaledToFill()
+                    .id(ObjectIdentifier(pic))
+                    .transition(.opacity)
+            } else {
+                Avatar(name, 44)
+            }
+        }
+        .frame(width: 72, height: 72)
+        .clipShape(RoundedRectangle(cornerRadius: 15))
+        .animation(.easeInOut(duration: 0.45), value: pic.map { ObjectIdentifier($0) })
+        .overlay(alignment: .topLeading) {
+            Text("LIVE").font(.system(size: 8, weight: .bold)).kerning(0.6).foregroundColor(.white)
+                .padding(.horizontal, 5).padding(.vertical, 2)
+                .background(liveRing).clipShape(RoundedRectangle(cornerRadius: 4))
+                .padding(5)
+        }
+        .overlay(alignment: .bottomLeading) {
+            if viewers > 0 {
+                HStack(spacing: 2) {
+                    Image(systemName: "eye.fill").font(.system(size: 7))
+                    Text("\(viewers)").font(.system(size: 8, weight: .semibold))
+                }
+                .foregroundColor(.white)
+                .padding(.horizontal, 4).padding(.vertical, 1)
+                .background(Color.black.opacity(0.55)).clipShape(RoundedRectangle(cornerRadius: 4))
+                .padding(5)
+            }
+        }
+        .padding(3)
+        .overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(liveRing, lineWidth: 2))
     }
 }
 
 private struct LiveStripItem<Picture: View>: View {
     let label: String
+    var width: CGFloat = 76
+    var gap: CGFloat = 12
     let action: () -> Void
     @ViewBuilder let picture: () -> Picture
     var body: some View {
         Button(action: action) {
-            VStack(spacing: 12) {
+            VStack(spacing: gap) {
                 picture()
                 Text(label).font(.system(size: 12)).foregroundColor(Color(red: 0.23, green: 0.27, blue: 0.31))
-                    .lineLimit(1).frame(width: 68)
+                    .lineLimit(1).frame(width: width - 8)
             }
-            .frame(width: 76).padding(.top, 4).padding(.bottom, 8)
+            .frame(width: width).padding(.top, 4).padding(.bottom, 8)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
