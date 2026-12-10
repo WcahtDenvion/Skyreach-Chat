@@ -307,7 +307,7 @@ internal fun ChatListScreen(
                 Modifier.weight(1f),
                 state = listState,
                 // clear the tab bar so the last row stays tappable
-                contentPadding = PaddingValues(bottom = 76.dp),
+                contentPadding = PaddingValues(bottom = 100.dp),
             ) {
                 item {
                     Text(

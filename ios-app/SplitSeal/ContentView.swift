@@ -2066,7 +2066,7 @@ struct ChatListView: View {
                             .frame(maxWidth: .infinity).padding(.horizontal, 40).padding(.vertical, 48)
                         }
                         // clear the tab bar so the last row stays tappable
-                        Color.clear.frame(height: 76)
+                        Color.clear.frame(height: 100)
                     }
                 }
                 // Scrolling the list means reading it: the keyboard goes.
@@ -2148,27 +2148,29 @@ private struct ChatListRow: View {
     }
 }
 
-/// The tab bar, iPhone style (owner 12-10: "clean ios style"): full width along the bottom on the system's
-/// bar material (what scrolls under it shows through, blurred; it runs on under the home indicator), a
-/// hairline on top, no shapes or shadows. A tab is an outline symbol and a small label in grey; the open
-/// one turns blue with the filled symbol. It overlays the content (the lists pad their bottom for it).
+/// The tab bar, as WhatsApp's on a new iPhone (owner 12-10, with its screenshot: "see how clean"): a frosted
+/// capsule floating over the bottom of the list (`.ultraThinMaterial` blurs what scrolls under it), a faint
+/// edge and shadow. Each tab is a black outline symbol over its label; the open one has the filled symbol
+/// and sits on a soft grey capsule that fills its slot. It overlays the content (the lists pad for it).
 private struct BottomBar: View {
     let tab: Int
     let onTab: (Int) -> Void
     var chatBadge: Int = 0
     var settingsAlert: Bool = false
     var body: some View {
-        VStack(spacing: 0) {
-            Rectangle().fill(Color(uiColor: .separator)).frame(height: 0.5)
-            HStack(spacing: 0) {
-                NavItem(icon: "person.crop.circle", label: "Contacts", active: tab == TAB_CONTACTS) { onTab(TAB_CONTACTS) }
-                NavItem(icon: "phone", label: "Calls", active: tab == TAB_CALLS) { onTab(TAB_CALLS) }
-                NavItem(icon: "bubble.left.and.bubble.right", label: "Chats", active: tab == TAB_CHATS, badge: chatBadge) { onTab(TAB_CHATS) }
-                NavItem(icon: "gearshape", label: "Settings", active: tab == TAB_SETTINGS, dot: settingsAlert) { onTab(TAB_SETTINGS) }
-            }
-            .padding(.top, 7).padding(.bottom, 2)
+        HStack(spacing: 0) {
+            NavItem(icon: "person.2", label: "Contacts", active: tab == TAB_CONTACTS) { onTab(TAB_CONTACTS) }
+            NavItem(icon: "phone", label: "Calls", active: tab == TAB_CALLS) { onTab(TAB_CALLS) }
+            NavItem(icon: "bubble.left.and.bubble.right", label: "Chats", active: tab == TAB_CHATS, badge: chatBadge) { onTab(TAB_CHATS) }
+            NavItem(icon: "gearshape", label: "Settings", active: tab == TAB_SETTINGS, dot: settingsAlert) { onTab(TAB_SETTINGS) }
         }
-        .background(.bar)
+        .padding(5)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.dvInk.opacity(0.12), lineWidth: 0.5))
+        // faint: the glass is see-through, so a strong shadow greys the whole bar
+        .shadow(color: .black.opacity(0.08), radius: 12, y: 4)
+        .padding(.horizontal, 14)
+        .padding(.bottom, 4)
     }
 }
 
@@ -2179,23 +2181,27 @@ private struct NavItem: View {
     var dot: Bool = false
     let onTap: () -> Void
     var body: some View {
-        VStack(spacing: 2) {
-            Image(systemName: active ? icon + ".fill" : icon).font(.system(size: 23))
+        VStack(spacing: 3) {
+            Image(systemName: active ? icon + ".fill" : icon).font(.system(size: 22))
                 .frame(height: 28)
                 .overlay(alignment: .topTrailing) {
                     if badge > 0 || dot {
                         Text(dot && badge == 0 ? "!" : (badge > 99 ? "99+" : "\(badge)"))
-                            .font(.system(size: 11, weight: .semibold)).foregroundColor(.white)
-                            .padding(.horizontal, 5).frame(minWidth: 18, minHeight: 18)
-                            .background(Color.dvBadge).clipShape(Capsule())
-                            .offset(x: 12, y: -3)
+                            .font(.system(size: 12, weight: .semibold)).foregroundColor(.white)
+                            .padding(.horizontal, 5).frame(minWidth: 20, minHeight: 20)
+                            .background(dot && badge == 0 ? Color.dvBadge : Color.dvBlue).clipShape(Capsule())
+                            .offset(x: 14, y: -4)
                     }
                 }
-            Text(label).font(.system(size: 10, weight: .medium))
+            Text(label).font(.system(size: 12.5, weight: active ? .semibold : .regular)).lineLimit(1)
         }
-        .foregroundColor(active ? .dvBlue : Color(uiColor: .systemGray))
+        .foregroundColor(.dvInk)
         .frame(maxWidth: .infinity)
-        .contentShape(Rectangle())
+        .padding(.top, 7).padding(.bottom, 6)
+        // the soft capsule fades in under the tab that opens
+        .background(active ? Color.dvInk.opacity(0.08) : Color.clear, in: Capsule())
+        .animation(.easeOut(duration: 0.18), value: active)
+        .contentShape(Capsule())
         .onTapGesture(perform: onTap)
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(active ? [.isButton, .isSelected] : .isButton)
@@ -2303,7 +2309,7 @@ struct ProfileView: View {
                                 .background(host.isEmpty ? Color(hex: 0xCBD3DA) : Color.dvBlue)
                                 .clipShape(RoundedRectangle(cornerRadius: 12))
                         }.disabled(host.isEmpty)
-                        Color.clear.frame(height: 72) // clear the tab bar
+                        Color.clear.frame(height: 100) // clear the tab bar
                     }
                     .padding(20)
                 }

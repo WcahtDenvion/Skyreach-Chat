@@ -21,6 +21,7 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.expandVertically
@@ -82,6 +83,11 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.addPathNodes
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -118,9 +124,9 @@ internal val BarActive = Color(0x1A101720)  // pill behind the selected tab (sof
 internal val BarEdge = Color(0x99FFFFFF)    // hairline highlight around the glass
 internal val BarShadow = Color(0x26000000)  // soft drop shadow (API 28+ honours the colour)
 internal val BadgeRed = Color(0xFFF03D3D)
-/** The tab bar's unselected grey and its top hairline (iOS: systemGray, separator). */
-internal val TabGrey = Color(0xFF8E8E93)
-internal val TabHairline = Color(0x4D3C3C43)
+/** The tab bar: the soft capsule under the open tab, and the glass capsule's faint edge. */
+internal val TabSelected = Color(0x14101720)
+internal val TabEdge = Color(0x1F101720)
 
 /**
  * Frosted-glass for the floating bar, matching iOS `.ultraThinMaterial`: whatever scrolls
@@ -2108,10 +2114,11 @@ private suspend fun sendLiveSummary(store: Store, identity: JSONObject, s: LiveS
 }
 
 /**
- * The tab bar, iPhone style (owner 12-10: "clean ios style"): full width along the bottom, frosted
- * (what scrolls under it shows through, blurred), a hairline on top, no shapes or shadows. A tab is
- * an outline icon and a small label in grey; the open one turns blue with a filled icon. It overlays
- * the content (the lists pad their bottom for it).
+ * The tab bar, as WhatsApp's on a new iPhone (owner 12-10, with its screenshot: "see how clean"): a
+ * frosted capsule floating over the bottom of the list (what scrolls under it shows through,
+ * blurred), a faint edge and shadow. Each tab is a black outline icon over its label; the open one
+ * has the filled icon and sits on a soft grey capsule that fills its slot. It overlays the content
+ * (the lists pad their bottom for it).
  */
 @Composable
 internal fun BottomBar(
@@ -2121,18 +2128,34 @@ internal fun BottomBar(
     chatBadge: Int = 0,
     settingsAlert: Boolean = false,
 ) {
-    Column(Modifier.fillMaxWidth().hazeChild(state = hazeState, style = Glass)) {
-        Box(Modifier.fillMaxWidth().height(0.5.dp).background(TabHairline))
-        Row(
-            Modifier.fillMaxWidth().padding(top = 7.dp, bottom = 5.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            NavItem(Icons.Filled.AccountCircle, Icons.Outlined.AccountCircle, "Contacts", tab == TAB_CONTACTS) { onTab(TAB_CONTACTS) }
-            NavItem(Icons.Filled.Phone, Icons.Outlined.Phone, "Calls", tab == TAB_CALLS) { onTab(TAB_CALLS) }
-            NavItem(Icons.Filled.Forum, Icons.Outlined.Forum, "Chats", tab == TAB_CHATS, badge = chatBadge) { onTab(TAB_CHATS) }
-            NavItem(Icons.Filled.Settings, Icons.Outlined.Settings, "Settings", tab == TAB_SETTINGS, dot = settingsAlert) { onTab(TAB_SETTINGS) }
-        }
+    Row(
+        Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, bottom = 10.dp)
+            // faint: the glass is see-through, so a strong shadow greys the whole bar
+            .shadow(14.dp, CircleShape, clip = false, ambientColor = BarShadow, spotColor = BarShadow)
+            .hazeChild(state = hazeState, shape = CircleShape, style = Glass)
+            .border(0.5.dp, TabEdge, CircleShape)
+            .padding(5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        NavItem(Icons.Filled.People, Icons.Outlined.People, "Contacts", tab == TAB_CONTACTS) { onTab(TAB_CONTACTS) }
+        NavItem(Icons.Filled.Phone, PhoneOutline, "Calls", tab == TAB_CALLS) { onTab(TAB_CALLS) }
+        NavItem(Icons.Filled.Forum, Icons.Outlined.Forum, "Chats", tab == TAB_CHATS, badge = chatBadge) { onTab(TAB_CHATS) }
+        NavItem(Icons.Filled.Settings, Icons.Outlined.Settings, "Settings", tab == TAB_SETTINGS, dot = settingsAlert) { onTab(TAB_SETTINGS) }
     }
+}
+
+/** An outline handset for the Calls tab (Material's is solid only): the same shape, drawn as a line. */
+private val PhoneOutline: ImageVector by lazy {
+    ImageVector.Builder("PhoneOutline", 24.dp, 24.dp, 24f, 24f).addPath(
+        pathData = addPathNodes(
+            "M6.62,10.79c1.44,2.83 3.76,5.14 6.59,6.59l2.2,-2.2c0.27,-0.27 0.67,-0.36 1.02,-0.24 " +
+                "1.12,0.37 2.33,0.57 3.57,0.57 0.55,0 1,0.45 1,1V20c0,0.55 -0.45,1 -1,1 -9.39,0 -17,-7.61 " +
+                "-17,-17 0,-0.55 0.45,-1 1,-1h3.5c0.55,0 1,0.45 1,1 0,1.25 0.2,2.45 0.57,3.57 0.11,0.35 " +
+                "0.03,0.74 -0.25,1.02l-2.2,2.2z",
+        ),
+        fill = null, stroke = SolidColor(Color.Black), strokeLineWidth = 1.6f,
+        strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round,
+    ).build()
 }
 
 /** One tab: the whole slot is the tap target, with no ripple (as on an iPhone). */
@@ -2146,33 +2169,37 @@ private fun RowScope.NavItem(
     dot: Boolean = false,
     onClick: () -> Unit,
 ) {
-    val c = if (active) Blue else TabGrey
+    // the soft capsule fades in under the tab that opens
+    val under by animateColorAsState(if (active) TabSelected else Color.Transparent, tween(180), label = "tab")
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier
             .weight(1f)
+            .clip(CircleShape)
+            .background(under)
             .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = onClick)
-            .semantics { selected = active },
+            .semantics { selected = active }
+            .padding(top = 7.dp, bottom = 6.dp),
     ) {
         Box {
-            Icon(if (active) iconOn else iconOff, label, tint = c, modifier = Modifier.size(27.dp))
+            Icon(if (active) iconOn else iconOff, label, tint = Ink, modifier = Modifier.size(27.dp))
             if (badge > 0 || dot) {
                 Box(
-                    Modifier.align(Alignment.TopEnd).offset(x = 11.dp, y = (-4).dp)
-                        .defaultMinSize(minWidth = 18.dp, minHeight = 18.dp)
-                        .clip(CircleShape).background(BadgeRed)
+                    Modifier.align(Alignment.TopEnd).offset(x = 13.dp, y = (-5).dp)
+                        .defaultMinSize(minWidth = 20.dp, minHeight = 20.dp)
+                        .clip(CircleShape).background(if (dot && badge == 0) BadgeRed else Blue)
                         .padding(horizontal = 5.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
                         if (dot && badge == 0) "!" else if (badge > 99) "99+" else "$badge",
-                        color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold,
+                        color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
                     )
                 }
             }
         }
-        Spacer(Modifier.height(2.dp))
-        Text(label, color = c, fontSize = 10.5.sp, fontWeight = FontWeight.Medium, letterSpacing = 0.1.sp)
+        Spacer(Modifier.height(3.dp))
+        Text(label, color = Ink, fontSize = 12.5.sp, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1)
     }
 }
 
@@ -2352,7 +2379,7 @@ private fun ProfileScreen(
                         .padding(vertical = 14.dp),
                     contentAlignment = Alignment.Center,
                 ) { Text("Save server", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold) }
-                Spacer(Modifier.height(72.dp)) // clear the tab bar
+                Spacer(Modifier.height(100.dp)) // clear the tab bar
             }
         }
         }
