@@ -2299,8 +2299,9 @@ private fun RowScope.NavItem(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier
             .weight(1f)
-            .clip(CircleShape)
-            .background(under)
+            // drawn under the tab, NOT a clip: with five tabs the count badge reaches the capsule's
+            // rounded corner and a clip cut its top off (owner 2026-12-11)
+            .background(under, CircleShape)
             .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = onClick)
             .semantics { selected = active }
             .padding(top = 7.dp, bottom = 6.dp),
