@@ -22,6 +22,7 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.expandVertically
@@ -1808,7 +1809,7 @@ private fun App(proto: String) {
     fun goLiveGroup(g: Group) {
         if (MeetHost.current.value != null || LiveHost.current.value != null) { goLive(emptySet()); return }
         val members = groupRecipients(g, myIdentityPub).map { LiveFriend(memberName(it), it.identityPub, groupKeyFor(it)) }
-        liveGroup = LiveGroup(g.name, members)
+        liveGroup = LiveGroup(g.name, members, g.id)
         liveSetup = members.map { it.identityPub }.toSet()
     }
 
@@ -1831,12 +1832,16 @@ private fun App(proto: String) {
     /** The open chat is gone: the list shows what changed in it. */
     LaunchedEffect(openChat) { if (openChat == null) listTick++ }
     val chatRows = remember(contacts, listTick) { buildChatRows(store, contacts, groupStore.all()) }
+    // My groups, for lives started from one of them (Live.kt LiveInvites.consider).
+    LaunchedEffect(listTick) { LiveMe.groups = withContext(Dispatchers.IO) { groupStore.all() } }
     // The pinned group's tab: gone with the group, or once I'm no longer in it (removed by an admin).
     val pinnedTab = remember(pinnedGroup, listTick) {
         groupStore.get(pinnedGroup)?.takeIf { !it.gone }?.let { g ->
-            PinnedTab(g.name, store.threadSummary(g.key).second) {
-                openChat = Chat(g.name, "", "", identityPub = g.key, group = g.id)
-            }
+            PinnedTab(
+                g.id, g.name, store.threadSummary(g.key).second,
+                open = { openChat = Chat(g.name, "", "", identityPub = g.key, group = g.id) },
+                watch = startWatching,
+            )
         }
     }
 
@@ -1905,7 +1910,7 @@ private fun App(proto: String) {
                     liveSetup = null
                     watchingLive = null
                     liveFull = true
-                    LiveHost.current.value = LiveSession(ctx, squad, title, mode, sharing = screen)
+                    LiveHost.current.value = LiveSession(ctx, squad, title, mode, sharing = screen, group = liveGroup?.id ?: "")
                 }
                 showLiveNow -> LiveNowScreen(onWatch = startWatching, onClose = { showLiveNow = false })
                 naming != null -> {
@@ -2169,9 +2174,7 @@ internal fun BottomBar(
         NavItem(Icons.Filled.Phone, PhoneOutline, "Calls", tab == TAB_CALLS) { onTab(TAB_CALLS) }
         NavItem(Icons.Filled.Forum, Icons.Outlined.Forum, "Chats", tab == TAB_CHATS, badge = chatBadge) { onTab(TAB_CHATS) }
         // The group pinned here opens in one tap (owner 12-11: "a company has a live feed").
-        LocalPinnedTab.current?.let { p ->
-            NavItem(Icons.Filled.Groups, Icons.Outlined.Groups, p.name, false, badge = p.unread, onClick = p.open)
-        }
+        LocalPinnedTab.current?.let { PinnedNavItem(it) }
         NavItem(Icons.Filled.Settings, Icons.Outlined.Settings, "Settings", tab == TAB_SETTINGS, dot = settingsAlert) { onTab(TAB_SETTINGS) }
     }
 }
@@ -2181,8 +2184,85 @@ internal fun BottomBar(
  * company's group with its live feed): its name and unread count, and opening its chat. Pinned
  * from the group's press-and-hold menu or its Group info; kept only on this phone.
  */
-internal class PinnedTab(val name: String, val unread: Int, val open: () -> Unit)
+internal class PinnedTab(
+    val groupId: String,
+    val name: String,
+    val unread: Int,
+    val open: () -> Unit,
+    /** While the group is live (its admin's live, LiveInvites.ofGroup): the tab shows it, and a tap watches. */
+    val watch: (LiveInvite) -> Unit,
+)
 internal val LocalPinnedTab = compositionLocalOf<PinnedTab?> { null }
+
+/**
+ * The pinned group's tab (PinnedTab): the group's picture over its name and unread count; while the
+ * group is live (owner 2026-12-11: "if it live it should be changing to live screen") the live's
+ * newest picture instead (LiveThumbs, every 3 s, as the tiles at the top of the chats), in the live
+ * ring with LIVE on it, and a tap watches it. Otherwise a tap opens the group's chat.
+ */
+@Composable
+private fun RowScope.PinnedNavItem(p: PinnedTab) {
+    val lives by LiveInvites.active.collectAsState()
+    val pics by LiveThumbs.pics.collectAsState()
+    val live = LiveInvites.ofGroup(p.groupId, lives)
+    val ctx = LocalContext.current
+    val stream = live?.stream
+    LaunchedEffect(stream) {
+        val inv = live ?: return@LaunchedEffect
+        val dir = java.io.File(ctx.cacheDir, "live-tiles")
+        while (true) {
+            withContext(Dispatchers.IO) { runCatching { LiveThumbs.poll(listOf(inv), dir, prune = false) } }
+            delay(3000)
+        }
+    }
+    val pic = stream?.let { pics[it] }
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        // no clip: this tab is never the open one, and a capsule clip cut a long name's ends
+        modifier = Modifier
+            .weight(1f)
+            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {
+                if (live != null) p.watch(live) else p.open()
+            }
+            .padding(top = 6.dp, bottom = 6.dp),
+    ) {
+        Box(contentAlignment = Alignment.BottomCenter) {
+            if (live == null) {
+                Box(Modifier.size(29.dp), contentAlignment = Alignment.Center) { GroupAvatar(p.name, 29.dp) }
+            } else {
+                Box(Modifier.size(29.dp).border(1.5.dp, LiveRing, CircleShape).padding(2.5.dp).clip(CircleShape)) {
+                    Crossfade(pic, animationSpec = tween(450), label = "pinned live") { b ->
+                        if (b != null) {
+                            Image(b, "${p.name} live", contentScale = androidx.compose.ui.layout.ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                        } else {
+                            GroupAvatar(p.name, 24.dp)
+                        }
+                    }
+                }
+                Text(
+                    "LIVE", color = Color.White, fontSize = 7.sp, lineHeight = 8.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.5.sp,
+                    modifier = Modifier.offset(y = 5.dp).clip(RoundedCornerShape(4.dp)).background(Color.White).padding(1.dp)
+                        .clip(RoundedCornerShape(3.dp)).background(LiveRing).padding(horizontal = 4.dp, vertical = 1.dp),
+                )
+            }
+            if (live == null && p.unread > 0) {
+                Box(
+                    Modifier.align(Alignment.TopEnd).offset(x = 13.dp, y = (-5).dp)
+                        .defaultMinSize(minWidth = 20.dp, minHeight = 20.dp)
+                        .clip(CircleShape).background(Blue).padding(horizontal = 5.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        if (p.unread > 99) "99+" else "${p.unread}",
+                        color = Color.White, fontSize = 12.sp, lineHeight = 14.sp, fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(2.dp)) // the name on the same line as the other tabs' (29 dp picture vs 27 dp icons)
+        Text(p.name, color = Ink, fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
 
 /** An outline handset for the Calls tab (Material's is solid only): the same shape, drawn as a line. */
 private val PhoneOutline: ImageVector by lazy {

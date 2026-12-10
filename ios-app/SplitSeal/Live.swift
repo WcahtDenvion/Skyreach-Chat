@@ -87,6 +87,8 @@ struct LiveFriend: Hashable {
 struct LiveGroup {
     let name: String
     let members: [LiveFriend]
+    /// The group's id: its invites carry the group's tag (liveGroupTag), so members' pinned tab shows the live.
+    var id: String = ""
 }
 
 /// Someone I banned from my lives: they get no invite, and are turned away from public ones.
@@ -311,6 +313,8 @@ enum LiveMe {
         var tag = ""
         var name = ""
         var friends: [LiveFriend] = []
+        /// My groups: a group's admin may invite me to the group's live without being my contact.
+        var groups: [ChatGroup] = []
     }
 
     private static let lock = NSLock()
@@ -333,6 +337,9 @@ final class LiveInvite: Identifiable, @unchecked Sendable {
     let isPublic: Bool
     /// The streamer is one of my contacts.
     let contact: Bool
+    /// Started from this group of mine (its id) by one of its admins, or "": the group's tab on the bar shows
+    /// the live (owner 2026-12-11). From the invite's signed group tag, checked against my copy of the group.
+    let group: String
     var id: String { stream }
 
     private let lock = NSLock()
@@ -344,7 +351,7 @@ final class LiveInvite: Identifiable, @unchecked Sendable {
     private var viewerCount = -1
 
     init(stream: String, from: String, fromName: String, fromDevicePub: String, title: String, started: Int64,
-         isPublic: Bool = false, contact: Bool = true) {
+         isPublic: Bool = false, contact: Bool = true, group: String = "") {
         self.stream = stream
         self.from = from
         self.fromName = fromName
@@ -353,6 +360,7 @@ final class LiveInvite: Identifiable, @unchecked Sendable {
         self.started = started
         self.isPublic = isPublic
         self.contact = contact
+        self.group = group
     }
 
     /// A key came in an invite to me (not only from the public card).
@@ -446,11 +454,18 @@ final class LiveInvite: Identifiable, @unchecked Sendable {
             return
         }
         let from = a["from"] as? String ?? ""
-        // Not (yet) a contact: look again next time; the contact list may still be loading.
-        guard let friend = me.friends.first(where: { $0.identityPub == from }) else { return }
-        handled.insert(id)
         let meta = (a["meta"] as? [String: Any]) ?? lvParse(a["meta"] as? String ?? "") ?? [:]
         let stream = a["stream"] as? String ?? ""
+        // A live from one of my groups, by one of its admins (in my copy of the group): it lights the group's
+        // tab, and its admin needn't be my contact (a company's live to all its people).
+        var group: ChatGroup? = nil
+        if let tag = meta["g"] as? String, tag.count == 64 {
+            group = me.groups.first { !$0.gone && $0.isAdmin(from) && liveGroupTag($0.id, stream) == tag }
+        }
+        // Not (yet) a contact or a group's admin: look again next time; the lists may still be loading.
+        let viaGroup = group?.member(from).map { LiveFriend(name: $0.name, identityPub: $0.identityPub, devicePub: $0.devicePub) }
+        guard let friend = me.friends.first(where: { $0.identityPub == from }) ?? viaGroup else { return }
+        handled.insert(id)
         guard !stream.isEmpty else { return }
         let ts = (a["ts"] as? NSNumber)?.int64Value ?? 0
         let started = (meta["started"] as? NSNumber)?.int64Value ?? ts
@@ -471,7 +486,8 @@ final class LiveInvite: Identifiable, @unchecked Sendable {
         let inv = known ?? LiveInvite(stream: stream, from: from, fromName: friend.name,
                                       fromDevicePub: friend.devicePub,
                                       title: meta["title"] as? String ?? "", started: started,
-                                      isPublic: (meta["mode"] as? String) == LiveMode.publicLive.rawValue)
+                                      isPublic: (meta["mode"] as? String) == LiveMode.publicLive.rawValue,
+                                      group: group?.id ?? "")
         inv.invited = true
         let epoch = (a["epoch"] as? NSNumber)?.intValue ?? 0
         if let key = a["key"] as? String, !key.isEmpty { inv.setKey(epoch, key) }
@@ -508,6 +524,11 @@ final class LiveInvite: Identifiable, @unchecked Sendable {
     /// The live this contact is running right now, if I'm invited or it is public.
     func liveFrom(_ identityPub: String) -> LiveInvite? {
         active.values.filter { $0.from == identityPub && $0.contact && $0.fresh }.max { $0.started < $1.started }
+    }
+
+    /// The live running now in this group of mine (its admin's), for the group's tab on the bar.
+    func ofGroup(_ groupId: String) -> LiveInvite? {
+        groupId.isEmpty ? nil : active.values.filter { $0.group == groupId && $0.fresh }.max { $0.started < $1.started }
     }
 
     /// My contacts' lives I can watch now (the banners): invited, or public. Newest first.
@@ -638,6 +659,18 @@ private func liveTagged(_ domain: String, _ hex: String) -> String {
 func liveThumbTag(_ stream: String) -> String { liveTagged("DSCP-2/live-thumb", stream) }
 func liveThumbKey(_ key: String) -> String { liveTagged("DSCP-2/live-thumb-key", key) }
 
+/// What an invite says about the group a live was started from: not the group's id (an invite's meta is
+/// signed, not sealed, so the relays read it) but SHA-256("DSCP-2/live-group" 0 id 0 stream), different for
+/// every live. Only a member, who knows the id, can tell which group it is. Same as Android's liveGroupTag.
+func liveGroupTag(_ groupId: String, _ stream: String) -> String {
+    var data = Data("DSCP-2/live-group".utf8)
+    data.append(0)
+    data.append(contentsOf: Array(groupId.utf8))
+    data.append(0)
+    data.append(contentsOf: Array(stream.utf8))
+    return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+}
+
 /// The chat list's side: each live's newest tile picture, by stream.
 @MainActor final class LiveThumbs: ObservableObject {
     static let shared = LiveThumbs()
@@ -645,8 +678,9 @@ func liveThumbKey(_ key: String) -> String { liveTagged("DSCP-2/live-thumb-key",
     /// stream -> the picture (its blob name) shown now.
     private var shown: [String: String] = [:]
 
-    /// Look once for these lives' newest pictures (the fetching off the main thread).
-    func poll(_ lives: [LiveInvite]) async {
+    /// Look once for these lives' newest pictures (the fetching off the main thread). `prune`: pictures of
+    /// lives not in `lives` go (the row's look); the pinned group's tab looks at its one live without it.
+    func poll(_ lives: [LiveInvite], prune: Bool = true) async {
         let known = shown
         // on a plain queue: the fetching blocks (HTTP), which a Swift task's thread must not
         let found: [(String, String, UIImage)] = await withCheckedContinuation { done in
@@ -657,6 +691,7 @@ func liveThumbKey(_ key: String) -> String { liveTagged("DSCP-2/live-thumb-key",
             pics[stream] = img
         }
         // lives that ended go from the row and their pictures with them
+        guard prune else { return }
         let now = Set(lives.map(\.stream))
         if pics.keys.contains(where: { !now.contains($0) }) { pics = pics.filter { now.contains($0.key) } }
         shown = shown.filter { now.contains($0.key) }
@@ -719,6 +754,8 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
     let stream: String
     let title: String
     let mode: LiveMode
+    /// Started from this group (its id), or "": the invites carry its tag, so members' group tab shows the live.
+    let group: String
     let watchId: String
     private let token: String
     private let startedAt = Date()
@@ -836,7 +873,7 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
         }
     }
 
-    init?(audience: [LiveFriend], title: String, mode: LiveMode = .pick) {
+    init?(audience: [LiveFriend], title: String, mode: LiveMode = .pick, group: String = "") {
         guard let s = lvParse(SealCore.liveNew()),
               let stream = s["stream"] as? String, !stream.isEmpty,
               let token = s["token"] as? String, let key = s["key"] as? String else { return nil }
@@ -844,6 +881,7 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
         self.token = token
         self.title = title
         self.mode = mode
+        self.group = group
         self.watchId = liveIds(stream, 0).watch
         // Banned people never join (the setup screen leaves them out too), and are out from the start.
         let open = audience.filter { !LiveBans.shared.has($0.identityPub) }
@@ -867,11 +905,13 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
         encoder.outList = ids.isEmpty ? nil : lvString(["out": ids]).map { Data($0.utf8) }
     }
 
-    private func meta(ended: Bool = false, extra: [String: Any] = [:]) -> String {
+    /// The live's meta. The group's tag (liveGroupTag) goes only in invites, never on a public card.
+    private func meta(ended: Bool = false, card: Bool = false, extra: [String: Any] = [:]) -> String {
         var m: [String: Any] = [
             "title": title, "name": String(LiveMe.current.name.prefix(48)), "started": Int64(startedAt.timeIntervalSince1970),
             "seg_ms": LIVE_SEG_MS, "part": LIVE_PART_SEGMENTS, "mode": mode.rawValue,
         ]
+        if !group.isEmpty && !card { m["g"] = liveGroupTag(group, stream) }
         if ended { m["ended"] = true }
         for (k, v) in extra { m[k] = v }
         return lvString(m) ?? "{}"
@@ -949,7 +989,7 @@ final class LiveSession: ObservableObject, @unchecked Sendable {
         while true {
             var extra: [String: Any] = ["watching": count]
             if !back.isEmpty { extra["back"] = back }
-            let m = meta(ended: ended, extra: extra)
+            let m = meta(ended: ended, card: true, extra: extra)
             if back.isEmpty || m.utf8.count <= CARD_META_MAX { return m }
             back.removeLast()
         }

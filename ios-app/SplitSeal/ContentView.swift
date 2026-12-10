@@ -1295,7 +1295,7 @@ struct ContentView: View {
         let members = groupRecipients(g, myIdentityPub).map {
             LiveFriend(name: memberName($0), identityPub: $0.identityPub, devicePub: groupKeyFor($0))
         }
-        liveGroup = LiveGroup(name: g.name, members: members)
+        liveGroup = LiveGroup(name: g.name, members: members, id: g.id)
         liveSetup = Set(members.map { $0.identityPub })
     }
 
@@ -1334,6 +1334,7 @@ struct ContentView: View {
             me.name = id["name"] as? String ?? ""
             me.tag = tag
             me.friends = friends
+            me.groups = GroupStore.all()
         }
     }
 
@@ -1478,9 +1479,9 @@ struct ContentView: View {
     private var pinnedTab: PinnedTab? {
         let _ = listTick // read again whenever a message or a group changes
         guard !pinnedGroup.isEmpty, let g = GroupStore.get(pinnedGroup), !g.gone else { return nil }
-        return PinnedTab(name: g.name, unread: Store.threadSummary(g.key).unread) {
-            openChat = Chat(name: g.name, last: "", time: "", identityPub: g.key, group: g.id)
-        }
+        return PinnedTab(groupId: g.id, name: g.name, unread: Store.threadSummary(g.key).unread,
+                         open: { openChat = Chat(name: g.name, last: "", time: "", identityPub: g.key, group: g.id) },
+                         watch: { startWatching($0) })
     }
 
     private func saveContact(_ first: String, _ last: String, _ phone: String) {
@@ -1636,7 +1637,7 @@ struct ContentView: View {
                         liveSetup = nil
                         watchingLive = nil
                         liveFull = true
-                        liveHost.current = LiveSession(audience: squad, title: title, mode: mode)
+                        liveHost.current = LiveSession(audience: squad, title: title, mode: mode, group: liveGroup?.id ?? "")
                     }
                 } else if showLiveNow {
                     LiveNowView(onWatch: { startWatching($0) }, onClose: { showLiveNow = false })
@@ -1821,6 +1822,11 @@ struct ContentView: View {
         }
         .onAppear { requestNotifs(); syncLiveMe() }
         .onChange(of: contacts.map { $0.identityPub }) { syncLiveMe() }
+        // My groups, for lives started from one of them (Live.swift LiveInvites.consider).
+        .onChange(of: listTick) { _, _ in
+            let groups = GroupStore.all()
+            LiveMe.update { $0.groups = groups }
+        }
         // run the always-on inbox poll whenever we're NOT inside a conversation
         .task(id: chatOnScreen) { await globalPoll() }
         // back from a chat: the list shows what changed in it
@@ -2202,9 +2208,7 @@ private struct BottomBar: View {
             NavItem(icon: "phone", label: "Calls", active: tab == TAB_CALLS) { onTab(TAB_CALLS) }
             NavItem(icon: "bubble.left.and.bubble.right", label: "Chats", active: tab == TAB_CHATS, badge: chatBadge) { onTab(TAB_CHATS) }
             // The group pinned here opens in one tap (owner 12-11: "a company has a live feed").
-            if let p = pinned {
-                NavItem(icon: "person.3", label: p.name, active: false, badge: p.unread, onTap: p.open)
-            }
+            if let p = pinned { PinnedNavItem(p: p) }
             NavItem(icon: "gearshape", label: "Settings", active: tab == TAB_SETTINGS, dot: settingsAlert) { onTab(TAB_SETTINGS) }
         }
         .padding(5)
@@ -2221,15 +2225,83 @@ private struct BottomBar: View {
 /// its live feed): its name and unread count, and opening its chat. Pinned from the group's press-and-hold menu
 /// or its Group info; kept only on this phone.
 struct PinnedTab {
+    let groupId: String
     let name: String
     let unread: Int
     let open: () -> Void
+    /// While the group is live (its admin's live, LiveInvites.ofGroup): the tab shows it, and a tap watches.
+    let watch: (LiveInvite) -> Void
 }
 private struct PinnedTabKey: EnvironmentKey { static let defaultValue: PinnedTab? = nil }
 extension EnvironmentValues {
     var pinnedTab: PinnedTab? {
         get { self[PinnedTabKey.self] }
         set { self[PinnedTabKey.self] = newValue }
+    }
+}
+
+/// The pinned group's tab (PinnedTab): the group's picture over its name and unread count; while the group is
+/// live (owner 2026-12-11: "if it live it should be changing to live screen") the live's newest picture instead
+/// (LiveThumbs, every 3 s, as the tiles at the top of the chats), in the live ring with LIVE on it, and a tap
+/// watches it. Otherwise a tap opens the group's chat.
+private struct PinnedNavItem: View {
+    let p: PinnedTab
+    @ObservedObject private var lives = LiveInvites.shared
+    @ObservedObject private var thumbs = LiveThumbs.shared
+    var body: some View {
+        let live = lives.ofGroup(p.groupId)
+        let pic = live.flatMap { thumbs.pics[$0.stream] }
+        VStack(spacing: 2) {
+            ZStack(alignment: .bottom) {
+                if let live {
+                    Group {
+                        if let pic {
+                            Image(uiImage: pic).resizable().scaledToFill()
+                        } else {
+                            GroupAvatar(p.name, 24)
+                        }
+                    }
+                    .frame(width: 24, height: 24).clipShape(Circle())
+                    .padding(2.5)
+                    .overlay(Circle().strokeBorder(liveRing, lineWidth: 1.5))
+                    .animation(.easeInOut(duration: 0.45), value: pic)
+                    .accessibilityLabel("\(p.name) live, \(live.fromName)")
+                    Text("LIVE").font(.system(size: 7, weight: .bold)).foregroundColor(.white)
+                        .padding(.horizontal, 4).padding(.vertical, 1)
+                        .background(liveRing).clipShape(RoundedRectangle(cornerRadius: 3))
+                        .padding(1).background(Color.white).clipShape(RoundedRectangle(cornerRadius: 4))
+                        .offset(y: 5)
+                } else {
+                    GroupAvatar(p.name, 29)
+                }
+            }
+            .frame(height: 30)
+            .overlay(alignment: .topTrailing) {
+                if live == nil && p.unread > 0 {
+                    Text(p.unread > 99 ? "99+" : "\(p.unread)")
+                        .font(.system(size: 12, weight: .semibold)).foregroundColor(.white)
+                        .padding(.horizontal, 5).frame(minWidth: 20, minHeight: 20)
+                        .background(Color.dvBlue).clipShape(Capsule())
+                        .offset(x: 14, y: -4)
+                }
+            }
+            Text(p.name).font(.system(size: 12.5)).lineLimit(1)
+        }
+        .foregroundColor(.dvInk)
+        .frame(maxWidth: .infinity)
+        .padding(.top, 6).padding(.bottom, 6)
+        .contentShape(Rectangle())
+        .onTapGesture { if let live = lives.ofGroup(p.groupId) { p.watch(live) } else { p.open() } }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isButton)
+        // the live's newest picture every 3 s while the tab shows it (not the row's look: nothing else is pruned)
+        .task(id: live?.stream) {
+            guard let live else { return }
+            while !Task.isCancelled {
+                await LiveThumbs.shared.poll([live], prune: false)
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+            }
+        }
     }
 }
 

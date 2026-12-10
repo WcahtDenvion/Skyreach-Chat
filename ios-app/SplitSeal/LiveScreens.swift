@@ -77,7 +77,7 @@ struct LiveBanner: View {
 }
 
 /// The live ring: red into orange, the look people know a live by (steady, no blinking).
-private let liveRing = LinearGradient(colors: [Color(red: 1, green: 0.18, blue: 0.33), Color(red: 1, green: 0.48, blue: 0.18)],
+let liveRing = LinearGradient(colors: [Color(red: 1, green: 0.18, blue: 0.33), Color(red: 1, green: 0.48, blue: 0.18)],
                                       startPoint: .topLeading, endPoint: .bottomTrailing)
 
 /// Public lives shown as tiles in the row; past this many, an "All lives" tile opens the rest.

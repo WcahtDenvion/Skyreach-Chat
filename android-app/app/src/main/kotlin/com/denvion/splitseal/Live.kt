@@ -94,7 +94,7 @@ internal data class LiveFriend(val name: String, val identityPub: String, val de
  * A live or a meeting started from a group (by one of its admins): its name and the members to
  * invite, every one picked to start with (owner 2026-12-06), contacts or not.
  */
-internal data class LiveGroup(val name: String, val members: List<LiveFriend>)
+internal data class LiveGroup(val name: String, val members: List<LiveFriend>, val id: String = "")
 
 /** Invites older than this are not shown: a live that never sent its end notice is long over. */
 private const val INVITE_MAX_AGE_S = 6 * 3600L
@@ -151,6 +151,8 @@ internal object LiveMe {
     @Volatile var tag = ""
     @Volatile var name = ""
     @Volatile var friends: List<LiveFriend> = emptyList()
+    /** My groups: a group's admin may invite me to the group's live without being my contact. */
+    @Volatile var groups: List<Group> = emptyList()
 }
 
 // ───────────────────────────── invites (viewer side) ─────────────────────────────
@@ -166,6 +168,11 @@ internal class LiveInvite(
     val public: Boolean = false,
     /** The streamer is one of my contacts. */
     val contact: Boolean = true,
+    /**
+     * Started from this group of mine (its id) by one of its admins, or "": the group's tab on the
+     * bar shows the live (owner 2026-12-11). From the invite's signed group tag, checked against my copy of the group.
+     */
+    val group: String = "",
 ) {
     val keys = ConcurrentHashMap<Int, String>()
     @Volatile var ended = false
@@ -215,6 +222,17 @@ private fun liveTagged(domain: String, hex: String): String {
 
 /** The relay tag a live's tile pictures are named under, and the key they're sealed with. */
 internal fun liveThumbTag(stream: String) = liveTagged("DSCP-2/live-thumb", stream)
+
+/**
+ * What an invite says about the group a live was started from: not the group's id (an invite's
+ * meta is signed, not sealed, so the relays read it) but SHA-256("DSCP-2/live-group" 0 id 0 stream),
+ * different for every live. Only a member, who knows the id, can tell which group it is.
+ */
+internal fun liveGroupTag(groupId: String, stream: String): String {
+    val d = java.security.MessageDigest.getInstance("SHA-256")
+    d.update("DSCP-2/live-group\u0000$groupId\u0000$stream".toByteArray(Charsets.UTF_8))
+    return d.digest().joinToString("") { "%02x".format(it) }
+}
 internal fun liveThumbKey(key: String) = liveTagged("DSCP-2/live-thumb-key", key)
 
 /** The chat list's side: each live's newest tile picture, by stream. */
@@ -223,8 +241,11 @@ internal object LiveThumbs {
     /** stream -> the picture (its blob name) shown now. */
     private val shown = ConcurrentHashMap<String, String>()
 
-    /** Look once for these lives' newest pictures. Blocking: an IO thread. */
-    fun poll(lives: List<LiveInvite>, dir: File) {
+    /**
+     * Look once for these lives' newest pictures. Blocking: an IO thread. [prune]: pictures of lives
+     * not in [lives] go (the row's look); the pinned group's tab looks at its one live without it.
+     */
+    fun poll(lives: List<LiveInvite>, dir: File, prune: Boolean = true) {
         dir.mkdirs()
         val relay = Pieces.relays().firstOrNull() ?: return
         for (inv in lives) {
@@ -263,6 +284,7 @@ internal object LiveThumbs {
             }
         }
         // lives that ended go from the row and their pictures with them
+        if (!prune) return
         val now = lives.map { it.stream }.toSet()
         if (pics.value.keys.any { it !in now }) pics.update { m -> m.filterKeys { it in now } }
         shown.keys.retainAll(now)
@@ -290,11 +312,17 @@ internal object LiveInvites {
             return
         }
         val from = a.optString("from")
-        // Not (yet) a contact: look again next time; the contact list may still be loading.
-        val friend = LiveMe.friends.firstOrNull { it.identityPub == from } ?: return
-        handled.add(id)
         val meta = runCatching { JSONObject(a.optString("meta")) }.getOrDefault(JSONObject())
+        // A live from one of my groups, by one of its admins (in my copy of the group): it lights the
+        // group's tab, and its admin needn't be my contact (a company's live to all its people).
         val stream = a.optString("stream")
+        val group = meta.optString("g").takeIf { it.length == 64 }
+            ?.let { g -> LiveMe.groups.firstOrNull { !it.gone && it.isAdmin(from) && liveGroupTag(it.id, stream) == g } }
+        // Not (yet) a contact or a group's admin: look again next time; the lists may still be loading.
+        val friend = LiveMe.friends.firstOrNull { it.identityPub == from }
+            ?: group?.members?.firstOrNull { it.identityPub == from }?.let { LiveFriend(it.name, it.identityPub, it.devicePub) }
+            ?: return
+        handled.add(id)
         val started = meta.optLong("started", a.optLong("ts"))
         if (System.currentTimeMillis() / 1000 - started > INVITE_MAX_AGE_S) return
         val removedNow = meta.optBoolean("removed")
@@ -311,7 +339,7 @@ internal object LiveInvites {
         }
         val inv = active.value[stream]?.takeUnless { back && (it.removed || it.ended) }
             ?: LiveInvite(stream, from, friend.name, friend.devicePub, meta.optString("title"), started,
-                public = meta.optString("mode") == LiveMode.PUBLIC.wire)
+                public = meta.optString("mode") == LiveMode.PUBLIC.wire, group = group?.id ?: "")
         inv.invited = true
         val key = a.optString("key")
         if (key.isNotEmpty()) inv.keys[a.optInt("epoch")] = key
@@ -377,6 +405,10 @@ internal object LiveInvites {
         all.values.filter { it.fresh && it.contact }.sortedByDescending { it.started }
 
     /** Public lives anyone can watch now ("Live now"): contacts first, then the most watched. */
+    /** The live running now in this group of mine (its admin's), for the group's tab on the bar. */
+    fun ofGroup(groupId: String, all: Map<String, LiveInvite> = active.value): LiveInvite? =
+        if (groupId.isEmpty()) null else all.values.filter { it.group == groupId && it.fresh }.maxByOrNull { it.started }
+
     fun publicNow(all: Map<String, LiveInvite> = active.value): List<LiveInvite> =
         all.values.filter { it.public && it.fresh }
             .sortedWith(compareByDescending<LiveInvite> { it.contact }.thenByDescending { it.viewers }.thenByDescending { it.started })
@@ -529,6 +561,8 @@ internal class LiveSession(
     val title: String,
     val mode: LiveMode = LiveMode.PICK,
     val sharing: Boolean = false,
+    /** Started from this group (its id), or "": the invites name it, so members' group tab shows the live. */
+    val group: String = "",
 ) {
     /** Android's screen-sharing permission, waiting for LiveService to use it (once: it can't be used twice). */
     @Volatile private var grant: Intent? = null
@@ -763,9 +797,11 @@ internal class LiveSession(
         encoder.outList = if (ids.isEmpty()) null else JSONObject().put("out", JSONArray(ids)).toString().toByteArray(Charsets.UTF_8)
     }
 
-    private fun meta(ended: Boolean = false, extra: JSONObject.() -> Unit = {}): String =
+    /** The live's meta. The group's tag (liveGroupTag) goes only in invites, never on a public card. */
+    private fun meta(ended: Boolean = false, card: Boolean = false, extra: JSONObject.() -> Unit = {}): String =
         JSONObject().put("title", title).put("name", LiveMe.name.take(48)).put("started", startedAt / 1000)
             .put("seg_ms", LIVE_SEG_MS).put("part", LIVE_PART_SEGMENTS).put("mode", mode.wire)
+            .apply { if (group.isNotEmpty() && !card) put("g", liveGroupTag(group, stream)) }
             .apply { if (ended) put("ended", true) }.apply(extra).toString()
 
     /** Signed invites (with the key of `ep`) or plain notices (empty key) to these friends. */
@@ -883,7 +919,7 @@ internal class LiveSession(
     private fun cardMeta(ended: Boolean): String {
         var back = if (ended) emptyList() else letBack.value.asReversed().map { outId(it) }
         while (true) {
-            val m = meta(ended) {
+            val m = meta(ended, card = true) {
                 put("watching", watching.value.size)
                 if (back.isNotEmpty()) put("back", JSONArray(back))
             }

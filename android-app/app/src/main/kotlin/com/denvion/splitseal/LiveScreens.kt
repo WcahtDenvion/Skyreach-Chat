@@ -196,7 +196,7 @@ internal fun LiveBanner(inv: LiveInvite, onWatch: () -> Unit) {
 private val MeetRing = Brush.linearGradient(listOf(Color(0xFF2F9BF0), Color(0xFF5AC8FA)))
 
 /** The live ring: red into orange, the look people know a live by (steady, no blinking). */
-private val LiveRing = Brush.linearGradient(listOf(Color(0xFFFF2D55), Color(0xFFFF7A2F)))
+internal val LiveRing = Brush.linearGradient(listOf(Color(0xFFFF2D55), Color(0xFFFF7A2F)))
 
 /** Public lives shown as tiles in the row; past this many, an "All lives" tile opens the rest. */
 private const val STRIP_PUBLIC_MAX = 12
