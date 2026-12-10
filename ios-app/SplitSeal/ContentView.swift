@@ -2206,9 +2206,10 @@ private struct BottomBar: View {
         HStack(spacing: 0) {
             NavItem(icon: "person.2", label: "Contacts", active: tab == TAB_CONTACTS) { onTab(TAB_CONTACTS) }
             NavItem(icon: "phone", label: "Calls", active: tab == TAB_CALLS) { onTab(TAB_CALLS) }
-            NavItem(icon: "bubble.left.and.bubble.right", label: "Chats", active: tab == TAB_CHATS, badge: chatBadge) { onTab(TAB_CHATS) }
-            // The group pinned here opens in one tap (owner 12-11: "a company has a live feed").
+            // The group pinned here opens in one tap (owner 12-11: "a company has a live feed"), in the middle
+            // of the bar with Chats on its right (owner 12-11).
             if let p = pinned { PinnedNavItem(p: p) }
+            NavItem(icon: "bubble.left.and.bubble.right", label: "Chats", active: tab == TAB_CHATS, badge: chatBadge) { onTab(TAB_CHATS) }
             NavItem(icon: "gearshape", label: "Settings", active: tab == TAB_SETTINGS, dot: settingsAlert) { onTab(TAB_SETTINGS) }
         }
         .padding(5)
@@ -2285,7 +2286,7 @@ private struct PinnedNavItem: View {
                         .offset(x: 14, y: -4)
                 }
             }
-            Text(p.name).font(.system(size: 12.5)).lineLimit(1)
+            Text(pinnedLabel(p.name)).font(.system(size: 12.5)).lineLimit(1).truncationMode(.tail)
         }
         .foregroundColor(.dvInk)
         .frame(maxWidth: .infinity)
@@ -2303,6 +2304,11 @@ private struct PinnedNavItem: View {
             }
         }
     }
+}
+
+/// A long group name shows its first few letters and "…" (owner 12-11: "only show a few if it too long").
+func pinnedLabel(_ name: String) -> String {
+    name.count <= 10 ? name : String(name.prefix(8)).trimmingCharacters(in: .whitespaces) + "…"
 }
 
 /// One tab: the whole slot is the tap target. `icon` is the outline symbol; the open tab shows its `.fill`.

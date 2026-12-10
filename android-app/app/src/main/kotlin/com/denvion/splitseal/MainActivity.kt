@@ -2172,9 +2172,10 @@ internal fun BottomBar(
     ) {
         NavItem(Icons.Filled.People, Icons.Outlined.People, "Contacts", tab == TAB_CONTACTS) { onTab(TAB_CONTACTS) }
         NavItem(Icons.Filled.Phone, PhoneOutline, "Calls", tab == TAB_CALLS) { onTab(TAB_CALLS) }
-        NavItem(Icons.Filled.Forum, Icons.Outlined.Forum, "Chats", tab == TAB_CHATS, badge = chatBadge) { onTab(TAB_CHATS) }
-        // The group pinned here opens in one tap (owner 12-11: "a company has a live feed").
+        // The group pinned here opens in one tap (owner 12-11: "a company has a live feed"), in the
+        // middle of the bar with Chats on its right (owner 12-11).
         LocalPinnedTab.current?.let { PinnedNavItem(it) }
+        NavItem(Icons.Filled.Forum, Icons.Outlined.Forum, "Chats", tab == TAB_CHATS, badge = chatBadge) { onTab(TAB_CHATS) }
         NavItem(Icons.Filled.Settings, Icons.Outlined.Settings, "Settings", tab == TAB_SETTINGS, dot = settingsAlert) { onTab(TAB_SETTINGS) }
     }
 }
@@ -2260,9 +2261,12 @@ private fun RowScope.PinnedNavItem(p: PinnedTab) {
             }
         }
         Spacer(Modifier.height(2.dp)) // the name on the same line as the other tabs' (29 dp picture vs 27 dp icons)
-        Text(p.name, color = Ink, fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(pinnedLabel(p.name), color = Ink, fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
+
+/** A long group name shows its first few letters and "…" (owner 12-11: "only show a few if it too long"). */
+internal fun pinnedLabel(name: String): String = if (name.length <= 10) name else name.take(8).trimEnd() + "…"
 
 /** An outline handset for the Calls tab (Material's is solid only): the same shape, drawn as a line. */
 private val PhoneOutline: ImageVector by lazy {
