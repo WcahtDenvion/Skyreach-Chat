@@ -167,7 +167,7 @@ private fun meetRoomLive(room: String): Boolean? {
 
 // ───────────────────────────── invites ─────────────────────────────────────────
 
-/** A meeting a contact invited me to. */
+/** A meeting a contact (or, for a group's meeting, one of the group's admins) invited me to. */
 internal class MeetInvite(
     val room: String,
     val key: String,
@@ -178,6 +178,8 @@ internal class MeetInvite(
     val started: Long,
     /** When this invite was made (seconds): someone can be invited into a meeting that is already on. */
     val invitedAt: Long,
+    /** The group whose meeting this is (an admin started it from the group), or "". */
+    val group: String = "",
 ) {
     @Volatile var ended = false
     /** "Not now", or I joined it: no card again for this invite (it stays in the row to join). */
@@ -214,7 +216,10 @@ internal object MeetInvites {
         active.update { MeetsVersion(change(it)) }
     }
 
-    /** A mailbox item with a "meet" invite or end notice. Only contacts' invites count. */
+    /**
+     * A mailbox item with a "meet" invite or end notice. Contacts' invites count, and a group's
+     * meeting from one of that group's admins (in my copy of the group), contact or not.
+     */
     fun consider(item: JSONObject) {
         val id = item.optString("seal_id")
         if (id.isEmpty() || id in handled || LiveMe.deviceSeed.isBlank()) return
@@ -231,26 +236,33 @@ internal object MeetInvites {
             return
         }
         val from = a.optString("from")
-        // Not (yet) a contact: look again next time; the contact list may still be loading.
-        val friend = LiveMe.friends.firstOrNull { it.identityPub == from } ?: return
-        handled.add(id)
         val room = a.optString("stream")
+        // A group's meeting (owner 2026-12-11: the pinned group's tab shows MEETING while it's on):
+        // the tag is a hash of the group and this room (as a group's live, Live.kt liveGroupTag), so
+        // the signed but readable invite doesn't name the group; only a member can match it.
+        val group = meta.optString("g").takeIf { it.length == 64 }
+            ?.let { g -> LiveMe.groups.firstOrNull { !it.gone && it.isAdmin(from) && liveGroupTag(it.id, room) == g } }
+        // Not (yet) a contact or the group's admin: look again next time; the lists may still be loading.
+        val fromName = LiveMe.friends.firstOrNull { it.identityPub == from }?.name
+            ?: group?.members?.firstOrNull { it.identityPub == from }?.name
+            ?: return
+        handled.add(id)
         val ts = a.optLong("ts")
         if (System.currentTimeMillis() / 1000 - ts > MEET_INVITE_MAX_AGE_S) return
         if (meta.optBoolean("ended")) {
             endedRooms.add(room)
             active.value[room]?.ended = true
             publish { it - room }
-            Log.i(TAG, "${friend.name}'s meeting ${room.take(10)} ended")
+            Log.i(TAG, "$fromName's meeting ${room.take(10)} ended")
             return
         }
         val key = a.optString("key")
         if (key.isEmpty() || room in endedRooms) return
         val inv = MeetInvite(
-            room, key, from, friend.name, meta.optString("title"),
-            started = meta.optLong("started", ts), invitedAt = ts,
+            room, key, from, fromName, meta.optString("title"),
+            started = meta.optLong("started", ts), invitedAt = ts, group = group?.id ?: "",
         )
-        Log.i(TAG, "invite from ${friend.name} to meeting ${room.take(10)}")
+        Log.i(TAG, "invite from $fromName to meeting ${room.take(10)}${if (group != null) " (a group's)" else ""}")
         publish { it + (room to inv) }
         startChecking()
     }
@@ -303,6 +315,10 @@ internal object MeetInvites {
     /** Meetings I can join now, newest invite first. */
     fun joinable(all: Map<String, MeetInvite> = active.value): List<MeetInvite> =
         all.values.filter { it.fresh }.sortedByDescending { it.invitedAt }
+
+    /** The group's meeting I can join now (the newest), or null. */
+    fun ofGroup(groupId: String, all: Map<String, MeetInvite> = active.value): MeetInvite? =
+        if (groupId.isEmpty()) null else joinable(all).firstOrNull { it.group == groupId }
 
     /** New invites to show as a card. */
     fun ringing(all: Map<String, MeetInvite> = active.value): List<MeetInvite> =
@@ -394,14 +410,14 @@ internal object MeetHost {
     val current = MutableStateFlow<MeetSession?>(null)
 
     /** Start a meeting I host, and invite these friends. Null while a live is on (one at a time). */
-    fun start(ctx: Context, invitees: List<LiveFriend>, title: String): MeetSession? {
+    fun start(ctx: Context, invitees: List<LiveFriend>, title: String, group: String = ""): MeetSession? {
         if (LiveHost.current.value != null || current.value != null) return null
         val m = JSONObject(SealCore.meetNew(LiveMe.identitySeed))
         if (!m.optBoolean("ok")) {
             Log.w(TAG, "no meeting: ${m.optString("reason")}")
             return null
         }
-        val s = MeetSession(ctx, m.getString("room"), m.getString("key"), m.getString("nonce"), title, LiveMe.name)
+        val s = MeetSession(ctx, m.getString("room"), m.getString("key"), m.getString("nonce"), title, LiveMe.name, group)
         current.value = s
         Thread({ s.invite(invitees) }, "meet-invite").start()
         return s
@@ -413,7 +429,7 @@ internal object MeetHost {
         if (LiveHost.current.value != null || current.value != null) return null
         inv.dismissed = true
         MeetInvites.dismiss(inv)
-        val s = MeetSession(ctx, inv.room, inv.key, "", inv.title, inv.fromName)
+        val s = MeetSession(ctx, inv.room, inv.key, "", inv.title, inv.fromName, inv.group)
         current.value = s
         return s
     }
@@ -437,6 +453,8 @@ internal class MeetSession(
     val title: String,
     /** Who started it (shown while connecting). */
     val hostName: String,
+    /** The group whose meeting this is (started from the group), or "": its tab shows MEETING. */
+    val group: String = "",
 ) {
     private val app: Context = ctx.applicationContext
     val isHost: Boolean get() = nonce.isNotEmpty()
@@ -1525,9 +1543,14 @@ internal class MeetSession(
         Log.i(TAG, "invited ${fresh.joinToString { it.name }} to ${room.take(10)}")
     }
 
+    // "g": a group's meeting, as a hash of the group and this room (Live.kt liveGroupTag): the
+    // invitees who are in the group see it on the group's tab; the group isn't named.
     private fun meta(ended: Boolean = false): String =
         JSONObject().put("kind", "meet").put("title", title).put("name", LiveMe.name.take(48))
-            .put("started", startedAt / 1000).apply { if (ended) put("ended", true) }.toString()
+            .put("started", startedAt / 1000).apply {
+                if (ended) put("ended", true)
+                if (group.isNotEmpty()) put("g", liveGroupTag(group, room))
+            }.toString()
 
     /** Host: out of this meeting, and they can't come back into it. */
     fun remove(id: String) = onWorker { if (isHost) send(JSONObject().put("t", "remove").put("id", id)) }

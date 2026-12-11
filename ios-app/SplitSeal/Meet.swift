@@ -157,7 +157,8 @@ private func meetRoomLive(_ room: String) -> Bool? {
 
 // ───────────────────────────── invites ─────────────────────────────────────────
 
-/// A meeting a contact invited me to. Touched on the main thread only (MeetInvites, the screens).
+/// A meeting a contact (or, for a group's meeting, one of the group's admins) invited me to.
+/// Touched on the main thread only (MeetInvites, the screens).
 final class MeetInvite: Identifiable, @unchecked Sendable {
     let room: String
     let key: String
@@ -168,6 +169,8 @@ final class MeetInvite: Identifiable, @unchecked Sendable {
     let started: Int64
     /// When this invite was made (seconds): someone can be invited into a meeting that is already on.
     let invitedAt: Int64
+    /// The group whose meeting this is (an admin started it from the group), or "".
+    let group: String
     var ended = false
     /// "Not now", or I joined it: no card again for this invite (it stays in the row to join).
     var dismissed = false
@@ -178,7 +181,9 @@ final class MeetInvite: Identifiable, @unchecked Sendable {
     var misses = 0
     var id: String { room }
 
-    init(room: String, key: String, from: String, fromName: String, title: String, started: Int64, invitedAt: Int64) {
+    init(room: String, key: String, from: String, fromName: String, title: String, started: Int64, invitedAt: Int64,
+         group: String = "") {
+        self.group = group
         self.room = room
         self.key = key
         self.from = from
@@ -201,7 +206,8 @@ final class MeetInvite: Identifiable, @unchecked Sendable {
     /// Meetings whose end notice I've had: a late invite to one doesn't bring it back.
     private var endedRooms = Set<String>()
 
-    /// A mailbox item with a "meet" invite or end notice. Only contacts' invites count.
+    /// A mailbox item with a "meet" invite or end notice. Contacts' invites count, and a group's
+    /// meeting from one of that group's admins (in my copy of the group), contact or not.
     func consider(_ item: [String: Any]) {
         guard let id = item["seal_id"] as? String, !id.isEmpty, !handled.contains(id) else { return }
         let me = LiveMe.current
@@ -218,10 +224,18 @@ final class MeetInvite: Identifiable, @unchecked Sendable {
             return
         }
         let from = a["from"] as? String ?? ""
-        // Not (yet) a contact: look again next time; the contact list may still be loading.
-        guard let friend = me.friends.first(where: { $0.identityPub == from }) else { return }
-        handled.insert(id)
         let room = a["stream"] as? String ?? ""
+        // A group's meeting (owner 2026-12-11: the pinned group's tab shows MEETING while it's on):
+        // the tag is a hash of the group and this room (as a group's live, Live.swift liveGroupTag),
+        // so the signed but readable invite doesn't name the group; only a member can match it.
+        var group: ChatGroup? = nil
+        if let tag = meta["g"] as? String, tag.count == 64 {
+            group = me.groups.first { !$0.gone && $0.isAdmin(from) && liveGroupTag($0.id, room) == tag }
+        }
+        // Not (yet) a contact or the group's admin: look again next time; the lists may still be loading.
+        guard let fromName = me.friends.first(where: { $0.identityPub == from })?.name ?? group?.member(from)?.name
+        else { return }
+        handled.insert(id)
         guard !room.isEmpty else { return }
         let ts = (a["ts"] as? NSNumber)?.int64Value ?? 0
         if Int64(Date().timeIntervalSince1970) - ts > MEET_INVITE_MAX_AGE_S { return }
@@ -231,15 +245,16 @@ final class MeetInvite: Identifiable, @unchecked Sendable {
             var next = active
             next[room] = nil
             active = next
-            print("Meet: \(friend.name)'s meeting \(room.prefix(10)) ended")
+            print("Meet: \(fromName)'s meeting \(room.prefix(10)) ended")
             return
         }
         let key = a["key"] as? String ?? ""
         if key.isEmpty || endedRooms.contains(room) { return }
-        let inv = MeetInvite(room: room, key: key, from: from, fromName: friend.name,
+        let inv = MeetInvite(room: room, key: key, from: from, fromName: fromName,
                              title: meta["title"] as? String ?? "",
-                             started: (meta["started"] as? NSNumber)?.int64Value ?? ts, invitedAt: ts)
-        print("Meet: invite from \(friend.name) to meeting \(room.prefix(10))")
+                             started: (meta["started"] as? NSNumber)?.int64Value ?? ts, invitedAt: ts,
+                             group: group?.id ?? "")
+        print("Meet: invite from \(fromName) to meeting \(room.prefix(10))\(group != nil ? " (a group's)" : "")")
         var next = active
         next[room] = inv
         active = next
@@ -303,6 +318,11 @@ final class MeetInvite: Identifiable, @unchecked Sendable {
 
     /// Meetings I can join now, newest invite first.
     var joinable: [MeetInvite] { active.values.filter { $0.fresh }.sorted { $0.invitedAt > $1.invitedAt } }
+
+    /// The group's meeting I can join now (the newest), or nil.
+    func ofGroup(_ groupId: String) -> MeetInvite? {
+        groupId.isEmpty ? nil : joinable.first { $0.group == groupId }
+    }
 
     /// New invites to show as a card.
     var ringing: [MeetInvite] { active.values.filter { $0.ringing }.sorted { $0.invitedAt > $1.invitedAt } }
@@ -409,7 +429,7 @@ enum MeetRtc {
     @Published private(set) var current: MeetSession?
 
     /// Start a meeting I host, and invite these friends. Nil while a live is on (one at a time).
-    func start(invitees: [LiveFriend], title: String) -> MeetSession? {
+    func start(invitees: [LiveFriend], title: String, group: String = "") -> MeetSession? {
         guard LiveHost.shared.current == nil, current == nil else { return nil }
         let me = LiveMe.current
         guard let m = mtParse(SealCore.meetNew(me.identitySeed)), (m["ok"] as? Bool) == true,
@@ -418,7 +438,7 @@ enum MeetRtc {
             print("Meet: no meeting")
             return nil
         }
-        let s = MeetSession(room: room, key: key, nonce: nonce, title: title, hostName: me.name)
+        let s = MeetSession(room: room, key: key, nonce: nonce, title: title, hostName: me.name, group: group)
         current = s
         s.invite(invitees)
         return s
@@ -429,7 +449,8 @@ enum MeetRtc {
         if let c = current, c.room == inv.room { return c }
         guard LiveHost.shared.current == nil, current == nil else { return nil }
         MeetInvites.shared.dismiss(inv)
-        let s = MeetSession(room: inv.room, key: inv.key, nonce: "", title: inv.title, hostName: inv.fromName)
+        let s = MeetSession(room: inv.room, key: inv.key, nonce: "", title: inv.title, hostName: inv.fromName,
+                            group: inv.group)
         current = s
         return s
     }
@@ -453,6 +474,8 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
     let title: String
     /// Who started it (shown while connecting).
     let hostName: String
+    /// The group whose meeting this is (started from the group), or "": its tab shows MEETING.
+    let group: String
     var isHost: Bool { !nonce.isEmpty }
     let startedAt = Date()
 
@@ -550,7 +573,8 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
     private var dcEvents: MeetChannelEvents?
     private let cryptorEvents = MeetCryptorEvents()
 
-    init(room: String, key: String, nonce: String, title: String, hostName: String) {
+    init(room: String, key: String, nonce: String, title: String, hostName: String, group: String = "") {
+        self.group = group
         self.room = room
         self.key = key
         self.nonce = nonce
@@ -1554,6 +1578,9 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
             "started": Int64(startedAt.timeIntervalSince1970),
         ]
         if ended { m["ended"] = true }
+        // A group's meeting, as a hash of the group and this room (Live.swift liveGroupTag): the
+        // invitees who are in the group see it on the group's tab; the group isn't named.
+        if !group.isEmpty { m["g"] = liveGroupTag(group, room) }
         return mtString(m) ?? "{}"
     }
 

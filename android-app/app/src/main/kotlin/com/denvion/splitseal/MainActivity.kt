@@ -1841,6 +1841,17 @@ private fun App(proto: String) {
                 g.id, g.name, store.threadSummary(g.key).second,
                 open = { openChat = Chat(g.name, "", "", identityPub = g.key, group = g.id) },
                 watch = startWatching,
+                meet = { inv ->
+                    when {
+                        MeetHost.current.value != null -> meetFull = true // the meeting I'm in
+                        inv != null -> {
+                            watchingLive = null
+                            if (MeetHost.join(ctx, inv) == null) {
+                                android.widget.Toast.makeText(ctx, "End your live first", android.widget.Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
+                },
             )
         }
     }
@@ -1896,7 +1907,7 @@ private fun App(proto: String) {
                     liveSetup = null
                     meetSetup = false
                     watchingLive = null
-                    if (MeetHost.start(ctx, invitees, title) == null) {
+                    if (MeetHost.start(ctx, invitees, title, group = liveGroup?.id ?: "") == null) {
                         android.widget.Toast.makeText(ctx, "End your live first", android.widget.Toast.LENGTH_SHORT).show()
                     }
                 }
@@ -2181,7 +2192,7 @@ internal fun BottomBar(
 }
 
 /**
- * The one group pinned to the tab bar, between Chats and Settings (owner 2026-12-11, for a
+ * The one group pinned to the tab bar, in its middle (owner 2026-12-11, for a
  * company's group with its live feed): its name and unread count, and opening its chat. Pinned
  * from the group's press-and-hold menu or its Group info; kept only on this phone.
  */
@@ -2192,6 +2203,11 @@ internal class PinnedTab(
     val open: () -> Unit,
     /** While the group is live (its admin's live, LiveInvites.ofGroup): the tab shows it, and a tap watches. */
     val watch: (LiveInvite) -> Unit,
+    /**
+     * While the group's meeting is on: a tap joins it (its invite, MeetInvites.ofGroup), or with
+     * null opens the meeting I'm already in.
+     */
+    val meet: (MeetInvite?) -> Unit,
 )
 internal val LocalPinnedTab = compositionLocalOf<PinnedTab?> { null }
 
@@ -2199,13 +2215,22 @@ internal val LocalPinnedTab = compositionLocalOf<PinnedTab?> { null }
  * The pinned group's tab (PinnedTab): the group's picture over its name and unread count; while the
  * group is live (owner 2026-12-11: "if it live it should be changing to live screen") the live's
  * newest picture instead (LiveThumbs, every 3 s, as the tiles at the top of the chats), in the live
- * ring with LIVE on it, and a tap watches it. Otherwise a tap opens the group's chat.
+ * ring with LIVE on it, and a tap watches it. While the group's meeting is on (owner 2026-12-11:
+ * "this icon should change to meeting icon") a red MEETING tile, and a tap joins it. Otherwise a
+ * tap opens the group's chat.
  */
 @Composable
 private fun RowScope.PinnedNavItem(p: PinnedTab) {
     val lives by LiveInvites.active.collectAsState()
     val pics by LiveThumbs.pics.collectAsState()
-    val live = LiveInvites.ofGroup(p.groupId, lives)
+    val meets by MeetInvites.active.collectAsState()
+    val inMeeting by MeetHost.current.collectAsState()
+    // the group's meeting: the one I'm in (I started it from the group, or joined its invite), or
+    // one I can join; it goes before a live of the group
+    val myMeet = inMeeting?.takeIf { p.groupId.isNotEmpty() && it.group == p.groupId }
+    val meetInvite = if (myMeet == null) MeetInvites.ofGroup(p.groupId, meets) else null
+    val meeting = myMeet != null || meetInvite != null
+    val live = if (meeting) null else LiveInvites.ofGroup(p.groupId, lives)
     val ctx = LocalContext.current
     val stream = live?.stream
     LaunchedEffect(stream) {
@@ -2223,12 +2248,18 @@ private fun RowScope.PinnedNavItem(p: PinnedTab) {
         modifier = Modifier
             .weight(1f)
             .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {
-                if (live != null) p.watch(live) else p.open()
+                when {
+                    meeting -> p.meet(meetInvite)
+                    live != null -> p.watch(live)
+                    else -> p.open()
+                }
             }
             .padding(top = 6.dp, bottom = 6.dp),
     ) {
         Box(contentAlignment = Alignment.BottomCenter) {
-            if (live == null) {
+            if (meeting) {
+                MeetingTile()
+            } else if (live == null) {
                 Box(Modifier.size(29.dp), contentAlignment = Alignment.Center) { GroupAvatar(p.name, 29.dp) }
             } else {
                 Box(Modifier.size(29.dp).border(1.5.dp, LiveRing, CircleShape).padding(2.5.dp).clip(CircleShape)) {
@@ -2246,7 +2277,7 @@ private fun RowScope.PinnedNavItem(p: PinnedTab) {
                         .clip(RoundedCornerShape(3.dp)).background(LiveRing).padding(horizontal = 4.dp, vertical = 1.dp),
                 )
             }
-            if (live == null && p.unread > 0) {
+            if (!meeting && live == null && p.unread > 0) {
                 Box(
                     Modifier.align(Alignment.TopEnd).offset(x = 13.dp, y = (-5).dp)
                         .defaultMinSize(minWidth = 20.dp, minHeight = 20.dp)
@@ -2264,6 +2295,34 @@ private fun RowScope.PinnedNavItem(p: PinnedTab) {
         Text(pinnedLabel(p.name), color = Ink, fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
+
+/**
+ * The pinned group's tab while its meeting is on, after the owner's picture (2026-12-11): a red
+ * tile with a white "● MEETING" pill. Wider than it is tall, so the word can be read at tab size;
+ * as tall as the group's picture, so the name stays on the other tabs' line.
+ */
+@Composable
+private fun MeetingTile() {
+    Box(
+        Modifier.height(29.dp).clip(RoundedCornerShape(9.dp)).background(MeetingRed).padding(horizontal = 4.5.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            Modifier.clip(CircleShape).background(Color.White).padding(start = 4.dp, end = 5.dp, top = 2.dp, bottom = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(Modifier.size(5.dp).clip(CircleShape).background(MeetingGreen))
+            Spacer(Modifier.width(2.5.dp))
+            Text(
+                "MEETING", color = MeetingInk, fontSize = 7.sp, lineHeight = 8.sp, fontWeight = FontWeight.Bold,
+                letterSpacing = 0.3.sp, maxLines = 1, softWrap = false,
+            )
+        }
+    }
+}
+private val MeetingRed = Color(0xFFEF1C1E)
+private val MeetingGreen = Color(0xFF00C53D)
+private val MeetingInk = Color(0xFF333333)
 
 /** A long group name shows its first few letters and "…" (owner 12-11: "only show a few if it too long"). */
 internal fun pinnedLabel(name: String): String = if (name.length <= 10) name else name.take(8).trimEnd() + "…"

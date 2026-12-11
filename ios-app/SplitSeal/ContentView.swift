@@ -1481,7 +1481,11 @@ struct ContentView: View {
         guard !pinnedGroup.isEmpty, let g = GroupStore.get(pinnedGroup), !g.gone else { return nil }
         return PinnedTab(groupId: g.id, name: g.name, unread: Store.threadSummary(g.key).unread,
                          open: { openChat = Chat(name: g.name, last: "", time: "", identityPub: g.key, group: g.id) },
-                         watch: { startWatching($0) })
+                         watch: { startWatching($0) },
+                         meet: { inv in
+                             if meetHost.current != nil { meetFull = true } // the meeting I'm in
+                             else if let inv { joinMeeting(inv) }
+                         })
     }
 
     private func saveContact(_ first: String, _ last: String, _ phone: String) {
@@ -1629,7 +1633,7 @@ struct ContentView: View {
                         meetSetup = false
                         watchingLive = nil
                         meetFull = true
-                        if meetHost.start(invitees: invitees, title: title) == nil { showMeetNote("End your live first") }
+                        if meetHost.start(invitees: invitees, title: title, group: liveGroup?.id ?? "") == nil { showMeetNote("End your live first") }
                     }
                 } else if let setup = liveSetup {
                     LiveSetupView(friends: LiveMe.current.friends, preselected: setup, group: liveGroup, onCancel: { liveSetup = nil },
@@ -2222,7 +2226,7 @@ private struct BottomBar: View {
     }
 }
 
-/// The one group pinned to the tab bar, between Chats and Settings (owner 2026-12-11, for a company's group with
+/// The one group pinned to the tab bar, in its middle (owner 2026-12-11, for a company's group with
 /// its live feed): its name and unread count, and opening its chat. Pinned from the group's press-and-hold menu
 /// or its Group info; kept only on this phone.
 struct PinnedTab {
@@ -2232,6 +2236,9 @@ struct PinnedTab {
     let open: () -> Void
     /// While the group is live (its admin's live, LiveInvites.ofGroup): the tab shows it, and a tap watches.
     let watch: (LiveInvite) -> Void
+    /// While the group's meeting is on: a tap joins it (its invite, MeetInvites.ofGroup), or with nil opens the
+    /// meeting I'm already in.
+    let meet: (MeetInvite?) -> Void
 }
 private struct PinnedTabKey: EnvironmentKey { static let defaultValue: PinnedTab? = nil }
 extension EnvironmentValues {
@@ -2244,17 +2251,30 @@ extension EnvironmentValues {
 /// The pinned group's tab (PinnedTab): the group's picture over its name and unread count; while the group is
 /// live (owner 2026-12-11: "if it live it should be changing to live screen") the live's newest picture instead
 /// (LiveThumbs, every 3 s, as the tiles at the top of the chats), in the live ring with LIVE on it, and a tap
-/// watches it. Otherwise a tap opens the group's chat.
+/// watches it. While the group's meeting is on (owner 2026-12-11: "this icon should change to meeting icon") a
+/// red MEETING tile, and a tap joins it. Otherwise a tap opens the group's chat.
 private struct PinnedNavItem: View {
     let p: PinnedTab
     @ObservedObject private var lives = LiveInvites.shared
     @ObservedObject private var thumbs = LiveThumbs.shared
+    @ObservedObject private var meets = MeetInvites.shared
+    @ObservedObject private var meetHost = MeetHost.shared
+    /// The group's meeting I'm in (I started it from the group, or joined its invite).
+    private var myMeet: MeetSession? {
+        guard !p.groupId.isEmpty, let m = meetHost.current, m.group == p.groupId else { return nil }
+        return m
+    }
     var body: some View {
-        let live = lives.ofGroup(p.groupId)
+        // the group's meeting (mine, or one I can join) goes before a live of the group
+        let meetInvite = myMeet == nil ? meets.ofGroup(p.groupId) : nil
+        let meeting = myMeet != nil || meetInvite != nil
+        let live = meeting ? nil : lives.ofGroup(p.groupId)
         let pic = live.flatMap { thumbs.pics[$0.stream] }
         VStack(spacing: 2) {
             ZStack(alignment: .bottom) {
-                if let live {
+                if meeting {
+                    MeetingTile()
+                } else if let live {
                     Group {
                         if let pic {
                             Image(uiImage: pic).resizable().scaledToFill()
@@ -2278,7 +2298,7 @@ private struct PinnedNavItem: View {
             }
             .frame(height: 30)
             .overlay(alignment: .topTrailing) {
-                if live == nil && p.unread > 0 {
+                if !meeting && live == nil && p.unread > 0 {
                     Text(p.unread > 99 ? "99+" : "\(p.unread)")
                         .font(.system(size: 12, weight: .semibold)).foregroundColor(.white)
                         .padding(.horizontal, 5).frame(minWidth: 20, minHeight: 20)
@@ -2292,7 +2312,9 @@ private struct PinnedNavItem: View {
         .frame(maxWidth: .infinity)
         .padding(.top, 6).padding(.bottom, 6)
         .contentShape(Rectangle())
-        .onTapGesture { if let live = lives.ofGroup(p.groupId) { p.watch(live) } else { p.open() } }
+        .onTapGesture {
+            if meeting { p.meet(meetInvite) } else if let live { p.watch(live) } else { p.open() }
+        }
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isButton)
         // the live's newest picture every 3 s while the tab shows it (not the row's look: nothing else is pruned)
@@ -2303,6 +2325,25 @@ private struct PinnedNavItem: View {
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
             }
         }
+    }
+}
+
+/// The pinned group's tab while its meeting is on, after the owner's picture (2026-12-11): a red tile with a white
+/// "● MEETING" pill. Wider than it is tall, so the word can be read at tab size; as tall as the group's picture, so
+/// the name stays on the other tabs' line. Same as Android's MeetingTile.
+private struct MeetingTile: View {
+    var body: some View {
+        HStack(spacing: 2.5) {
+            Circle().fill(Color(red: 0, green: 0.773, blue: 0.239)).frame(width: 5, height: 5)
+            Text("MEETING").font(.system(size: 7, weight: .bold)).kerning(0.3)
+                .foregroundColor(Color(white: 0.2)).lineLimit(1).fixedSize()
+        }
+        .padding(.leading, 4).padding(.trailing, 5).padding(.vertical, 2)
+        .background(Color.white, in: Capsule())
+        .padding(.horizontal, 4.5)
+        .frame(height: 29)
+        .background(Color(red: 0.937, green: 0.110, blue: 0.118), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .accessibilityLabel("Meeting on")
     }
 }
 
