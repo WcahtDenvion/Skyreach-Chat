@@ -323,6 +323,12 @@ enum Store {
         if on { s.insert(key) } else { s.remove(key) }
         d.set(Array(s), forKey: "favourites")
     }
+    /// A chat's pinned messages (Pins.swift), oldest first; ones whose time is up are left out.
+    static func pins(_ key: String) -> [Pin] {
+        let now = Int64(Date().timeIntervalSince1970)
+        return pinsOf(d.string(forKey: "pins_\(key)")).filter { $0.until > now }
+    }
+    static func savePins(_ key: String, _ pins: [Pin]) { d.set(pinsJSON(pins), forKey: "pins_\(key)") }
     /// The one group pinned to the tab bar, between Chats and Settings (its id), or "". Only on this phone.
     static func pinnedGroup() -> String { d.string(forKey: "pinned_group") ?? "" }
     static func setPinnedGroup(_ id: String) { d.set(id, forKey: "pinned_group") }
@@ -476,6 +482,18 @@ struct Routed {
 func knownName(_ identityPub: String, _ fallback: String) -> String {
     let n = Store.contacts().first { ($0["identity_pub"] as? String) == identityPub }?["name"] as? String ?? ""
     return n.isEmpty ? fallback : n
+}
+
+/// A pin or unpin in chat `key` by `by` (named `who`; me included): onto the chat's pins (Pins.swift). A pin
+/// also leaves a line in the chat, "Maya pinned a message" (its id `lineId`); returned, else nil.
+@discardableResult
+func applyPinOp(_ key: String, _ op: PinOp, by: String, me: String, who: String, lineId: String) -> String? {
+    let targets = pinTargets(Store.thread(key), key: key, me: me)
+    Store.savePins(key, pinsAfter(Store.pins(key), op, by: by, targets: targets, nowMs: Int64(Date().timeIntervalSince1970 * 1000)))
+    guard op.pin else { return nil }
+    let line = by == me ? "You pinned a message" : "\(who) pinned a message"
+    Store.addThreadMsg(key, lineId, line, false, sys: true) // not unread: a note, like a group change
+    return line
 }
 
 /// The name in a seal's sender card ("" if none).
@@ -1598,6 +1616,15 @@ struct ContentView: View {
                     // Someone who messages me becomes a contact I can reply to; everyone in a
                     // group I'm in does not.
                     if rt.group == nil, let pj = senderCard, Store.addContactFromCard(pj) { contacts = loadContacts() }
+                    // a pin or unpin (Pins.swift): onto the chat's pins, not a message
+                    if let op = PinMark.parse(rt.text) {
+                        if Store.addInbox(tag, sealId, "", rt.key) {
+                            applyPinOp(rt.key, op, by: sender, me: myIdentityPub,
+                                       who: rt.fromName.isEmpty ? knownName(sender, senderName) : rt.fromName, lineId: "pin-\(sealId)")
+                        }
+                        listTick += 1
+                        continue
+                    }
                     if Store.addInbox(tag, sealId, keptText(rt.text, rt.burnAfter, (bmap?["destroy_at"] as? NSNumber)?.int64Value ?? 0), rt.key) {
                         // Carry the destroy deadline, or a self-destructing text received while
                         // the chat is closed is persisted with destroyAt = 0 and never burns.
@@ -2792,6 +2819,13 @@ struct ConversationView: View {
     @State private var anchorRetry: [String: (attempts: Int, at: Date)] = [:]
     /// Wall-clock seconds, ticking once a second: drives reveal countdowns and destroy deadlines.
     @State private var nowSecs: Int64 = Int64(Date().timeIntervalSince1970)
+    // Pinned messages (Pins.swift): the messages pinned here (their seal ids, newest pin first), the
+    // message being asked about, the one just gone to, which pin the bar shows, where to scroll.
+    @State private var pinnedIds: [String] = []
+    @State private var pinAsk: Msg?
+    @State private var flash = ""
+    @State private var pinShown = 0
+    @State private var scrollTo: UUID?
     private let tick = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     private var isGroup: Bool { !chat.group.isEmpty }
@@ -2882,6 +2916,20 @@ struct ConversationView: View {
             Rectangle().fill(Color.dvHair).frame(height: 1)
             // they're live right now, and I'm invited
             if let inv = lives.liveFrom(chat.identityPub) { LiveBanner(inv: inv) { onWatchLive(inv) } }
+            // Pinned messages (Pins.swift): tap to go to one; with several, each tap goes on to the next.
+            let pinnedMsgs = pinnedIds.compactMap { id in messages.first { $0.sealId == id } }
+            if !pinnedMsgs.isEmpty {
+                let at = pinShown % pinnedMsgs.count
+                PinnedBar(msgs: pinnedMsgs, at: at, group: isGroup,
+                          onTap: {
+                              let target = pinnedMsgs[at]
+                              scrollTo = target.id
+                              flash = target.sealId
+                              pinShown = (at + 1) % pinnedMsgs.count
+                              DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { if flash == target.sealId { flash = "" } }
+                          },
+                          onUnpin: { pinMessage(pinnedMsgs[at], nil) })
+            }
 
             ScrollViewReader { proxy in
                 ScrollView {
@@ -2892,7 +2940,21 @@ struct ConversationView: View {
                                 // "Maya added Tef": a note about the group, not a message
                                 DateChip(m.text).id(m.id)
                             } else {
-                            Bubble(m, now: nowSecs) { burnt(m) } // burn finished: gone for good
+                            Bubble(m, now: nowSecs, pinned: !m.sealId.isEmpty && pinnedIds.contains(m.sealId)) { burnt(m) } // burn finished: gone for good
+                            .background(flash.isEmpty || m.sealId != flash ? Color.clear : Color.dvBlue.opacity(0.15))
+                            .animation(.easeInOut(duration: 0.3), value: flash)
+                            // press and hold: Pin / Unpin (Pins.swift) and Copy
+                            .contextMenu {
+                                if canPin(m) {
+                                    let pinned = pinnedIds.contains(m.sealId)
+                                    Button { if pinned { pinMessage(m, nil) } else { pinAsk = m } } label: {
+                                        Label(pinned ? "Unpin" : "Pin", systemImage: pinned ? "pin.slash" : "pin")
+                                    }
+                                }
+                                if m.kind == .text && m.state == .opened {
+                                    Button { UIPasteboard.general.string = m.text } label: { Label("Copy", systemImage: "doc.on.doc") }
+                                }
+                            }
                             .id(m.id)
                             // Self-destruct after opening: on screen for the first time (or just
                             // sent, in a group), so its countdown starts now.
@@ -2911,6 +2973,24 @@ struct ConversationView: View {
                 }
                 .onChange(of: messages.count) { _ in
                     if let last = messages.last { withAnimation { proxy.scrollTo(last.id, anchor: .bottom) } }
+                    refreshPinned()
+                }
+                // the pinned bar was tapped: go to that message
+                .onChange(of: scrollTo) { _, target in
+                    if let target { withAnimation { proxy.scrollTo(target, anchor: .center) } }
+                    scrollTo = nil
+                }
+                .onChange(of: messages.last?.sealId) { _, _ in refreshPinned() }
+                .onChange(of: nowSecs / 30) { _, _ in refreshPinned() } // a pin whose time is up goes
+                .confirmationDialog("Choose how long your pin lasts",
+                                    isPresented: Binding(get: { pinAsk != nil }, set: { if !$0 { pinAsk = nil } }),
+                                    titleVisibility: .visible, presenting: pinAsk) { m in
+                    ForEach(PIN_DURATIONS.indices, id: \.self) { i in
+                        Button(PIN_DURATIONS[i].label) { pinMessage(m, PIN_DURATIONS[i].seconds) }
+                    }
+                    Button("Cancel", role: .cancel) {}
+                } message: { _ in
+                    Text("You can unpin at any time.")
                 }
                 // Bring the bubble into view, but only for a reader already at the bottom: never
                 // pull someone away from older messages they scrolled up to read.
@@ -3478,6 +3558,18 @@ struct ConversationView: View {
                 // A group message goes to the group's transcript, without its envelope.
                 guard let rt = routeIncoming(me: myIdentityPub, sender: sender,
                                              cardName: cardName(item["bundle"] as? [String: Any]), text: opened) else { continue }
+                // a pin or unpin (Pins.swift): onto the chat's pins, not a message
+                if let op = PinMark.parse(rt.text) {
+                    let card = cardName(item["bundle"] as? [String: Any])
+                    let who = rt.fromName.isEmpty ? knownName(sender, card.isEmpty ? "Someone" : card) : rt.fromName
+                    let line = Store.addInbox(myTag, sealId, "", rt.key)
+                        ? applyPinOp(rt.key, op, by: sender, me: myIdentityPub, who: who, lineId: "pin-\(sealId)") : nil
+                    if rt.key == chat.identityPub {
+                        if let line { messages.append(Msg(text: line, incoming: false, time: nowTime(), state: .opened, sys: true)) }
+                        refreshPinned()
+                    }
+                    continue
+                }
                 let plain = rt.text
                 // Carry the destroy deadline across, exactly as the media path above does.
                 // Without it the recipient's copy of a self-destructing TEXT lands with
@@ -3850,6 +3942,64 @@ struct ConversationView: View {
     }
 
     /// One sealed copy of `text` for each member, each chain-anchored on its own.
+    /// Can `m` be pinned: a message that has gone or come (it has its seal id), not timed or going.
+    private func canPin(_ m: Msg) -> Bool {
+        real && !leftGroup && !m.sys && !m.sealId.isEmpty && m.state == .opened && m.burnAfter == 0 && m.destroyAt == 0 && m.revealAt == 0
+    }
+
+    /// The pinned messages here, newest pin first (a pin on one not here yet waits); its time up, gone.
+    private func refreshPinned() {
+        guard real else { return }
+        let live = Store.pins(chat.identityPub)
+        guard !live.isEmpty else {
+            if !pinnedIds.isEmpty { pinnedIds = [] }
+            return
+        }
+        let targets = pinTargets(Store.thread(chat.identityPub), key: chat.identityPub, me: myIdentityPub)
+        var ids: [String] = []
+        for p in live.sorted(by: { $0.at > $1.at }) {
+            if let id = resolvePin(p.ref, targets), !ids.contains(id) { ids.append(id) }
+        }
+        if ids != pinnedIds { pinnedIds = ids }
+    }
+
+    /// Pin `m` for `secs` seconds, or unpin it (nil) (Pins.swift): here at once, with the line "You pinned a
+    /// message", then to the others in the chat as a sealed note, as a message goes.
+    private func pinMessage(_ m: Msg, _ secs: Int64?) {
+        guard real, !m.sealId.isEmpty else { return }
+        let key = chat.identityPub
+        guard let target = pinTargets(Store.thread(key), key: key, me: myIdentityPub).first(where: { $0.id == m.sealId }) else { return }
+        let ref = target.ref()
+        let op = secs.map { PinOp(pin: true, ref: ref, until: Int64(Date().timeIntervalSince1970) + $0) } ?? PinOp(pin: false, ref: ref, until: 0)
+        if let line = applyPinOp(key, op, by: myIdentityPub, me: myIdentityPub, who: "You", lineId: "pin-\(UUID().uuidString)") {
+            messages.append(Msg(text: line, incoming: false, time: nowTime(), state: .opened, sys: true))
+        }
+        refreshPinned()
+        let note = op.pin ? PinMark.pin(ref, until: op.until) : PinMark.unpin(ref)
+        let seed = myIdentitySeed, card = myCard, me = myIdentityPub, devicePub = chat.devicePub
+        if isGroup {
+            guard let g = group, !g.gone else { return }
+            let to = groupRecipients(g, me)
+            let keys = Dictionary(to.map { ($0.identityPub, keyFor($0)) }, uniquingKeysWith: { a, _ in a })
+            Task { @MainActor in
+                let ids = await groupSendText(g, me: me, seed: seed, card: card, event: "msg", body: note,
+                                              fast: true, revealAt: 0, destroyAt: 0, slot: 0,
+                                              keyFor: { keys[$0.identityPub] ?? $0.devicePub })
+                if ids.isEmpty { mediaError = "Couldn't reach the server: the others don't see this yet" }
+            }
+        } else {
+            Task { @MainActor in
+                var ok = false
+                let shipStr = SealCore.sealShippable(seed, card, devicePub, note, true, 0, 0, 0)
+                if let ship = (try? JSONSerialization.jsonObject(with: Data(shipStr.utf8))) as? [String: Any],
+                   (ship["ok"] as? Bool) == true {
+                    ok = await shipSeal(ship)
+                }
+                if !ok { mediaError = "Couldn't reach the server: the others don't see this yet" }
+            }
+        }
+    }
+
     private func sendToGroup(_ text: String) {
         guard let g = group, !g.gone else { mediaError = "You're no longer in this group"; return }
         let to = groupRecipients(g, myIdentityPub)
@@ -4089,13 +4239,70 @@ private struct TypingBubble: View {
     }
 }
 
+/// A pinned message in the bar: who (in a group, or me) and its first line, or what it is.
+private func pinLine(_ m: Msg, group: Bool) -> String {
+    let what: String
+    switch m.kind {
+    case .image: what = m.mediaMime.hasPrefix("video") ? "🎥 " + (m.text.isEmpty ? "Video" : m.text) : "📷 " + (m.text.isEmpty ? "Photo" : m.text)
+    case .file: what = "📄 " + m.text
+    case .voice: what = "🎤 Voice message"
+    default: what = m.text
+    }
+    let first = what.split(separator: "\n", omittingEmptySubsequences: false).first.map(String.init) ?? ""
+    let who = !m.incoming ? "You: " : (group && !m.from.isEmpty ? "\(m.from): " : "")
+    return who + first
+}
+
+/// The pinned messages bar under a chat's header (Pins.swift): the one at `at` of `msgs`, newest pin first;
+/// with several, a small bar for each on the left, the one shown lit. Tap: go to it. Press and hold: go
+/// to it, or unpin it. (Mirror of Android's PinnedBar.)
+private struct PinnedBar: View {
+    let msgs: [Msg]
+    let at: Int
+    let group: Bool
+    let onTap: () -> Void
+    let onUnpin: () -> Void
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                if msgs.count > 1 {
+                    VStack(spacing: 2) {
+                        ForEach(msgs.indices, id: \.self) { i in
+                            RoundedRectangle(cornerRadius: 2).fill(i == at ? Color.dvBlue : Color.dvHair)
+                        }
+                    }
+                    .frame(width: 3, height: 32)
+                }
+                Image(systemName: "pin.fill").font(.system(size: 14)).foregroundColor(.dvSub)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(msgs.count > 1 ? "Pinned message \(at + 1) of \(msgs.count)" : "Pinned message")
+                        .font(.system(size: 12, weight: .semibold)).foregroundColor(.dvBlue)
+                    Text(pinLine(msgs[at], group: group)).font(.system(size: 14)).foregroundColor(.dvInk).lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 14).padding(.vertical, 8)
+            .background(Color.white)
+            .contentShape(Rectangle())
+            .onTapGesture(perform: onTap)
+            .contextMenu {
+                Button(action: onTap) { Label("Go to message", systemImage: "arrow.down.circle") }
+                Button(action: onUnpin) { Label("Unpin", systemImage: "pin.slash") }
+            }
+            Rectangle().fill(Color.dvHair).frame(height: 1)
+        }
+    }
+}
+
 private struct Bubble: View {
     let m: Msg
     var now: Int64 = 0
+    /// Pinned in this chat (Pins.swift).
+    var pinned = false
     var onDestroyed: () -> Void = {}
     @Environment(\.playVideo) private var playVideo
-    init(_ m: Msg, now: Int64 = 0, onDestroyed: @escaping () -> Void = {}) {
-        self.m = m; self.now = now; self.onDestroyed = onDestroyed
+    init(_ m: Msg, now: Int64 = 0, pinned: Bool = false, onDestroyed: @escaping () -> Void = {}) {
+        self.m = m; self.now = now; self.pinned = pinned; self.onDestroyed = onDestroyed
     }
     var body: some View {
         // Self-destruct: the burn plays on both sides. The countdown shows on mine, and on theirs too
@@ -4121,6 +4328,12 @@ private struct Bubble: View {
                     } else {
                         bubbleBody
                     }
+                }
+                if pinned {
+                    HStack(spacing: 3) {
+                        Image(systemName: "pin.fill").font(.system(size: 10))
+                        Text("Pinned").font(.system(size: 11))
+                    }.foregroundColor(.dvSub)
                 }
                 if m.state == .sealing {
                     HStack(spacing: 4) {

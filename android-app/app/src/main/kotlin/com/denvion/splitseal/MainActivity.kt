@@ -69,6 +69,13 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.composed
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -454,6 +461,10 @@ private class Store(ctx: Context) {
         p.edit().putStringSet("favourites", s).apply()
     }
 
+    /** A chat's pinned messages (Pins.kt), oldest first; ones whose time is up are left out. */
+    fun pins(key: String): List<Pin> = pinsOf(p.getString("pins_$key", null)).filter { it.until > System.currentTimeMillis() / 1000 }
+    fun savePins(key: String, pins: List<Pin>) { p.edit().putString("pins_$key", pinsJson(pins)).apply() }
+
     /** The one group pinned to the tab bar, between Chats and Settings (its id), or "". Only on this phone. */
     fun pinnedGroup(): String = p.getString("pinned_group", "") ?: ""
     fun setPinnedGroup(id: String) { p.edit().putString("pinned_group", id).apply() }
@@ -660,6 +671,19 @@ private fun routeIncoming(groups: GroupStore, store: Store, me: String, sender: 
     // A message's burn time sits in front of its body, inside the envelope; a group change has none.
     val (burn, line) = if (up.system) 0L to up.line else BurnMark.split(up.line)
     return Routed(up.group.key, line, sender, name, up.system, up.group, burn)
+}
+
+/**
+ * A pin or unpin in chat [key] by [by] (named [who]; me included): onto the chat's pins (Pins.kt). A
+ * pin also leaves a line in the chat, "Maya pinned a message" (its id [lineId]); returned, else null.
+ */
+private fun applyPinOp(store: Store, key: String, op: PinOp, by: String, me: String, who: String, lineId: String): String? {
+    val targets = pinTargets(store.thread(key), key, me)
+    store.savePins(key, pinsAfter(store.pins(key), op, by, targets, System.currentTimeMillis()))
+    if (!op.pin) return null
+    val line = if (by == me) "You pinned a message" else "$who pinned a message"
+    store.addThreadMsg(key, lineId, line, false, sys = true) // not unread: a note, like a group change
+    return line
 }
 
 /** The name in a seal's sender card ("" if none). */
@@ -1671,6 +1695,15 @@ private fun App(proto: String) {
                     val r = routeIncoming(groupStore, store, myIdentityPub, sender, senderName, opened.optString("plaintext"))
                         ?: continue
                     keepSender(r)
+                    // a pin or unpin (Pins.kt): onto the chat's pins, not a message
+                    val pinOp = PinMark.parse(r.text)
+                    if (pinOp != null) {
+                        if (store.addInbox(myTag, sealId, "", r.key)) {
+                            applyPinOp(store, r.key, pinOp, sender, myIdentityPub, r.fromName.ifBlank { knownName(store, sender, senderName.ifBlank { "Someone" }) }, "pin-$sealId")
+                        }
+                        listTick++
+                        continue
+                    }
                     val text = r.text
                     if (store.addInbox(myTag, sealId, keptText(text, r.burnAfter, bundle.optLong("destroy_at")), r.key)) {
                         // Carry the destroy deadline, or a self-destructing text received while
@@ -2902,6 +2935,13 @@ private fun ConversationScreen(
     val scope = rememberCoroutineScope()
     val polling = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
     val nowSecs = rememberNowSeconds() // drives reveal countdowns and destroy deadlines
+    // Pinned messages (Pins.kt): this chat's pins, the message being asked about, the one just gone to.
+    var pins by remember(chat.identityPub) { mutableStateOf(if (real) store.pins(chat.identityPub) else emptyList()) }
+    var menuFor by remember { mutableStateOf<Long?>(null) }
+    var pinAsk by remember { mutableStateOf<Msg?>(null) }
+    var flash by remember { mutableStateOf("") }
+    var pinShown by remember { mutableIntStateOf(0) }
+    val clipboard = LocalClipboardManager.current
     // A picked photo/video waiting in the composer. It is NOT sent until the user taps send,
     // so a caption can be typed alongside it.
     var pending by remember { mutableStateOf<android.net.Uri?>(null) }
@@ -3160,6 +3200,19 @@ private fun ConversationScreen(
                     // A group message goes to the group's transcript, without its envelope.
                     val r = routeIncoming(groups, store, myIdentityPub, sender, cardNameOf(bundle), opened.optString("plaintext"))
                         ?: continue
+                    // a pin or unpin (Pins.kt): onto the chat's pins, not a message
+                    val pinOp = PinMark.parse(r.text)
+                    if (pinOp != null) {
+                        val who = r.fromName.ifBlank { knownName(store, sender, cardNameOf(bundle).ifBlank { "Someone" }) }
+                        val line = if (store.addInbox(myTag, sealId, "", r.key)) {
+                            applyPinOp(store, r.key, pinOp, sender, myIdentityPub, who, "pin-$sealId")
+                        } else null
+                        if (r.key == chat.identityPub) {
+                            pins = store.pins(chat.identityPub)
+                            if (line != null) messages.add(Msg(System.nanoTime(), line, false, now(), state = State.OPENED, sys = true))
+                        }
+                        continue
+                    }
                     val text = r.text
                     InboxSync.stopTyping(sender) // their message is here: no longer "typing…"
                     // Carry the destroy deadline across, exactly as the media path above does.
@@ -3629,6 +3682,40 @@ private fun ConversationScreen(
         messages.filter { it.destroyAt > 0 && nowSecs >= it.destroyAt + BURN_SWEEP_SECS }.forEach { burnt(it) }
     }
 
+    /** Can [m] be pinned: a message that has gone or come (it has its seal id), not timed or going. */
+    fun canPin(m: Msg) = real && !leftGroup && !m.sys && m.sealId.isNotBlank() && m.state == State.OPENED &&
+        m.burnAfter == 0L && m.destroyAt == 0L && m.revealAt == 0L
+
+    /**
+     * Pin [m] for [secs] seconds, or unpin it (null) (Pins.kt): here at once, with the line "You
+     * pinned a message", then to the others in the chat as a sealed note, as a message goes.
+     */
+    fun pinMessage(m: Msg, secs: Long?) {
+        if (!real || m.sealId.isBlank()) return
+        val key = chat.identityPub
+        val target = pinTargets(store.thread(key), key, myIdentityPub).firstOrNull { it.id == m.sealId } ?: return
+        val ref = target.ref()
+        val op = if (secs != null) PinOp(true, ref, System.currentTimeMillis() / 1000 + secs) else PinOp(false, ref, 0)
+        val line = applyPinOp(store, key, op, myIdentityPub, myIdentityPub, "You", "pin-${System.nanoTime()}")
+        pins = store.pins(key)
+        if (line != null) messages.add(Msg(System.nanoTime(), line, false, now(), state = State.OPENED, sys = true))
+        val note = if (op.pin) PinMark.pin(ref, op.until) else PinMark.unpin(ref)
+        val g = group
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching {
+                    if (isGroup) {
+                        g != null && !g.gone && groupSendText(g, myIdentityPub, myIdentitySeed, myCard, "msg", note, true, 0L, 0L, 0L, keyFor).isNotEmpty()
+                    } else {
+                        val ship = JSONObject(SealCore.sealShippable(myIdentitySeed, myCard, chat.devicePub, note, true, 0L, 0L, 0L))
+                        ship.optBoolean("ok") && shipSeal(ship)
+                    }
+                }.getOrDefault(false)
+            }
+            if (!ok) android.widget.Toast.makeText(ctx, "Couldn't reach the server: the others don't see this yet", android.widget.Toast.LENGTH_SHORT).show()
+        }
+    }
+
     fun send() {
         // An attached photo/video takes the typed text as its (sealed) caption, so the two
         // travel as ONE item rather than a picture followed by a stray message.
@@ -3846,6 +3933,66 @@ private fun ConversationScreen(
         val lives by LiveInvites.active.collectAsState()
         LiveInvites.liveFrom(chat.identityPub, lives)?.let { inv -> LiveBanner(inv) { onWatchLive(inv) } }
 
+        // Pinned messages (Pins.kt), newest pin first, as the messages here (a pin on one not here yet waits).
+        val pinTargetsNow = remember(pins, messages.size, messages.lastOrNull()?.sealId) {
+            if (real && pins.isNotEmpty()) pinTargets(store.thread(chat.identityPub), chat.identityPub, myIdentityPub) else emptyList()
+        }
+        val pinnedIds = remember(pins, pinTargetsNow, nowSecs / 30) {
+            pins.filter { it.until > System.currentTimeMillis() / 1000 }.sortedByDescending { it.at }
+                .mapNotNull { resolvePin(it.ref, pinTargetsNow) }.distinct()
+        }
+        val pinnedMsgs = pinnedIds.mapNotNull { id -> messages.firstOrNull { it.sealId == id } }
+        LaunchedEffect(flash) {
+            if (flash.isNotBlank()) {
+                delay(1600)
+                flash = ""
+            }
+        }
+        if (pinnedMsgs.isNotEmpty()) {
+            // tap: go to it; with several, each tap goes on to the next (as WhatsApp)
+            val at = pinShown % pinnedMsgs.size
+            PinnedBar(
+                pinnedMsgs, at, isGroup,
+                onTap = {
+                    val target = pinnedMsgs[at]
+                    val i = messages.indexOfFirst { it.id == target.id }
+                    if (i >= 0) scope.launch { listState.animateScrollToItem(i + 1) } // + the date chip first
+                    flash = target.sealId
+                    pinShown = (at + 1) % pinnedMsgs.size
+                },
+                onUnpin = { pinMessage(pinnedMsgs[at], null) },
+            )
+        }
+        pinAsk?.let { m ->
+            var choice by remember(m.id) { mutableIntStateOf(PIN_DEFAULT) }
+            AlertDialog(
+                onDismissRequest = { pinAsk = null },
+                containerColor = Color.White,
+                title = { Text("Choose how long your pin lasts", color = Ink, fontSize = 18.sp, fontWeight = FontWeight.SemiBold) },
+                text = {
+                    Column {
+                        Text("You can unpin at any time.", color = Sub, fontSize = 14.sp)
+                        Spacer(Modifier.height(8.dp))
+                        PIN_DURATIONS.forEachIndexed { i, (_, label) ->
+                            Row(
+                                Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable { choice = i },
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                RadioButton(selected = choice == i, onClick = { choice = i }, colors = RadioButtonDefaults.colors(selectedColor = Blue))
+                                Text(label, color = Ink, fontSize = 15.sp)
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { pinAsk = null; pinMessage(m, PIN_DURATIONS[choice].first) }) {
+                        Text("Pin", color = Blue, fontWeight = FontWeight.SemiBold)
+                    }
+                },
+                dismissButton = { TextButton(onClick = { pinAsk = null }) { Text("Cancel", color = Sub) } },
+            )
+        }
+
         // messages
         LazyColumn(
             state = listState,
@@ -3864,7 +4011,42 @@ private fun ConversationScreen(
                 if (m.burnAfter != 0L && m.destroyAt == 0L && !m.viewed && m.state == State.OPENED && (m.incoming || isGroup)) {
                     LaunchedEffect(m.id) { startBurn(m.id) }
                 }
-                Bubble(m, nowSecs) { burnt(m) } // burn finished: gone for good
+                // Press and hold: Pin / Unpin (Pins.kt) and Copy, next to the message.
+                val isPinned = m.sealId.isNotBlank() && m.sealId in pinnedIds
+                val pinnable = canPin(m)
+                val copyable = m.kind == Kind.TEXT && m.state == State.OPENED
+                val under by animateColorAsState(
+                    if (flash.isNotBlank() && m.sealId == flash) Color(0x262E9BF6) else Color.Transparent, label = "pinned flash",
+                )
+                Box(
+                    Modifier.fillMaxWidth().background(under, RoundedCornerShape(12.dp))
+                        .then(if (pinnable || copyable) Modifier.onLongPress { menuFor = m.id } else Modifier),
+                ) {
+                    Bubble(m, nowSecs, pinned = isPinned) { burnt(m) } // burn finished: gone for good
+                    Box(Modifier.align(if (m.incoming) Alignment.BottomStart else Alignment.BottomEnd)) {
+                        DropdownMenu(
+                            expanded = menuFor == m.id, onDismissRequest = { menuFor = null },
+                            modifier = Modifier.background(Color.White),
+                        ) {
+                            if (pinnable) DropdownMenuItem(
+                                text = { Text(if (isPinned) "Unpin" else "Pin", color = Ink) },
+                                leadingIcon = { Icon(Icons.Outlined.PushPin, null, tint = Ink) },
+                                onClick = {
+                                    menuFor = null
+                                    if (isPinned) pinMessage(m, null) else pinAsk = m
+                                },
+                            )
+                            if (copyable) DropdownMenuItem(
+                                text = { Text("Copy", color = Ink) },
+                                leadingIcon = { Icon(Icons.Outlined.ContentCopy, null, tint = Ink) },
+                                onClick = {
+                                    menuFor = null
+                                    clipboard.setText(AnnotatedString(m.text))
+                                },
+                            )
+                        }
+                    }
+                }
             }
             // their message is on its way: "…" until it lands (InboxSync.stopTyping) or they stop
             if (peerTyping) item(key = "typing") { TypingBubble() }
@@ -4425,8 +4607,102 @@ private fun TypingBubble() {
     }
 }
 
+/**
+ * A long press anywhere on it, even over a photo or file that opens on a tap (whose tap is then not
+ * made): seen before they see it (the Initial pass). Moving first (a scroll) is not one.
+ */
+private fun Modifier.onLongPress(action: () -> Unit): Modifier = composed {
+    val act by rememberUpdatedState(action)
+    pointerInput(Unit) {
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            val slop = viewConfiguration.touchSlop
+            val ended = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+                while (true) {
+                    val e = awaitPointerEvent(PointerEventPass.Initial)
+                    val c = e.changes.firstOrNull { it.id == down.id } ?: break
+                    if (!c.pressed || (c.position - down.position).getDistance() > slop) break
+                }
+                true
+            }
+            if (ended == null) {
+                act()
+                // the rest of this press is mine: no tap for what's under it
+                while (true) {
+                    val e = awaitPointerEvent(PointerEventPass.Initial)
+                    e.changes.forEach { it.consume() }
+                    if (e.changes.none { it.pressed }) break
+                }
+            }
+        }
+    }
+}
+
+/** A pinned message in the bar: who (in a group, or me) and its first line, or what it is. */
+private fun pinLine(m: Msg, group: Boolean): String {
+    val what = when (m.kind) {
+        Kind.IMAGE -> if (m.mediaMime.startsWith("video")) "🎥 " + m.text.ifBlank { "Video" } else "📷 " + m.text.ifBlank { "Photo" }
+        Kind.FILE -> "📄 " + m.text
+        Kind.VOICE -> "🎤 Voice message"
+        Kind.TEXT -> m.text
+    }.lineSequence().firstOrNull().orEmpty()
+    val who = when {
+        !m.incoming -> "You: "
+        group && m.from.isNotBlank() -> "${m.from}: "
+        else -> ""
+    }
+    return who + what
+}
+
+/**
+ * The pinned messages bar under a chat's header (Pins.kt): the one at [at] of [msgs], newest pin
+ * first; with several, a small bar for each on the left, the one shown lit. Tap: go to it. Press and
+ * hold: go to it, or unpin it.
+ */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun Bubble(m: Msg, now: Long = 0L, onDestroyed: () -> Unit = {}) {
+private fun PinnedBar(msgs: List<Msg>, at: Int, group: Boolean, onTap: () -> Unit, onUnpin: () -> Unit) {
+    val m = msgs[at]
+    var menu by remember { mutableStateOf(false) }
+    Box {
+        Row(
+            Modifier.fillMaxWidth().background(Color.White)
+                .combinedClickable(onClick = onTap, onLongClick = { menu = true })
+                .padding(horizontal = 14.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (msgs.size > 1) {
+                Column(Modifier.height(32.dp).width(3.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    msgs.indices.forEach { i ->
+                        Box(Modifier.weight(1f).fillMaxWidth().clip(RoundedCornerShape(2.dp)).background(if (i == at) Blue else Hair))
+                    }
+                }
+                Spacer(Modifier.width(10.dp))
+            }
+            Icon(Icons.Filled.PushPin, null, tint = Sub, modifier = Modifier.size(17.dp))
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    if (msgs.size > 1) "Pinned message ${at + 1} of ${msgs.size}" else "Pinned message",
+                    color = Blue, fontSize = 12.sp, lineHeight = 15.sp, fontWeight = FontWeight.SemiBold,
+                )
+                Text(pinLine(m, group), color = Ink, fontSize = 14.sp, lineHeight = 18.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        DropdownMenu(menu, onDismissRequest = { menu = false }, modifier = Modifier.background(Color.White)) {
+            DropdownMenuItem(text = { Text("Go to message", color = Ink) }, onClick = { menu = false; onTap() })
+            DropdownMenuItem(
+                text = { Text("Unpin", color = Ink) },
+                leadingIcon = { Icon(Icons.Outlined.PushPin, null, tint = Ink) },
+                onClick = { menu = false; onUnpin() },
+            )
+        }
+    }
+    Box(Modifier.fillMaxWidth().height(1.dp).background(Hair))
+}
+
+@Composable
+private fun Bubble(m: Msg, now: Long = 0L, pinned: Boolean = false, onDestroyed: () -> Unit = {}) {
     val align = if (m.incoming) Alignment.Start else Alignment.End
     val bg = if (m.incoming) Incoming else Outgoing
     val shape = RoundedCornerShape(
@@ -4478,6 +4754,14 @@ private fun Bubble(m: Msg, now: Long = 0L, onDestroyed: () -> Unit = {}) {
         }
         if (destroying) SmokeDestroy(onFinished = onDestroyed, content = body) else body()
 
+        // pinned in this chat (Pins.kt)
+        if (pinned) {
+            Row(Modifier.padding(top = 3.dp, start = 4.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Filled.PushPin, null, tint = Sub, modifier = Modifier.size(12.dp))
+                Spacer(Modifier.width(3.dp))
+                Text("Pinned", color = Sub, fontSize = 11.sp)
+            }
+        }
         if (m.state == State.SEALING) {
             Row(Modifier.padding(top = 3.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Filled.Autorenew, null, tint = Sub, modifier = Modifier.size(12.dp))
