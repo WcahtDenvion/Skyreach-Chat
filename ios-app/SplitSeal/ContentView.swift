@@ -1836,6 +1836,8 @@ struct ContentView: View {
                 }
                 .allowsHitTesting(false)
             }
+            // a finished meeting recording: Save to Photos / Share / Delete (in the meeting or after it)
+            MeetRecordingPrompt()
         }
         .fullScreenCover(isPresented: $showScanner) {
             QRScannerView(

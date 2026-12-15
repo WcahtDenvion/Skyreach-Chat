@@ -70,6 +70,9 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
@@ -365,6 +368,8 @@ private fun MeetEnded(reason: String, onClose: () -> Unit) {
 private fun MeetPill(session: MeetSession, onExpand: () -> Unit) {
     val people by session.people.collectAsState()
     val mic by session.mic.collectAsState()
+    val recSince by session.recording.collectAsState()
+    val recBy by session.recordedBy.collectAsState()
     Box(Modifier.fillMaxWidth().padding(top = 40.dp, end = 12.dp), contentAlignment = Alignment.TopEnd) {
         Row(
             Modifier.shadow(8.dp, RoundedCornerShape(20.dp)).clip(RoundedCornerShape(20.dp)).background(MeetBg)
@@ -374,6 +379,10 @@ private fun MeetPill(session: MeetSession, onExpand: () -> Unit) {
             Box(Modifier.size(8.dp).clip(CircleShape).background(JoinGreen))
             Spacer(Modifier.width(8.dp))
             Text("Meeting · ${people.size.coerceAtLeast(1)}", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            if (recSince != null || recBy != null) {
+                Spacer(Modifier.width(8.dp))
+                RecBadge(null)
+            }
             if (!mic) {
                 Spacer(Modifier.width(6.dp))
                 Icon(Icons.Filled.MicOff, "Muted", tint = MeetSub, modifier = Modifier.size(16.dp))
@@ -408,6 +417,9 @@ private fun MeetFull(session: MeetSession, status: MeetStatus, onMinimize: () ->
     val deckView by session.deckView.collectAsState()
     val deckFast by session.deckFast.collectAsState()
     val chat by session.chat.collectAsState()
+    val recSince by session.recording.collectAsState()
+    val recBy by session.recordedBy.collectAsState()
+    var confirmRecord by remember { mutableStateOf(false) }
     var now by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
     LaunchedEffect(Unit) {
         while (true) {
@@ -506,6 +518,12 @@ private fun MeetFull(session: MeetSession, status: MeetStatus, onMinimize: () ->
                             },
                             color = MeetSub, fontSize = 12.sp,
                         )
+                        // recorded: everyone sees it (the host also how long)
+                        val since = recSince
+                        if (since != null || recBy != null) {
+                            Spacer(Modifier.width(8.dp))
+                            RecBadge(since?.let { clock(((now - it) / 1000).coerceAtLeast(0)) })
+                        }
                     }
                 }
                 // the host: everyone else muted in one tap (while presenting, say)
@@ -514,6 +532,10 @@ private fun MeetFull(session: MeetSession, status: MeetStatus, onMinimize: () ->
                     modifier = Modifier.padding(end = 4.dp).clip(RoundedCornerShape(16.dp)).background(TileBg)
                         .clickable { session.muteAll() }.padding(horizontal = 12.dp, vertical = 7.dp),
                 )
+                // the host records the meeting (owner 2026-12-15); while it records, the same place stops it
+                if (session.isHost) RecordButton(recording = recSince != null) {
+                    if (recSince != null) session.stopRecording() else confirmRecord = true
+                }
                 if (cam && local != null) IconButton(onClick = { session.flipCamera() }) {
                     Icon(Icons.Filled.Cameraswitch, "Switch camera", tint = Color.White)
                 }
@@ -656,6 +678,22 @@ private fun MeetFull(session: MeetSession, status: MeetStatus, onMinimize: () ->
         viewing?.let { f -> ChatFilePhotoView(f, onClose = { viewing = null }, onOpen = { openExternally(ctx, f.path, f.mime) }) }
     }
 
+    if (confirmRecord) AlertDialog(
+        onDismissRequest = { confirmRecord = false },
+        title = { Text("Record this meeting?") },
+        text = {
+            Text(
+                "Everyone in the meeting sees that it's being recorded. The recording stays on this phone " +
+                    "until you save it, share it or delete it.",
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = { confirmRecord = false; session.startRecording() }) {
+                Text("Start recording", color = LiveRed, fontWeight = FontWeight.SemiBold)
+            }
+        },
+        dismissButton = { TextButton(onClick = { confirmRecord = false }) { Text("Cancel") } },
+    )
     if (confirmLeave) AlertDialog(
         onDismissRequest = { confirmLeave = false },
         title = { Text("Leave the meeting?") },
@@ -697,6 +735,107 @@ private fun MeetFull(session: MeetSession, status: MeetStatus, onMinimize: () ->
                 TextButton(onClick = { session.remove(p.id); removing = null }) { Text("Remove", color = LiveRed, fontWeight = FontWeight.SemiBold) }
             },
             dismissButton = { TextButton(onClick = { removing = null }) { Text("Cancel") } },
+        )
+    }
+}
+
+/** Red for "recording" on the dark meeting screen. */
+private val RecRed = Color(0xFFFF4D4F)
+
+/** "● REC", and how long when it's my recording. */
+@Composable
+private fun RecBadge(time: String?) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(7.dp).clip(CircleShape).background(RecRed))
+        Spacer(Modifier.width(4.dp))
+        Text(if (time != null) "REC $time" else "REC", color = RecRed, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+    }
+}
+
+/** Record: a red dot in a white ring; while recording, a red square (stop). */
+@Composable
+private fun RecordButton(recording: Boolean, onClick: () -> Unit) {
+    IconButton(
+        onClick = onClick,
+        modifier = Modifier.semantics { contentDescription = if (recording) "Stop recording" else "Record the meeting" },
+    ) {
+        Box(Modifier.size(24.dp).border(2.dp, Color.White, CircleShape), contentAlignment = Alignment.Center) {
+            Box(Modifier.size(if (recording) 9.dp else 12.dp).clip(if (recording) RoundedCornerShape(2.dp) else CircleShape).background(RecRed))
+        }
+    }
+}
+
+/**
+ * A finished meeting recording (owner 2026-12-15: "add option to record and save option too"):
+ * Save to phone (Movies › Denvion), Share, or Delete. It shows over everything while one waits,
+ * in the meeting or after it. "Later" keeps it in the app; the box comes back when the app next
+ * starts, so a recording is never lost unseen.
+ */
+@Composable
+internal fun MeetRecordingPrompt() {
+    val ctx = LocalContext.current
+    val waiting by MeetRecordings.waiting.collectAsState()
+    LaunchedEffect(Unit) { withContext(Dispatchers.IO) { MeetRecordings.scan(ctx.applicationContext) } }
+    var later by remember { mutableStateOf(emptySet<String>()) }
+    var deleting by remember { mutableStateOf<java.io.File?>(null) }
+    var saving by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val f = waiting.firstOrNull { it.path !in later } ?: return
+    val about by produceState<String?>(null, f) { value = withContext(Dispatchers.IO) { MeetRecordings.describe(f) } }
+    fun toast(t: String) = android.widget.Toast.makeText(ctx, t, android.widget.Toast.LENGTH_SHORT).show()
+    fun save() {
+        saving = true
+        scope.launch {
+            val why = withContext(Dispatchers.IO) {
+                saveShown(ctx, f, ShowMeta("", ShowKind.VIDEO, "video/mp4", f.name, f.length(), true, emptyList()))
+                    .also { if (it == null) MeetRecordings.forget(ctx.applicationContext, f) }
+            }
+            saving = false
+            toast(why ?: "Saved to Movies › Denvion")
+        }
+    }
+    // before Android 10 saving into the phone's folders needs the storage permission
+    val askStorage = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        if (ok) save() else toast("Saving needs permission to use the phone's storage")
+    }
+    AlertDialog(
+        onDismissRequest = {}, // a choice, or Later
+        title = { Text("Meeting recording") },
+        text = {
+            Column {
+                Text(f.nameWithoutExtension, color = LiveInk, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                about?.let { Text(it, color = LiveSub, fontSize = 13.sp, modifier = Modifier.padding(top = 2.dp)) }
+                Spacer(Modifier.height(10.dp))
+                if (saving) Row(Modifier.padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(12.dp))
+                    Text("Saving to your phone…", color = LiveInk, fontSize = 15.sp)
+                } else {
+                    HostAction("Save to phone", Icons.Filled.Download, LiveInk) {
+                        val need = android.os.Build.VERSION.SDK_INT < 29 &&
+                            ContextCompat.checkSelfPermission(ctx, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+                        if (need) askStorage.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE) else save()
+                    }
+                    HostAction("Share", Icons.Filled.Share, LiveInk) { shareMeetFile(ctx, f.path, "video/mp4") }
+                    HostAction("Delete", Icons.Filled.Delete, LiveRed) { deleting = f }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = { if (!saving) TextButton(onClick = { later = later + f.path }) { Text("Later") } },
+    )
+    deleting?.let { d ->
+        AlertDialog(
+            onDismissRequest = { deleting = null },
+            title = { Text("Delete this recording?") },
+            text = { Text("It's only on this phone, so it can't be brought back.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    deleting = null
+                    scope.launch { withContext(Dispatchers.IO) { MeetRecordings.forget(ctx.applicationContext, d) } }
+                }) { Text("Delete", color = LiveRed, fontWeight = FontWeight.SemiBold) }
+            },
+            dismissButton = { TextButton(onClick = { deleting = null }) { Text("Cancel") } },
         )
     }
 }

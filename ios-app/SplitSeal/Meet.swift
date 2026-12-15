@@ -508,6 +508,16 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
     /// The host's document as this phone shows it (MeetDeck.swift), and the lines being drawn on it.
     @Published private(set) var deckView: MeetDeckView?
     @Published private(set) var deckFast: [BoardItem] = []
+    /// I record this meeting (the host, MeetRecord.swift): since when, or nil.
+    @Published private(set) var recording: Date?
+    /// Someone else (the host) records it: their name, or nil.
+    @Published private(set) var recordedBy: String?
+    /// The recording, and what tells it who and what to show (main thread only).
+    private var recorder: MeetRecorder?
+    private var recTimer: Timer?
+    /// WebRTC's sound hooks for a recording: held here (WebRTC holds them weakly).
+    private let micTap = MeetSoundTap(mic: true)
+    private let playTap = MeetSoundTap(mic: false)
 
     private let q = DispatchQueue(label: "meet", qos: .userInitiated)
     private let lock = NSLock()
@@ -532,8 +542,14 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
     private var receivers: [String: (who: String, track: String, share: Bool)] = [:]
     /// mid -> the node's name for the track there ("share-2cd9aa3d26"), from its latest offer.
     private var trackNames: [String: String] = [:]
+    /// I'm recording (read from `q` too).
+    private var recActive = false
 
     // on `q` only
+    /// Who was in the roster last time (someone new while I record is told too).
+    private var rosterIds: Set<String> = []
+    /// Who `recordedBy` is (their id), to forget it when they're gone.
+    private var recorderId: String?
     private var attempts = 0
     private var chatN = 0
     /// Each chat line's number (lines come from the meeting's queue and from file tasks).
@@ -637,8 +653,14 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
 
     private func setUpMedia(micOk: Bool, camOk: Bool) {
         MeetRtc.initialize()
-        let f = RTCPeerConnectionFactory(encoderFactory: RTCDefaultVideoEncoderFactory(),
-                                         decoderFactory: RTCDefaultVideoDecoderFactory())
+        // The platform's audio device, as the plain factory makes it, with WebRTC's own audio
+        // processing; its two custom hooks give a recording the meeting's sound (MeetRecord.swift).
+        let apm = RTCDefaultAudioProcessingModule(config: nil, capturePostProcessingDelegate: micTap,
+                                                  renderPreProcessingDelegate: playTap)
+        let f = RTCPeerConnectionFactory(audioDeviceModuleType: .platformDefault, bypassVoiceProcessing: false,
+                                         encoderFactory: RTCDefaultVideoEncoderFactory(),
+                                         decoderFactory: RTCDefaultVideoDecoderFactory(),
+                                         audioProcessingModule: apm)
         factory = f
         let kp = RTCFrameCryptorKeyProvider(
             ratchetSalt: FRAME_SALT, ratchetWindowSize: 0, sharedKeyMode: true, uncryptedMagicBytes: FRAME_MAGIC,
@@ -655,6 +677,7 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
         } else {
             micOn = false
         }
+        micTap.setOpen(micOn)
         // The Simulator's test picture needs no camera permission (it has no camera to permit).
         if camOk || MeetRtc.onSimulator { startCamera(f) }
         if videoTrack == nil { camOn = false }
@@ -985,7 +1008,11 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
     }
 
     fileprivate func onChannelOpen(_ g: Int) {
-        onWorker { [self] in if g == generation { sendState() } }
+        onWorker { [self] in
+            guard g == generation else { return }
+            sendState()
+            if lock.withLock({ recActive }) { sayRecording(true) } // back after a reconnect: still recording
+        }
     }
 
     fileprivate func onChannelMessage(_ g: Int, _ data: Data) {
@@ -1123,6 +1150,15 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
                 self.people = list
                 if case .ended = self.status {} else { self.status = .inMeeting }
             }
+            // someone new while I record: they're told too
+            let ids = Set(list.map(\.id))
+            if lock.withLock({ recActive }) && !ids.subtracting(rosterIds).isEmpty { sayRecording(true) }
+            rosterIds = ids
+            // whoever was recording has gone
+            if let r = recorderId, !ids.contains(r) {
+                recorderId = nil
+                ui { self.recordedBy = nil }
+            }
         case "speaker":
             let id = v["id"] as? String ?? ""
             ui { self.speaker = id.count == 64 ? id : nil }
@@ -1133,6 +1169,23 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
             }
         case "chat":
             guard !from.isEmpty, let o = openDict(v["c"] as? String ?? "") else { return }
+            // The host recording the meeting (MeetRecord.swift): ["rec": 1] / ["rec": 0], under the
+            // meeting key like the mute below; it counts only from the host. Older apps drop it.
+            if let rec = o["rec"] as? Int {
+                let host = lock.withLock { hostIdent }
+                if !host.isEmpty && from == host && from != myId {
+                    let on = rec == 1
+                    let who = nameOf(from)
+                    recorderId = on ? from : nil
+                    ui {
+                        let was = self.recordedBy
+                        self.recordedBy = on ? who : nil
+                        if on && was == nil { self.notice = "\(who) is recording this meeting" }
+                        if !on && was != nil { self.notice = "\(who) stopped recording" }
+                    }
+                }
+                return
+            }
             // The host muting one person. The node has no such command, so it travels as a chat
             // message under the meeting key; it counts only from the host, by the node's own word for
             // who sent it ("from", from their verified pass). Older apps see an empty message and drop it.
@@ -1218,6 +1271,7 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
             }
             t.isEnabled = on
             micOn = on
+            micTap.setOpen(on)
             ui { self.mic = on }
             sendState()
         }
@@ -1608,6 +1662,79 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
         }
     }
 
+    // ── recording (the host; MeetRecord.swift). From the main thread. ──
+
+    /// Host: record the meeting on this phone. Everyone in it is told while it records.
+    func startRecording() {
+        guard isHost, recorder == nil, !isOver else { return }
+        let r = MeetRecorder(out: MeetRecordings.newFile(title: title))
+        if let why = r.begin(onTrouble: { [weak self, weak r] trouble in
+            DispatchQueue.main.async {
+                guard let self, let r, self.recorder === r else { return }
+                self.stopRecordingNow(trouble)
+            }
+        }) {
+            notice = why
+            return
+        }
+        recorder = r
+        recording = r.startedAt
+        lock.withLock { recActive = true }
+        micTap.feed(r)
+        playTap.feed(r)
+        r.show(recScene())
+        recTimer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { [weak self] _ in
+            guard let self, let r = self.recorder else { return }
+            r.show(self.recScene())
+        }
+        onWorker { [self] in sayRecording(true) }
+        notice = "Recording. Everyone in the meeting can see that."
+    }
+
+    /// Host: stop recording; the finished file waits for Save / Share / Delete (MeetRecordings).
+    func stopRecording() { stopRecordingNow(nil) }
+
+    private func stopRecordingNow(_ why: String?) {
+        guard let r = recorder else { return }
+        recorder = nil
+        recording = nil
+        recTimer?.invalidate()
+        recTimer = nil
+        lock.withLock { recActive = false }
+        micTap.feed(nil)
+        playTap.feed(nil)
+        onWorker { [self] in sayRecording(false) }
+        r.stop { [weak self] file in
+            Task { @MainActor in MeetRecordings.shared.scan() }
+            if file == nil { self?.notice = why ?? "The recording couldn't be saved" } else if let why { self?.notice = why }
+        }
+    }
+
+    /// As the meeting's screen lays it out (MeetViews.swift MeetFullView): what is presented, then others, then me.
+    private func recScene() -> RecScene {
+        let all = people
+        let me = all.first { $0.me } ?? MeetPerson(id: myId, name: LiveMe.current.name, host: isHost, mic: mic, cam: cam, hand: hand, me: true)
+        let others = all.filter { !$0.me }
+        let presenter: MeetPerson? = presenting != nil ? me : others.first(where: { !$0.share.isEmpty })
+        let stageTrack: RTCVideoTrack? = presenting != nil ? localShare : presenter.flatMap { shares[$0.id] }
+        let myName = LiveMe.current.name.isEmpty ? me.name : LiveMe.current.name
+        func tile(_ p: MeetPerson) -> RecTile {
+            p.me ? RecTile(key: p.id, name: myName, track: cam ? localVideo : nil, hand: hand)
+                : RecTile(key: p.id, name: p.name, track: p.cam ? videos[p.id] : nil, hand: p.hand)
+        }
+        return RecScene(
+            tiles: (others + [me]).map(tile),
+            stage: presenter.map { RecTile(key: "stage", name: "\($0.me ? myName : $0.name) is presenting", track: stageTrack, hand: false) },
+            pip: presenter == nil && others.count == 1
+        )
+    }
+
+    /// Tell everyone the meeting is (no longer) being recorded: a control under the meeting key, as `mute` (on `q`).
+    private func sayRecording(_ on: Bool) {
+        guard let c = sealDict(["rec": on ? 1 : 0]) else { return }
+        send(["t": "chat", "c": c])
+    }
+
     /// Leave; the host can end the meeting for everyone instead.
     func leave(endForAll: Bool = false) {
         if endForAll && isHost {
@@ -1632,6 +1759,8 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
         guard first else { return }
         print("Meet: meeting \(room.prefix(10)) over for me: \(reason ?? "left")")
         ui { self.status = .ended(reason) }
+        // a recording ends with the meeting; the file then waits for Save / Share / Delete
+        ui { self.stopRecordingNow(nil) }
         // The screen lets go of the video first; then everything is closed.
         later(500) { [self] in teardown() }
         if reason == nil { Task { @MainActor in MeetHost.shared.close(self) } }

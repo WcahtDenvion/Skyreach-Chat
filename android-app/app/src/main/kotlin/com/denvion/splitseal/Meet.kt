@@ -489,6 +489,13 @@ internal class MeetSession(
     /** The host's document as this phone shows it (MeetDeck.kt), and the lines being drawn on it. */
     val deckView = MutableStateFlow<MeetDeckView?>(null)
     val deckFast = MutableStateFlow<List<BoardItem>>(emptyList())
+    /** I record this meeting (the host, MeetRecord.kt): since when (elapsedRealtime), or null. */
+    val recording = MutableStateFlow<Long?>(null)
+    /** Someone else (the host) records it: their name, or null. */
+    val recordedBy = MutableStateFlow<String?>(null)
+    @Volatile private var recorder: MeetRecorder? = null
+    /** Who [recordedBy] is (their id), to forget it when they're gone. */
+    private var recorderId: String? = null
     /** Friends invited to this meeting from this phone (they get the end notice when I end it). */
     private val invited: MutableSet<LiveFriend> = ConcurrentHashMap.newKeySet()
 
@@ -575,6 +582,9 @@ internal class MeetSession(
         val adm = JavaAudioDeviceModule.builder(app)
             .setUseHardwareAcousticEchoCanceler(true)
             .setUseHardwareNoiseSuppressor(true)
+            // the meeting's sound for a recording: my microphone (while it's on) and what the phone plays
+            .setSamplesReadyCallback { s -> recorder?.onMic(s, mic.value) }
+            .setPlaybackSamplesReadyCallback { s -> recorder?.onPlayed(s) }
             .createAudioDeviceModule()
         val f = PeerConnectionFactory.builder()
             .setAudioDeviceModule(adm)
@@ -975,7 +985,10 @@ internal class MeetSession(
     private inner class ChannelEvents(private val gen: Int, private val ch: DataChannel) : DataChannel.Observer {
         override fun onBufferedAmountChange(previous: Long) {}
         override fun onStateChange() {
-            if (gen == generation.get() && ch.state() == DataChannel.State.OPEN) onWorker { sendState() }
+            if (gen == generation.get() && ch.state() == DataChannel.State.OPEN) onWorker {
+                sendState()
+                if (recorder != null) sayRecording(true) // back after a reconnect: still recording
+            }
         }
         override fun onMessage(b: DataChannel.Buffer?) {
             if (b == null || gen != generation.get()) return
@@ -1035,8 +1048,16 @@ internal class MeetSession(
                         share = o.optString("share").takeIf { MeetShareKind.of(it) != null }.orEmpty(),
                     )
                 }
+                val before = people.value.map { it.id }.toSet()
                 people.value = list
                 if (status.value !is MeetStatus.Ended) status.value = MeetStatus.InMeeting
+                // someone new while I record: they're told too
+                if (recorder != null && list.any { it.id !in before }) sayRecording(true)
+                // whoever was recording has gone
+                if (recorderId != null && list.none { it.id == recorderId }) {
+                    recorderId = null
+                    recordedBy.value = null
+                }
             }
             "speaker" -> speaker.value = v.optString("id").takeIf { it.length == 64 }
             "react" -> {
@@ -1048,6 +1069,20 @@ internal class MeetSession(
             "chat" -> {
                 if (from.isEmpty()) return
                 val o = openJson(v.optString("c")) ?: return
+                // The host recording the meeting (MeetRecord.kt): {"rec": 1} / {"rec": 0}, under the
+                // meeting key like the mute below; it counts only from the host. Older apps drop it.
+                if (o.has("rec")) {
+                    val byHost = people.value.any { it.id == from && it.host }
+                    if (byHost && from != myId) {
+                        val on = o.optInt("rec") == 1
+                        val was = recordedBy.value
+                        recorderId = if (on) from else null
+                        recordedBy.value = if (on) nameOf(from) else null
+                        if (on && was == null) notice.value = "${nameOf(from)} is recording this meeting"
+                        if (!on && was != null) notice.value = "${nameOf(from)} stopped recording"
+                    }
+                    return
+                }
                 // The host muting one person. The node has no such command, so it travels as a
                 // chat message under the meeting key; it counts only from the host, by the node's
                 // own word for who sent it ("from", from their verified pass). Older apps see an
@@ -1568,6 +1603,73 @@ internal class MeetSession(
         }
     }
 
+    // ── recording (the host; MeetRecord.kt) ──
+
+    /** Host: record the meeting on this phone. Everyone in it is told while it records. */
+    fun startRecording() = onWorker {
+        if (!isHost || recorder != null || over.get()) return@onWorker
+        val r = MeetRecorder(app, MeetRecordings.newFile(app, title))
+        val why = r.begin { trouble -> onWorker { if (recorder === r) stopRecordingNow(trouble) } }
+        if (why != null) {
+            notice.value = why
+            return@onWorker
+        }
+        recorder = r
+        recording.value = r.startedAt
+        r.show(recScene())
+        sayRecording(true)
+        notice.value = "Recording. Everyone in the meeting can see that."
+        later(REC_SCENE_MS) { recTick(r) }
+    }
+
+    /** Host: stop recording; the finished file waits for Save / Share / Delete (MeetRecordings). */
+    fun stopRecording() = onWorker { stopRecordingNow(null) }
+
+    private fun stopRecordingNow(why: String?) {
+        val r = recorder ?: return
+        recorder = null
+        recording.value = null
+        sayRecording(false)
+        r.letGo()
+        r.stop { file ->
+            MeetRecordings.scan(app)
+            when {
+                file == null -> notice.value = why ?: "The recording couldn't be saved"
+                why != null -> notice.value = why
+            }
+        }
+    }
+
+    /** Who and what the recording shows, a few times a second (the meeting's thread). */
+    private fun recTick(r: MeetRecorder) {
+        if (recorder !== r) return
+        r.show(recScene())
+        later(REC_SCENE_MS) { recTick(r) }
+    }
+
+    /** As the meeting's screen lays it out (MeetScreens.kt MeetFull): what is presented, then others, then me. */
+    private fun recScene(): RecScene {
+        val all = people.value
+        val me = all.firstOrNull { it.me } ?: MeetPerson(myId, LiveMe.name, isHost, mic.value, cam.value, hand.value, me = true)
+        val others = all.filter { !it.me }
+        val presenter = if (presenting.value != null) me else others.firstOrNull { it.share.isNotEmpty() }
+        val stageTrack = if (presenting.value != null) localShare.value else presenter?.let { shares.value[it.id] }
+        val myName = LiveMe.name.ifBlank { me.name }
+        fun tile(p: MeetPerson) =
+            if (p.me) RecTile(p.id, myName, localVideo.value.takeIf { cam.value }, hand.value)
+            else RecTile(p.id, p.name, videos.value[p.id].takeIf { p.cam }, p.hand)
+        return RecScene(
+            tiles = (others + me).map(::tile),
+            stage = presenter?.let { RecTile("stage", "${if (it.me) myName else it.name} is presenting", stageTrack, false) },
+            pip = presenter == null && others.size == 1,
+        )
+    }
+
+    /** Tell everyone the meeting is (no longer) being recorded: a control under the meeting key, as [mute]. */
+    private fun sayRecording(on: Boolean) {
+        send(JSONObject().put("t", "chat").put("c", sealJson(JSONObject().put("rec", if (on) 1 else 0))))
+    }
+
     /** Leave; the host can end the meeting for everyone instead. */
     fun leave(endForAll: Boolean = false) {
         if (endForAll && isHost) {
@@ -1587,12 +1689,16 @@ internal class MeetSession(
         Log.i(TAG, "meeting ${room.take(10)} over for me: ${reason ?: "left"}")
         status.value = MeetStatus.Ended(reason)
         MeetService.stop(app)
+        // a recording ends with the meeting, before its videos close; the file then waits for Save / Share / Delete
+        onWorker { stopRecordingNow(null) }
         // The screen lets go of the video first; then everything is closed.
         later(500) { teardown() }
         if (reason == null) MeetHost.close(this)
     }
 
     private fun dropConnection() {
+        // off the videos before they're closed (the recording keeps going, and takes the new ones)
+        recorder?.letGo()
         videos.value = emptyMap()
         shares.value = emptyMap()
         receivers.clear()
@@ -1653,5 +1759,7 @@ internal class MeetSession(
         /** The long side of a shared screen. */
         const val SCREEN_SIDE = 1280
         const val MAX_ATTEMPTS = 8
+        /** How often a recording is told who and what to show. */
+        const val REC_SCENE_MS = 300L
     }
 }

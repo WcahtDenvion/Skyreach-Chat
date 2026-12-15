@@ -291,6 +291,7 @@ private struct MeetPill: View {
                 HStack(spacing: 8) {
                     Circle().fill(joinGreen).frame(width: 8, height: 8)
                     Text("Meeting · \(max(1, session.people.count))").font(.system(size: 14, weight: .semibold)).foregroundColor(.white)
+                    if session.recording != nil || session.recordedBy != nil { RecBadge(time: nil) }
                     if !session.mic {
                         Image(systemName: "mic.slash.fill").font(.system(size: 13)).foregroundColor(meetSub)
                     }
@@ -303,6 +304,129 @@ private struct MeetPill: View {
             .accessibilityLabel("Back to the meeting")
         }
         .padding(.top, 6).padding(.trailing, 12)
+    }
+}
+
+/// Red for "recording" on the dark meeting screen.
+private let recRed = Color(hex: 0xFF4D4F)
+
+/// "● REC", and how long when it's my recording.
+private struct RecBadge: View {
+    let time: String?
+    var body: some View {
+        HStack(spacing: 4) {
+            Circle().fill(recRed).frame(width: 7, height: 7)
+            Text(time.map { "REC \($0)" } ?? "REC").font(.system(size: 12, weight: .bold)).foregroundColor(recRed)
+                .monospacedDigit().lineLimit(1).fixedSize()
+        }
+    }
+}
+
+/// Record: a red dot in a white ring; while recording, a red square (stop).
+private struct RecordGlyph: View {
+    let recording: Bool
+    var body: some View {
+        ZStack {
+            Circle().stroke(Color.white, lineWidth: 2).frame(width: 22, height: 22)
+            if recording {
+                RoundedRectangle(cornerRadius: 2).fill(recRed).frame(width: 9, height: 9)
+            } else {
+                Circle().fill(recRed).frame(width: 11, height: 11)
+            }
+        }
+    }
+}
+
+/// A finished meeting recording (owner 2026-12-15: "add option to record and save option too"):
+/// Save to Photos, Share, or Delete. It shows over everything while one waits, in the meeting or
+/// after it. "Later" keeps it in the app; the card comes back when the app next starts, so a
+/// recording is never lost unseen.
+struct MeetRecordingPrompt: View {
+    @ObservedObject private var store = MeetRecordings.shared
+    @State private var later: Set<URL> = []
+    @State private var about: [URL: String] = [:]
+    @State private var saving = false
+    @State private var confirmDelete = false
+    @State private var toast: String?
+
+    var body: some View {
+        ZStack {
+            if let f = store.waiting.first(where: { !later.contains($0) }) {
+                Color.black.opacity(0.45).ignoresSafeArea()
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("Meeting recording").font(.system(size: 20, weight: .semibold)).foregroundColor(.dvInk)
+                    Text(f.deletingPathExtension().lastPathComponent).font(.system(size: 15, weight: .semibold)).foregroundColor(.dvInk)
+                        .padding(.top, 12)
+                    if let a = about[f] {
+                        Text(a).font(.system(size: 13)).foregroundColor(.secondary).padding(.top, 2)
+                    }
+                    Divider().padding(.vertical, 10)
+                    if saving {
+                        HStack(spacing: 12) {
+                            ProgressView()
+                            Text("Saving to Photos…").font(.system(size: 16)).foregroundColor(.dvInk)
+                        }
+                        .padding(.vertical, 12)
+                    } else {
+                        Button(action: { save(f) }) { row("Save to Photos", "square.and.arrow.down", .dvInk) }
+                        ShareLink(item: f) { row("Share", "square.and.arrow.up", .dvInk) }
+                        Button(action: { confirmDelete = true }) { row("Delete", "trash", .red) }
+                    }
+                    HStack {
+                        Spacer()
+                        Button("Later") { later.insert(f) }.font(.system(size: 16, weight: .semibold)).disabled(saving)
+                    }
+                    .padding(.top, 10)
+                }
+                .padding(22)
+                .background(Color(.systemBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 22))
+                .padding(.horizontal, 28)
+                .task(id: f) { about[f] = await MeetRecordings.describe(f) }
+                .alert("Delete this recording?", isPresented: $confirmDelete) {
+                    Button("Delete", role: .destructive) { store.forget(f) }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("It's only on this phone, so it can't be brought back.")
+                }
+            }
+            if let t = toast {
+                VStack {
+                    Spacer()
+                    Text(t).font(.system(size: 14, weight: .semibold)).foregroundColor(.white).multilineTextAlignment(.center)
+                        .padding(.horizontal, 16).padding(.vertical, 10)
+                        .background(Color.black.opacity(0.8)).clipShape(Capsule())
+                        .padding(.bottom, 110).padding(.horizontal, 24)
+                }
+                .allowsHitTesting(false)
+            }
+        }
+        .onAppear { store.scan() }
+    }
+
+    private func row(_ title: String, _ icon: String, _ color: Color) -> some View {
+        HStack(spacing: 14) {
+            Image(systemName: icon).font(.system(size: 18)).frame(width: 24)
+            Text(title).font(.system(size: 16))
+            Spacer()
+        }
+        .foregroundColor(color)
+        .padding(.vertical, 11)
+        .contentShape(Rectangle())
+    }
+
+    private func save(_ f: URL) {
+        saving = true
+        Task {
+            let why = await saveShownToPhotos(f, ShowMeta(id: "", kind: .video, mime: "video/mp4", name: f.lastPathComponent,
+                                                          size: 0, save: true, pieces: []))
+            saving = false
+            if why == nil { store.forget(f) }
+            let t = why ?? "Saved to Photos"
+            toast = t
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            if toast == t { toast = nil }
+        }
     }
 }
 
@@ -335,6 +459,7 @@ private struct MeetFullView: View {
     @State private var pickVideo = false
     @State private var picked: PhotosPickerItem?
     @State private var pickingDoc = false
+    @State private var confirmRecord = false
     private let tick = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
 
     var body: some View {
@@ -468,6 +593,12 @@ private struct MeetFullView: View {
             case .invite: MeetInviteSheet(session: session) { sheet = nil }
             }
         }
+        .alert("Record this meeting?", isPresented: $confirmRecord) {
+            Button("Start recording") { session.startRecording() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Everyone in the meeting sees that it's being recorded. The recording stays on this phone until you save it, share it or delete it.")
+        }
         .alert("Leave the meeting?", isPresented: $confirmLeave) {
             Button("End for everyone", role: .destructive) { session.leave(endForAll: true) }
             Button("Leave") { session.leave() }
@@ -514,6 +645,11 @@ private struct MeetFullView: View {
                 HStack(spacing: 4) {
                     Image(systemName: "lock.fill").font(.system(size: 10)).foregroundColor(meetSub)
                     Text(statusText).font(.system(size: 12)).foregroundColor(meetSub).monospacedDigit()
+                    // recorded: everyone sees it (the host also how long)
+                    if session.recording != nil || session.recordedBy != nil {
+                        RecBadge(time: session.recording.map { meetClock(max(0, Int(now.timeIntervalSince($0)))) })
+                            .padding(.leading, 4)
+                    }
                 }
             }
             Spacer()
@@ -524,6 +660,13 @@ private struct MeetFullView: View {
                         .padding(.horizontal, 12).padding(.vertical, 7).background(tileBg).clipShape(Capsule())
                 }
                 .buttonStyle(.plain)
+            }
+            // the host records the meeting (owner 2026-12-15); while it records, the same place stops it
+            if session.isHost {
+                Button(action: { if session.recording != nil { session.stopRecording() } else { confirmRecord = true } }) {
+                    RecordGlyph(recording: session.recording != nil).frame(width: 44, height: 44)
+                }
+                .accessibilityLabel(session.recording != nil ? "Stop recording" : "Record the meeting")
             }
             if session.cam && session.localVideo != nil {
                 Button(action: { session.flipCamera() }) {

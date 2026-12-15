@@ -2147,6 +2147,8 @@ private fun App(proto: String) {
         meeting?.let { m ->
             MeetScreen(m, full = meetFull, onMinimize = { meetFull = false }, onExpand = { meetFull = true })
         }
+        // a finished meeting recording: Save to phone / Share / Delete (in the meeting or after it)
+        MeetRecordingPrompt()
         // "Maya invited you to a meeting": while I'm not in one or streaming
         val ringing = remember(meetInvites, ringTick, meeting, host) {
             if (meeting == null && host == null) MeetInvites.ringing(meetInvites).firstOrNull() else null
