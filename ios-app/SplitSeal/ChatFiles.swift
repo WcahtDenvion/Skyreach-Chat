@@ -22,13 +22,16 @@ struct ChatFile: Identifiable {
     /// "You", the other person, or the group member who sent it.
     let by: String
     let asFile: Bool
+    /// A meeting recording (RoomFiles.swift): marked REC in the grid.
+    var rec: Bool = false
     var isVideo: Bool { mime.hasPrefix("video") }
     /// In the grid (a photo or video) rather than in the list of files.
     var isMedia: Bool { !asFile && (mime.hasPrefix("image") || isVideo) }
 }
 
-/// The attachments of one stored conversation (`Store.thread`), newest first.
-func chatFiles(_ thread: [[String: Any]], otherName: String) -> [ChatFile] {
+/// The attachments of one stored conversation (`Store.thread`), with `fromMeetings` (what the
+/// group's meetings left, RoomFiles.swift), newest first.
+func chatFiles(_ thread: [[String: Any]], otherName: String, fromMeetings: [ChatFile] = []) -> [ChatFile] {
     var out: [ChatFile] = []
     for o in thread {
         guard let path = o["media"] as? String, !path.isEmpty, (o["sys"] as? Bool) != true,
@@ -51,6 +54,7 @@ func chatFiles(_ thread: [[String: Any]], otherName: String) -> [ChatFile] {
             asFile: (o["file"] as? Bool) == true
         ))
     }
+    out += fromMeetings
     return out.sorted { $0.ts > $1.ts }
 }
 
@@ -85,10 +89,17 @@ private func folderByMonth(_ files: [ChatFile]) -> [(String, [ChatFile])] {
 /// A photo (or a video's first frame) scaled so its longer side is about `max` points.
 private func folderPicture(_ f: ChatFile, max: CGFloat) -> UIImage? {
     if f.isVideo {
-        let gen = AVAssetImageGenerator(asset: AVURLAsset(url: f.url))
+        let asset = AVURLAsset(url: f.url)
+        let gen = AVAssetImageGenerator(asset: asset)
         gen.appliesPreferredTrackTransform = true
         gen.maximumSize = CGSize(width: max, height: max)
-        guard let cg = try? gen.copyCGImage(at: .zero, actualTime: nil) else { return nil }
+        // a meeting recording can open on an empty frame (before the first pictures come): its middle
+        var at = CMTime.zero
+        if f.rec {
+            let d = asset.duration
+            if d.isNumeric && d.seconds > 0 { at = CMTime(seconds: d.seconds / 2, preferredTimescale: 600) }
+        }
+        guard let cg = (try? gen.copyCGImage(at: at, actualTime: nil)) ?? (try? gen.copyCGImage(at: .zero, actualTime: nil)) else { return nil }
         return UIImage(cgImage: cg)
     }
     guard let img = UIImage(contentsOfFile: f.url.path) else { return nil }
@@ -174,7 +185,7 @@ struct ChatFilesView: View {
         Group {
             if media.isEmpty {
                 FolderEmpty(icon: "photo.on.rectangle", title: "No photos or videos yet",
-                            sub: "Photos and videos sent in this chat show up here.")
+                            sub: "Photos, videos and meeting recordings from this chat show up here.")
             } else {
                 ScrollView {
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 2), count: 4), spacing: 2) {
@@ -209,7 +220,7 @@ struct ChatFilesView: View {
     private var fileList: some View {
         Group {
             if docs.isEmpty {
-                FolderEmpty(icon: "folder", title: "No files yet", sub: "Documents sent in this chat show up here.")
+                FolderEmpty(icon: "folder", title: "No files yet", sub: "Documents sent in this chat or its meetings show up here.")
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
@@ -266,6 +277,19 @@ private struct ChatFolderThumb: View {
                     Image(systemName: "play.fill").font(.system(size: 11)).foregroundColor(.white)
                         .frame(width: 26, height: 26).background(Color.black.opacity(0.6)).clipShape(Circle())
                         .padding(6)
+                }
+            }
+            .overlay(alignment: .topLeading) {
+                if file.rec {
+                    // a meeting recording: a small red REC (whole word, never clipped)
+                    HStack(spacing: 3) {
+                        Circle().fill(Color(hex: 0xFF4D4F)).frame(width: 6, height: 6)
+                        Text("REC").font(.system(size: 10, weight: .bold)).foregroundColor(.white)
+                            .lineLimit(1).fixedSize()
+                    }
+                    .padding(.horizontal, 5).padding(.vertical, 2)
+                    .background(Color.black.opacity(0.8)).clipShape(RoundedRectangle(cornerRadius: 6))
+                    .padding(5)
                 }
             }
             .contentShape(Rectangle())

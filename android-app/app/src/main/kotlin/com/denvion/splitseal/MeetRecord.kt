@@ -90,9 +90,23 @@ internal object MeetRecordings {
         waiting.value = d.listFiles()?.filter { it.name.endsWith(".mp4") && it.length() > 0 }?.sortedBy { it.lastModified() }.orEmpty()
     }
 
-    /** Saved to the phone, or deleted: the app's own copy goes. */
+    /** Deleted: the app's own copy goes, and out of the group's folder. */
     fun forget(ctx: Context, f: File) {
         f.delete()
+        RoomFiles.dropped(ctx, f.path)
+        scan(ctx)
+    }
+
+    /**
+     * Saved to the phone. A recording from a group's meeting stays in the group's folder
+     * (RoomFiles.kt): it moves out of the waiting ones into kept/ (the box doesn't come back).
+     * Any other has nowhere to show in the app, so the app's copy goes.
+     */
+    fun saved(ctx: Context, f: File) {
+        if (!RoomFiles.has(ctx, f.path)) return forget(ctx, f)
+        val kept = File(dir(ctx), "kept").apply { mkdirs() }
+        val to = File(kept, f.name)
+        if (f.renameTo(to)) RoomFiles.moved(ctx, f.path, to.path) else f.delete()
         scan(ctx)
     }
 

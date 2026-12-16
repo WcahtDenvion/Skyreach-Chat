@@ -786,12 +786,14 @@ internal fun MeetRecordingPrompt() {
     fun save() {
         saving = true
         scope.launch {
+            var inGroup = false
             val why = withContext(Dispatchers.IO) {
+                inGroup = RoomFiles.has(ctx, f.path)
                 saveShown(ctx, f, ShowMeta("", ShowKind.VIDEO, "video/mp4", f.name, f.length(), true, emptyList()))
-                    .also { if (it == null) MeetRecordings.forget(ctx.applicationContext, f) }
+                    .also { if (it == null) MeetRecordings.saved(ctx.applicationContext, f) }
             }
             saving = false
-            toast(why ?: "Saved to Movies › Denvion")
+            toast(why ?: if (inGroup) "Saved to Movies › Denvion, and kept in the group's folder" else "Saved to Movies › Denvion")
         }
     }
     // before Android 10 saving into the phone's folders needs the storage permission

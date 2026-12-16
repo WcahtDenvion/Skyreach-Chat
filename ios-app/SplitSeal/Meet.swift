@@ -1209,7 +1209,7 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
                     self.chat = Array((self.chat + [m]).suffix(200))
                     self.unread += 1
                 }
-                fetchFile(n, from, f)
+                fetchFile(n, from, f, caption: cap, by: m.name)
                 return
             }
             let words = String((o["x"] as? String ?? "").prefix(MEET_CHAT_MAX))
@@ -1353,6 +1353,20 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
     /// The key the meeting's files are sealed under (made from the meeting key).
     private var fileKeyHex: String { meetFileKey(key) }
 
+    /// The group's folder this meeting's files and recordings go in (RoomFiles.swift), or "".
+    private var roomKey: String { RoomFiles.keyOf(group) }
+
+    /// A file sent or received in this meeting, into the group's folder (any thread).
+    private func keepForRoom(_ id: String, _ url: URL, _ f: MeetFile, caption: String, by: String) {
+        let roomKey = self.roomKey
+        guard !roomKey.isEmpty else { return }
+        let media = f.isImage || f.isVideo
+        RoomFiles.add(roomKey, ChatFile(
+            id: "meet-\(room)-\(id)", url: url, mime: f.mime, name: media && !caption.isEmpty ? caption : f.name,
+            size: f.size, ts: Date().timeIntervalSince1970, by: by, asFile: !media
+        ), keepCopy: true)
+    }
+
     private func updateChat(_ n: Int, _ change: @escaping (inout MeetChat) -> Void) {
         ui {
             if let i = self.chat.firstIndex(where: { $0.n == n }) { change(&self.chat[i]) }
@@ -1404,12 +1418,13 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
                     $0.failed = !ok
                 }
                 if !ok { ui { self.notice = "\(meta.label()) didn't go: not connected" } }
+                else { keepForRoom("out-\(n)", out.file, meta, caption: cap, by: "You") }
             }
         }
     }
 
     /// Fetch and open someone's file, showing how far it is.
-    private func fetchFile(_ n: Int, _ from: String, _ f: MeetFile) {
+    private func fetchFile(_ n: Int, _ from: String, _ f: MeetFile, caption: String, by: String) {
         let room = self.room
         let fileKey = fileKeyHex
         Task.detached { [self] in
@@ -1425,6 +1440,7 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
                     $0.failed = true
                 }
             }
+            if ok { keepForRoom("in-\(n)", out, f, caption: caption, by: by) }
             if !ok { print("Meet: a file didn't come (\(f.pieces.count) pieces)") }
         }
     }
@@ -1667,7 +1683,9 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
     /// Host: record the meeting on this phone. Everyone in it is told while it records.
     func startRecording() {
         guard isHost, recorder == nil, !isOver else { return }
-        let r = MeetRecorder(out: MeetRecordings.newFile(title: title))
+        // a group's meeting is named after the group ("board room 2026-12-16 22.18.22")
+        let name = group.isEmpty ? title : (GroupStore.get(group)?.name ?? title)
+        let r = MeetRecorder(out: MeetRecordings.newFile(title: name))
         if let why = r.begin(onTrouble: { [weak self, weak r] trouble in
             DispatchQueue.main.async {
                 guard let self, let r, self.recorder === r else { return }
@@ -1704,7 +1722,17 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
         micTap.feed(nil)
         playTap.feed(nil)
         onWorker { [self] in sayRecording(false) }
+        let roomKey = self.roomKey
         r.stop { [weak self] file in
+            // into the group's folder at once (still there after Save to Photos; gone if deleted)
+            if let file, !roomKey.isEmpty {
+                let size = ((try? FileManager.default.attributesOfItem(atPath: file.path))?[.size] as? NSNumber)?.int64Value ?? 0
+                RoomFiles.add(roomKey, ChatFile(
+                    id: "rec-\(file.lastPathComponent)", url: file, mime: "video/mp4",
+                    name: file.deletingPathExtension().lastPathComponent, size: size,
+                    ts: Date().timeIntervalSince1970, by: "You", asFile: false, rec: true
+                ))
+            }
             Task { @MainActor in MeetRecordings.shared.scan() }
             if file == nil { self?.notice = why ?? "The recording couldn't be saved" } else if let why { self?.notice = why }
         }

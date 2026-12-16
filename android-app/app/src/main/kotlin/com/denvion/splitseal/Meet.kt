@@ -1106,7 +1106,7 @@ internal class MeetSession(
                             .takeLast(200)
                     }
                     unread.update { it + 1 }
-                    fetchFile(n, from, f)
+                    fetchFile(n, from, f, cap)
                     return
                 }
                 val words = o.optString("x").take(MEET_CHAT_MAX).takeIf { it.isNotBlank() } ?: return
@@ -1221,6 +1221,22 @@ internal class MeetSession(
     /** The key the meeting's files are sealed under (made from the meeting key). */
     private val fileKey: String by lazy { meetFileKey(key) }
 
+    /** The group's folder this meeting's files and recordings go in (RoomFiles.kt), or "". */
+    private val roomKey: String = RoomFiles.keyOf(group)
+
+    /** A file sent or received in this meeting, into the group's folder. */
+    private fun keepForRoom(id: String, path: String, f: MeetFile, caption: String, by: String) {
+        if (roomKey.isEmpty()) return
+        val media = f.isImage || f.isVideo
+        RoomFiles.add(
+            app, roomKey,
+            ChatFile(
+                id = "meet-$room-$id", path = path, mime = f.mime, name = if (media) caption.ifBlank { f.name } else f.name,
+                size = f.size, ts = System.currentTimeMillis(), by = by, asFile = !media,
+            ),
+        )
+    }
+
     // ── what the host presents, on everyone's phone too (MeetDeck.kt) ──
 
     /** The host: the document goes up, then where it is. */
@@ -1284,16 +1300,18 @@ internal class MeetSession(
                 val ok = c.length <= MEET_CHAT_WIRE_MAX && send(JSONObject().put("t", "chat").put("c", c))
                 updateChat(n) { it.copy(file = meta, progress = 1f, failed = !ok) }
                 if (!ok) notice.value = "${meta.label()} didn't go: not connected"
+                else keepForRoom("out-$n", out.file.path, meta, cap, "You")
             }
         }, "meet-file-out").start()
     }
 
     /** Fetch and open someone's file, showing how far it is. */
-    private fun fetchFile(n: Long, from: String, f: MeetFile) {
+    private fun fetchFile(n: Long, from: String, f: MeetFile, caption: String) {
         Thread({
             val out = java.io.File(meetFileDir(app, room), "in-$n-${f.name}")
             val ok = fetchMeetFile(f, room, from, fileKey, out) { p -> updateChat(n) { it.copy(progress = p * 0.99f) } }
             updateChat(n) { if (ok) it.copy(path = out.path, progress = 1f) else it.copy(failed = true) }
+            if (ok) keepForRoom("in-$n", out.path, f, caption, nameOf(from))
             if (!ok) Log.w(TAG, "a meeting file didn't come (${f.pieces.size} pieces)")
         }, "meet-file-in").start()
     }
@@ -1608,7 +1626,9 @@ internal class MeetSession(
     /** Host: record the meeting on this phone. Everyone in it is told while it records. */
     fun startRecording() = onWorker {
         if (!isHost || recorder != null || over.get()) return@onWorker
-        val r = MeetRecorder(app, MeetRecordings.newFile(app, title))
+        // a group's meeting is named after the group ("board room 2026-12-16 22.18.22")
+        val name = group.takeIf { it.isNotEmpty() }?.let { runCatching { GroupStore(app).get(it)?.name }.getOrNull() } ?: title
+        val r = MeetRecorder(app, MeetRecordings.newFile(app, name))
         val why = r.begin { trouble -> onWorker { if (recorder === r) stopRecordingNow(trouble) } }
         if (why != null) {
             notice.value = why
@@ -1632,6 +1652,16 @@ internal class MeetSession(
         sayRecording(false)
         r.letGo()
         r.stop { file ->
+            // into the group's folder at once (still there after Save to phone; gone if deleted)
+            if (file != null && roomKey.isNotEmpty()) {
+                RoomFiles.add(
+                    app, roomKey,
+                    ChatFile(
+                        id = "rec-${file.name}", path = file.path, mime = "video/mp4", name = file.nameWithoutExtension,
+                        size = file.length(), ts = System.currentTimeMillis(), by = "You", asFile = false, rec = true,
+                    ),
+                )
+            }
             MeetRecordings.scan(app)
             when {
                 file == null -> notice.value = why ?: "The recording couldn't be saved"

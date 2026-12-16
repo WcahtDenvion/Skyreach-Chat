@@ -421,8 +421,9 @@ struct MeetRecordingPrompt: View {
             let why = await saveShownToPhotos(f, ShowMeta(id: "", kind: .video, mime: "video/mp4", name: f.lastPathComponent,
                                                           size: 0, save: true, pieces: []))
             saving = false
-            if why == nil { store.forget(f) }
-            let t = why ?? "Saved to Photos"
+            let inGroup = RoomFiles.has(f.path)
+            if why == nil { store.saved(f) }
+            let t = why ?? (inGroup ? "Saved to Photos, and kept in the group's folder" : "Saved to Photos")
             toast = t
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             if toast == t { toast = nil }

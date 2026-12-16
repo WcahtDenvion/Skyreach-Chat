@@ -2764,6 +2764,8 @@ struct ConversationView: View {
     var keyFor: (GroupMember) -> String = { $0.devicePub }
     var onGroupInfo: () -> Void = {}
     @ObservedObject private var lives = LiveInvites.shared
+    /// What the group's meetings left for its folder (RoomFiles.swift): an open folder reads it again.
+    @ObservedObject private var roomFiles = RoomFiles.shared
     /// A group chat: `chat.identityPub` is its transcript key "g:<id>".
     @State private var group: ChatGroup? = nil
     @State private var messages: [Msg] = []
@@ -3350,7 +3352,8 @@ struct ConversationView: View {
             // The chat's folder (ChatFiles.swift), in the same place.
             if showFiles {
                 ChatFilesView(chatName: group?.name ?? chat.name,
-                              files: chatFiles(Store.thread(chat.identityPub), otherName: chat.name),
+                              files: chatFiles(Store.thread(chat.identityPub), otherName: chat.name,
+                                               fromMeetings: isGroup ? RoomFiles.list(chat.identityPub) : []),
                               onBack: { withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) { showFiles = false } })
                     .transition(.move(edge: .bottom))
             }

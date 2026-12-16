@@ -81,9 +81,26 @@ final class MeetRecordings: ObservableObject {
             .sorted { date($0) < date($1) }
     }
 
-    /// Saved to Photos, or deleted: the app's own copy goes.
+    /// Deleted: the app's own copy goes, and out of the group's folder.
     func forget(_ u: URL) {
         try? FileManager.default.removeItem(at: u)
+        RoomFiles.dropped(u.path)
+        scan()
+    }
+
+    /// Saved to Photos. A recording from a group's meeting stays in the group's folder
+    /// (RoomFiles.swift): it moves out of the waiting ones into kept/ (the box doesn't come back).
+    /// Any other has nowhere to show in the app, so the app's copy goes.
+    func saved(_ u: URL) {
+        guard RoomFiles.has(u.path) else { return forget(u) }
+        let kept = Self.dir().appendingPathComponent("kept", isDirectory: true)
+        try? FileManager.default.createDirectory(at: kept, withIntermediateDirectories: true)
+        let to = kept.appendingPathComponent(u.lastPathComponent)
+        if (try? FileManager.default.moveItem(at: u, to: to)) != nil {
+            RoomFiles.moved(from: u.path, to: to.path)
+        } else {
+            try? FileManager.default.removeItem(at: u)
+        }
         scan()
     }
 

@@ -4072,8 +4072,12 @@ private fun ConversationScreen(
             onCloseAttach = { showAttach = false; showFiles = false },
             filesOpen = showFiles,
             filesPanel = {
-                // Read again whenever a message comes or goes, so something arriving shows up too.
-                val files = remember(messages.size) { chatFiles(store.thread(chat.identityPub), chat.name) }
+                // Read again whenever a message comes or goes, so something arriving shows up too,
+                // and when a group's meeting leaves something (a recording, a file: RoomFiles.kt).
+                val roomRev by RoomFiles.rev.collectAsState()
+                val files = remember(messages.size, roomRev) {
+                    chatFiles(store.thread(chat.identityPub), chat.name, RoomFiles.list(ctx, chat.identityPub.takeIf { isGroup }.orEmpty()))
+                }
                 ChatFilesPanel(
                     files,
                     onClose = { showFiles = false },

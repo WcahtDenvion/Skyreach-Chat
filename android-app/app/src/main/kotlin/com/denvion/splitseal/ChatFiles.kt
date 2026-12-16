@@ -67,14 +67,19 @@ internal data class ChatFile(
     /** "You", the other person, or the group member who sent it. */
     val by: String,
     val asFile: Boolean,
+    /** A meeting recording (RoomFiles.kt): marked REC in the grid. */
+    val rec: Boolean = false,
 ) {
     val isVideo: Boolean get() = mime.startsWith("video")
     /** In the grid (a photo or video) rather than in the list of files. */
     val isMedia: Boolean get() = !asFile && (mime.startsWith("image") || isVideo)
 }
 
-/** The attachments of one stored conversation (`Store.thread`), newest first. */
-internal fun chatFiles(thread: JSONArray, otherName: String): List<ChatFile> {
+/**
+ * The attachments of one stored conversation (`Store.thread`), with [fromMeetings] (what the
+ * group's meetings left, RoomFiles.kt), newest first.
+ */
+internal fun chatFiles(thread: JSONArray, otherName: String, fromMeetings: List<ChatFile> = emptyList()): List<ChatFile> {
     val out = ArrayList<ChatFile>()
     for (i in 0 until thread.length()) {
         val o = thread.optJSONObject(i) ?: continue
@@ -95,6 +100,7 @@ internal fun chatFiles(thread: JSONArray, otherName: String): List<ChatFile> {
             asFile = o.optBoolean("file") || isFileMime(mime),
         )
     }
+    out += fromMeetings
     return out.sortedByDescending { it.ts }
 }
 
@@ -161,7 +167,7 @@ internal fun ChatFilesPanel(
         }
         if (tab == 0) {
             if (media.isEmpty()) {
-                FolderEmpty(Icons.Filled.PhotoLibrary, "No photos or videos yet", "Photos and videos sent in this chat show up here.")
+                FolderEmpty(Icons.Filled.PhotoLibrary, "No photos or videos yet", "Photos, videos and meeting recordings from this chat show up here.")
             } else {
                 LazyVerticalGrid(
                     GridCells.Fixed(4),
@@ -183,7 +189,7 @@ internal fun ChatFilesPanel(
             }
         } else {
             if (docs.isEmpty()) {
-                FolderEmpty(Icons.Filled.FolderOpen, "No files yet", "Documents sent in this chat show up here.")
+                FolderEmpty(Icons.Filled.FolderOpen, "No files yet", "Documents sent in this chat or its meetings show up here.")
             } else {
                 LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 12.dp)) {
                     sections.forEachIndexed { i, (month, items) ->
@@ -244,13 +250,32 @@ private fun Thumb(f: ChatFile, modifier: Modifier) {
                 contentAlignment = Alignment.Center,
             ) { Icon(Icons.Filled.PlayArrow, "Video", tint = Color.White, modifier = Modifier.size(18.dp)) }
         }
+        if (f.rec) {
+            // a meeting recording: a small red REC, top left (whole word, never clipped)
+            Row(
+                Modifier.align(Alignment.TopStart).padding(5.dp).clip(RoundedCornerShape(6.dp))
+                    .background(Color(0xCC000000)).padding(horizontal = 5.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(Modifier.size(6.dp).clip(CircleShape).background(Color(0xFFFF4D4F)))
+                Spacer(Modifier.width(3.dp))
+                Text("REC", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+            }
+        }
     }
 }
 
 /** A photo (or a video's first frame) scaled so its longer side is about [max] pixels. */
 private fun picture(f: ChatFile, max: Int): ImageBitmap? {
     val bmp = if (f.isVideo) {
-        val frame = android.media.MediaMetadataRetriever().use { it.setDataSource(f.path); it.getFrameAtTime(0) } ?: return null
+        // a meeting recording can open on an empty frame (before the first pictures come): its middle
+        val frame = android.media.MediaMetadataRetriever().use {
+            it.setDataSource(f.path)
+            val mid = if (f.rec) {
+                (it.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L) * 500L
+            } else 0L
+            (if (mid > 0) it.getFrameAtTime(mid, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC) else null) ?: it.getFrameAtTime(0)
+        } ?: return null
         val scale = max.toFloat() / maxOf(frame.width, frame.height)
         if (scale < 1f) android.graphics.Bitmap.createScaledBitmap(frame, (frame.width * scale).toInt().coerceAtLeast(1), (frame.height * scale).toInt().coerceAtLeast(1), true)
         else frame
