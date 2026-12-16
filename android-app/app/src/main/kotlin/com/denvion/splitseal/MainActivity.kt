@@ -68,6 +68,9 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.material.icons.outlined.*
+import androidx.compose.material.icons.automirrored.outlined.Chat
+import androidx.compose.material.icons.automirrored.outlined.Forward
+import androidx.compose.material.icons.automirrored.outlined.Reply
 import androidx.compose.material3.*
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -260,6 +263,10 @@ private data class Msg(
     val burnAfter: Long = 0,
     /** A view-once message has been seen on this phone: it goes when the chat is left. */
     val viewed: Boolean = false,
+    /** What it answers, or that it was forwarded (Respond.kt); [text] is without that head. */
+    val quote: ReplyHead? = null,
+    /** Who sent it in a group chat (identity), for Reply privately; "" otherwise. */
+    val fromId: String = "",
 )
 
 /** Give up opening a seal after this many *permanent* failures (see `openFailures`). Generous
@@ -464,6 +471,10 @@ private class Store(ctx: Context) {
     /** A chat's pinned messages (Pins.kt), oldest first; ones whose time is up are left out. */
     fun pins(key: String): List<Pin> = pinsOf(p.getString("pins_$key", null)).filter { it.until > System.currentTimeMillis() / 1000 }
     fun savePins(key: String, pins: List<Pin>) { p.edit().putString("pins_$key", pinsJson(pins)).apply() }
+
+    /** A chat's reactions (Respond.kt), one per person per message. */
+    fun reactions(key: String): List<Reaction> = reactionsOf(p.getString("reactions_$key", null))
+    fun saveReactions(key: String, list: List<Reaction>) { p.edit().putString("reactions_$key", reactionsJson(list)).apply() }
 
     /** The one group pinned to the tab bar, between Chats and Settings (its id), or "". Only on this phone. */
     fun pinnedGroup(): String = p.getString("pinned_group", "") ?: ""
@@ -686,6 +697,12 @@ private fun applyPinOp(store: Store, key: String, op: PinOp, by: String, me: Str
     return line
 }
 
+/** A reaction in chat [key] by [by] (me included): onto the chat's reactions (Respond.kt). */
+private fun applyReactOp(store: Store, key: String, op: ReactOp, by: String, me: String) {
+    val targets = pinTargets(store.thread(key), key, me)
+    store.saveReactions(key, reactionsAfter(store.reactions(key), op, by, targets, System.currentTimeMillis()))
+}
+
 /** The name in a seal's sender card ("" if none). */
 private fun cardNameOf(bundle: JSONObject): String {
     val card = bundle.optString("sender_card")
@@ -701,7 +718,7 @@ private fun people(n: Int) = if (n == 1) "1 person" else "$n people"
 private fun previewOf(o: JSONObject, group: Boolean): String {
     if (o.optBoolean("sys")) return o.optString("text")
     val mime = o.optString("mime")
-    val text = o.optString("text")
+    val text = ReplyMark.body(o.optString("text"))
     val body = when {
         // Not shown in the list: it's meant to be seen in the chat, once.
         o.optLong("burn_after") != 0L && o.optBoolean("incoming") ->
@@ -1704,6 +1721,13 @@ private fun App(proto: String) {
                         listTick++
                         continue
                     }
+                    // a reaction (Respond.kt): onto the chat's reactions, not a message
+                    val reactOp = ReactMark.parse(r.text)
+                    if (reactOp != null) {
+                        if (store.addInbox(myTag, sealId, "", r.key)) applyReactOp(store, r.key, reactOp, sender, myIdentityPub)
+                        listTick++
+                        continue
+                    }
                     val text = r.text
                     if (store.addInbox(myTag, sealId, keptText(text, r.burnAfter, bundle.optLong("destroy_at")), r.key)) {
                         // Carry the destroy deadline, or a self-destructing text received while
@@ -1712,7 +1736,7 @@ private fun App(proto: String) {
                             r.key, sealId, text, true, destroyAt = bundle.optLong("destroy_at"),
                             from = r.from, fromName = r.fromName, sys = r.sys, burnAfter = r.burnAfter,
                         )
-                        notify(r, text)
+                        notify(r, ReplyMark.body(text))
                     }
                     listTick++
                 }
@@ -2007,7 +2031,7 @@ private fun App(proto: String) {
                         )
                     }
                 }
-                chat != null -> ConversationScreen(
+                chat != null -> key(chat.identityPub) { ConversationScreen(
                     chat,
                     myDeviceSeed = identity.optString("device_seed"),
                     myDevicePub = identity.optString("device_pub"),
@@ -2022,7 +2046,8 @@ private fun App(proto: String) {
                         else groupStore.get(chat.group)?.let { goLiveGroup(it) }
                     },
                     onWatchLive = startWatching,
-                ) { openChat = null }
+                    onOpenChat = { openChat = it },
+                ) { openChat = null } }
                 showNew -> NewContactScreen(
                     scanned = scanned,
                     onScan = { launchScan() },
@@ -2843,6 +2868,8 @@ private fun ConversationScreen(
     onGroupInfo: () -> Unit = {},
     onGoLive: () -> Unit = {},
     onWatchLive: (LiveInvite) -> Unit = {},
+    /** Open another chat (Reply privately, Message <name>, Forward: Respond.kt). */
+    onOpenChat: (Chat) -> Unit = {},
     onBack: () -> Unit,
 ) {
     SystemBars(Color.White, darkIcons = true)
@@ -2893,11 +2920,13 @@ private fun ConversationScreen(
                 for (i in 0 until t.length()) {
                     val o = t.getJSONObject(i)
                     val media = o.optString("media")
+                    // a reply's (or forward's) head comes off for showing (Respond.kt)
+                    val (head, body) = if (media.isBlank() && !o.optBoolean("sys")) ReplyMark.split(o.optString("text")) else null to o.optString("text")
                     add(
                         Msg(
                             // the transcript keeps epoch millis, so rebuild the clock from it —
                             // this used to restore as "" and every reopened message lost its time
-                            System.nanoTime() + i, o.optString("text"), o.optBoolean("incoming"),
+                            System.nanoTime() + i, body, o.optBoolean("incoming"),
                             clockLabel(o.optLong("ts")),
                             kind = when {
                                 media.isBlank() -> Kind.TEXT
@@ -2915,6 +2944,8 @@ private fun ConversationScreen(
                             from = if (o.has("from")) o.optString("from_name").ifBlank { "Someone" } else "",
                             sys = o.optBoolean("sys"),
                             burnAfter = o.optLong("burn_after"),
+                            quote = head,
+                            fromId = if (o.optBoolean("incoming")) o.optString("from") else "",
                         )
                     )
                 }
@@ -2941,6 +2972,14 @@ private fun ConversationScreen(
     var pins by remember(chat.identityPub) { mutableStateOf(if (real) store.pins(chat.identityPub) else emptyList()) }
     var menuFor by remember { mutableStateOf<Long?>(null) }
     var pinAsk by remember { mutableStateOf<Msg?>(null) }
+    // Answering a message (Respond.kt): this chat's reactions, the message being replied to, and
+    // the message whose full reaction list, reactors or forward picker is up.
+    var reactions by remember(chat.identityPub) { mutableStateOf(if (real) store.reactions(chat.identityPub) else emptyList()) }
+    var replyTo by remember { mutableStateOf<ReplyHead?>(null) }
+    var moreFor by remember { mutableStateOf<Msg?>(null) }
+    var reactorsFor by remember { mutableStateOf<Msg?>(null) }
+    var forwardFor by remember { mutableStateOf<Msg?>(null) }
+    var focusTick by remember { mutableIntStateOf(0) }
     var flash by remember { mutableStateOf("") }
     var pinShown by remember { mutableIntStateOf(0) }
     val clipboard = LocalClipboardManager.current
@@ -3215,6 +3254,13 @@ private fun ConversationScreen(
                         }
                         continue
                     }
+                    // a reaction (Respond.kt): onto the chat's reactions, not a message
+                    val reactOp = ReactMark.parse(r.text)
+                    if (reactOp != null) {
+                        if (store.addInbox(myTag, sealId, "", r.key)) applyReactOp(store, r.key, reactOp, sender, myIdentityPub)
+                        if (r.key == chat.identityPub) reactions = store.reactions(chat.identityPub)
+                        continue
+                    }
                     val text = r.text
                     InboxSync.stopTyping(sender) // their message is here: no longer "typing…"
                     // Carry the destroy deadline across, exactly as the media path above does.
@@ -3250,10 +3296,12 @@ private fun ConversationScreen(
                     messages.indexOfFirst { it.lockedSealId == sealId }.takeIf { it >= 0 }?.let { messages.removeAt(it) }
                     if (r.key == chat.identityPub && messages.none { it.sealId == sealId }) {
                         r.group?.let { group = it }
+                        val (head, body) = if (r.sys) null to text else ReplyMark.split(text)
                         messages.add(
                             Msg(
-                                System.nanoTime(), text, true, now(), state = State.OPENED, destroyAt = dz, sealId = sealId,
+                                System.nanoTime(), body, true, now(), state = State.OPENED, destroyAt = dz, sealId = sealId,
                                 from = if (r.group != null && !r.sys) r.fromName else "", sys = r.sys, burnAfter = r.burnAfter,
+                                quote = head, fromId = if (r.group != null && !r.sys) r.from else "",
                             ),
                         )
                         store.markThreadSeen(chat.identityPub)
@@ -3530,13 +3578,14 @@ private fun ConversationScreen(
         }
     }
 
-    fun sendFile(uri: android.net.Uri) {
+    fun sendFile(uri: android.net.Uri, asName: String = "", asMime: String = "") {
         if (!real) {
             android.widget.Toast.makeText(ctx, "Add this person as a contact first", android.widget.Toast.LENGTH_SHORT).show()
             return
         }
-        val mime = ctx.contentResolver.getType(uri) ?: "application/octet-stream"
-        val name = displayName(ctx, uri)
+        // a forwarded file goes under its own name, not the name it is kept under here
+        val mime = asMime.ifBlank { ctx.contentResolver.getType(uri) ?: "application/octet-stream" }
+        val name = asName.ifBlank { displayName(ctx, uri) }
         val feedFile: (PreSend) -> Unit = { p ->
             scope.launch(Dispatchers.IO) {
                 val src = cacheFromUri(ctx, uri, "doc-${System.nanoTime()}")
@@ -3639,7 +3688,7 @@ private fun ConversationScreen(
         }
     }
     val typingNoteAt = remember { longArrayOf(0L) }
-    LaunchedEffect(draft) {
+    LaunchedEffect(draft, replyTo) {
         val text = draft.trim()
         // No typing notes or sealing ahead in a group: each member gets their own copy at Send.
         if (!real || isGroup || text.isEmpty()) return@LaunchedEffect
@@ -3653,8 +3702,8 @@ private fun ConversationScreen(
         if (pending != null || timed.revealAt(0L) > 0L) return@LaunchedEffect
         delay(PRESEAL_PAUSE_MS) // restarted by every keystroke: this runs only after a pause
         delay(preseal.waitBeforeNext())
-        // Sealed as it will go: with its burn time in front (Send seals again if the clock changed).
-        preseal.prepare(BurnMark.wrap(timed.burn, text), fastMode, 0L)
+        // Sealed as it will go: with its burn time and any reply in front (Send seals again if either changed).
+        preseal.prepare(BurnMark.wrap(timed.burn, ReplyMark.wrap(replyTo, text)), fastMode, 0L)
     }
 
     /** A self-destructing message is on screen for the first time: start its countdown (view once: mark it seen). */
@@ -3688,20 +3737,8 @@ private fun ConversationScreen(
     fun canPin(m: Msg) = real && !leftGroup && !m.sys && m.sealId.isNotBlank() && m.state == State.OPENED &&
         m.burnAfter == 0L && m.destroyAt == 0L && m.revealAt == 0L
 
-    /**
-     * Pin [m] for [secs] seconds, or unpin it (null) (Pins.kt): here at once, with the line "You
-     * pinned a message", then to the others in the chat as a sealed note, as a message goes.
-     */
-    fun pinMessage(m: Msg, secs: Long?) {
-        if (!real || m.sealId.isBlank()) return
-        val key = chat.identityPub
-        val target = pinTargets(store.thread(key), key, myIdentityPub).firstOrNull { it.id == m.sealId } ?: return
-        val ref = target.ref()
-        val op = if (secs != null) PinOp(true, ref, System.currentTimeMillis() / 1000 + secs) else PinOp(false, ref, 0)
-        val line = applyPinOp(store, key, op, myIdentityPub, myIdentityPub, "You", "pin-${System.nanoTime()}")
-        pins = store.pins(key)
-        if (line != null) messages.add(Msg(System.nanoTime(), line, false, now(), state = State.OPENED, sys = true))
-        val note = if (op.pin) PinMark.pin(ref, op.until) else PinMark.unpin(ref)
+    /** A pin, unpin or reaction to the others in the chat, as a sealed note (Pins.kt, Respond.kt). */
+    fun sendNote(note: String) {
         val g = group
         scope.launch {
             val ok = withContext(Dispatchers.IO) {
@@ -3716,6 +3753,104 @@ private fun ConversationScreen(
             }
             if (!ok) android.widget.Toast.makeText(ctx, "Couldn't reach the server: the others don't see this yet", android.widget.Toast.LENGTH_SHORT).show()
         }
+    }
+
+    /**
+     * Pin [m] for [secs] seconds, or unpin it (null) (Pins.kt): here at once, with the line "You
+     * pinned a message", then to the others in the chat as a sealed note, as a message goes.
+     */
+    fun pinMessage(m: Msg, secs: Long?) {
+        if (!real || m.sealId.isBlank()) return
+        val key = chat.identityPub
+        val target = pinTargets(store.thread(key), key, myIdentityPub).firstOrNull { it.id == m.sealId } ?: return
+        val ref = target.ref()
+        val op = if (secs != null) PinOp(true, ref, System.currentTimeMillis() / 1000 + secs) else PinOp(false, ref, 0)
+        val line = applyPinOp(store, key, op, myIdentityPub, myIdentityPub, "You", "pin-${System.nanoTime()}")
+        pins = store.pins(key)
+        if (line != null) messages.add(Msg(System.nanoTime(), line, false, now(), state = State.OPENED, sys = true))
+        sendNote(if (op.pin) PinMark.pin(ref, op.until) else PinMark.unpin(ref))
+    }
+
+    // ── answering a message (Respond.kt) ──
+
+    val myName = remember(myCard) {
+        LiveMe.name.ifBlank { runCatching { JSONObject(SealCore.parseCard(myCard)).optString("name") }.getOrDefault("") }
+    }
+
+    /** The name this phone knows someone by: a group member, the person in this chat, a contact. */
+    fun localName(id: String): String? {
+        if (id.isBlank()) return null
+        if (id == myIdentityPub) return myName.ifBlank { null }
+        val member = group?.members?.firstOrNull { it.identityPub == id }
+        return when {
+            member != null -> knownName(store, id, member.name)
+            !isGroup && id == chat.identityPub -> chat.name
+            else -> knownName(store, id, "").ifBlank { null }
+        }
+    }
+
+    /** Who wrote [m] (identity) and the name to show for them. */
+    fun authorOf(m: Msg): Pair<String, String> = when {
+        !m.incoming -> myIdentityPub to myName.ifBlank { "Me" }
+        isGroup -> m.fromId to m.from.ifBlank { "Someone" }
+        else -> chat.identityPub to chat.name
+    }
+
+    /** How a message is named in a reply ([m] as pins name it, a few words, what kind). */
+    fun headFor(m: Msg): ReplyHead? {
+        val key = chat.identityPub
+        val ref = pinTargets(store.thread(key), key, myIdentityPub).firstOrNull { it.id == m.sealId }?.ref() ?: return null
+        val video = m.mediaMime.startsWith("video")
+        val (snippet, kind) = when {
+            m.burnAfter != 0L -> "💥 Disappearing message" to ""
+            m.kind == Kind.FILE -> "📄 " + splitFileCaption(m.text).first to "file"
+            m.kind == Kind.IMAGE && video -> "🎥 " + m.text.ifBlank { "Video" } to "video"
+            m.kind == Kind.IMAGE -> "📷 " + m.text.ifBlank { "Photo" } to "photo"
+            m.kind == Kind.VOICE -> "🎤 Voice message" to "voice"
+            else -> m.text.lineSequence().firstOrNull().orEmpty() to ""
+        }
+        return ReplyHead(ref, authorOf(m).second, snippet, kind)
+    }
+
+    /** React to [m] with [emoji]; the same one again takes mine away. Here at once, then to the others. */
+    fun react(m: Msg, emoji: String) {
+        if (!real || m.sealId.isBlank()) return
+        val key = chat.identityPub
+        val targets = pinTargets(store.thread(key), key, myIdentityPub)
+        val target = targets.firstOrNull { it.id == m.sealId } ?: return
+        val mine = reactionsOn(reactions, targets)[m.sealId]?.firstOrNull { it.by == myIdentityPub }?.emoji
+        val op = ReactOp(target.ref(), if (emoji == mine) "" else emoji)
+        applyReactOp(store, key, op, myIdentityPub, myIdentityPub)
+        reactions = store.reactions(key)
+        sendNote(ReactMark.note(op.ref, op.emoji))
+    }
+
+    /** A group member's own chat with me (Reply privately, Message <name>). */
+    fun memberChat(m: Msg): Chat? {
+        if (!isGroup || !m.incoming || m.fromId.isBlank() || m.fromId == myIdentityPub) return null
+        val member = group?.members?.firstOrNull { it.identityPub == m.fromId } ?: return null
+        val device = keyFor(member).ifBlank { return null }
+        val contacts = store.contacts()
+        val isContact = (0 until contacts.length()).any { contacts.getJSONObject(it).optString("identity_pub") == member.identityPub }
+        return Chat(knownName(store, member.identityPub, member.name), "", "", devicePub = device, identityPub = member.identityPub, isContact = isContact)
+    }
+
+    /** Where a message can be forwarded: my other chats, newest first. */
+    fun forwardTargets(): List<Chat> {
+        val out = ArrayList<Pair<Long, Chat>>()
+        val a = store.contacts()
+        for (i in 0 until a.length()) {
+            val o = a.getJSONObject(i)
+            val id = o.optString("identity_pub")
+            val dev = o.optString("device_pub")
+            if (id.isBlank() || dev.isBlank() || id == chat.identityPub || id == myIdentityPub || out.any { it.second.identityPub == id }) continue
+            out += (store.threadSummary(id).first?.optLong("ts") ?: 0L) to Chat(o.optString("name"), "", "", devicePub = dev, identityPub = id, isContact = true)
+        }
+        for (g in groups.all()) {
+            if (g.gone || g.key == chat.identityPub) continue
+            out += (store.threadSummary(g.key).first?.optLong("ts") ?: g.version) to Chat(g.name, "", "", identityPub = g.key, group = g.id)
+        }
+        return out.sortedByDescending { it.first }.map { it.second }
     }
 
     fun send() {
@@ -3736,6 +3871,9 @@ private fun ConversationScreen(
         }
         val text = draft.trim()
         if (text.isEmpty()) return
+        // a reply (or a forwarded text) carries its head in front of the text (Respond.kt)
+        val head = replyTo
+        val raw = ReplyMark.wrap(head, text)
         if (isGroup) {
             val g = group
             val to = g?.let { groupRecipients(it, myIdentityPub) }.orEmpty()
@@ -3748,17 +3886,17 @@ private fun ConversationScreen(
             }
             val fast = fastMode
             val rv = timed.revealAt(System.currentTimeMillis() / 1000); val burn = timed.burn
-            messages.add(Msg(System.nanoTime(), text, false, now(), state = State.SEALING, mode = if (fast) "FAST" else "STRICT", revealAt = rv, burnAfter = burn))
+            messages.add(Msg(System.nanoTime(), text, false, now(), state = State.SEALING, mode = if (fast) "FAST" else "STRICT", revealAt = rv, burnAfter = burn, quote = head))
             val idx = messages.lastIndex
-            draft = ""; timed = timed.cleared(); timerOpen = false
+            draft = ""; timed = timed.cleared(); timerOpen = false; replyTo = null
             scope.launch {
                 listState.animateScrollToItem(messages.lastIndex)
                 // One sealed copy for each member, each chain-anchored on its own.
                 val ids = withContext(Dispatchers.IO) {
                     val slot = if (rv > 0) finalizedSlot() else 0L // only needed for a reveal floor
-                    groupSendText(g, myIdentityPub, myIdentitySeed, myCard, "msg", BurnMark.wrap(burn, text), fast, rv, 0L, slot, keyFor)
+                    groupSendText(g, myIdentityPub, myIdentitySeed, myCard, "msg", BurnMark.wrap(burn, raw), fast, rv, 0L, slot, keyFor)
                 }
-                if (ids.isNotEmpty()) store.addThreadMsg(chat.identityPub, ids.first(), text, false, burnAfter = burn)
+                if (ids.isNotEmpty()) store.addThreadMsg(chat.identityPub, ids.first(), raw, false, burnAfter = burn)
                 messages[idx] = messages[idx].copy(
                     state = if (ids.isNotEmpty()) State.OPENED else State.SEALING,
                     sealedFor = people(ids.size), sealId = ids.firstOrNull().orEmpty(), read = false,
@@ -3773,12 +3911,12 @@ private fun ConversationScreen(
         val fast = fastMode
         // capture the one-shot clock for THIS message; a burn time travels sealed in front of the text
         val rv = timed.revealAt(System.currentTimeMillis() / 1000); val burn = timed.burn
-        val sealText = BurnMark.wrap(burn, text)
+        val sealText = BurnMark.wrap(burn, raw)
         // Sealed during a pause in typing? Then its chain record is already being made.
         val early = if (rv == 0L) preseal.take(sealText, fast, 0L) else { preseal.reset(); null }
-        messages.add(Msg(System.nanoTime(), text, false, now(), state = State.SEALING, mode = if (fast) "FAST" else "STRICT", revealAt = rv, burnAfter = burn))
+        messages.add(Msg(System.nanoTime(), text, false, now(), state = State.SEALING, mode = if (fast) "FAST" else "STRICT", revealAt = rv, burnAfter = burn, quote = head))
         val idx = messages.lastIndex
-        draft = ""; timed = timed.cleared(); timerOpen = false // the clock is for one message
+        draft = ""; timed = timed.cleared(); timerOpen = false; replyTo = null // the clock is for one message
         scope.launch {
             listState.animateScrollToItem(messages.lastIndex)
             if (real) {
@@ -3808,7 +3946,7 @@ private fun ConversationScreen(
                     }
                 }.getOrDefault(false)
                 if (real && sentSealId.isNotBlank()) {
-                    store.addThreadMsg(chat.identityPub, sentSealId, text, false, burnAfter = burn)
+                    store.addThreadMsg(chat.identityPub, sentSealId, raw, false, burnAfter = burn)
                 }
                 delay(if (fast) 400 else 800)
                 messages[idx] = messages[idx].copy(state = if (ok) State.OPENED else State.SEALING, sealedFor = chat.name, sealId = sentSealId, read = false)
@@ -3838,6 +3976,33 @@ private fun ConversationScreen(
         val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: return@LaunchedEffect
         // items: the date chip, the messages, then the bubble
         if (lastVisible >= messages.size - 1) listState.animateScrollToItem(messages.size + 1)
+    }
+
+    // Opened for a private reply or to forward something (Respond.kt): the reply waits in the
+    // message box; a forwarded message goes at once, as a message sent here would.
+    LaunchedEffect(chat.identityPub) {
+        when (val h = ComposeHandoff.take(chat.identityPub)) {
+            is Handoff.Reply -> { replyTo = h.head; focusTick++ }
+            is Handoff.Forward -> {
+                if (!real || leftGroup) return@LaunchedEffect
+                if (h.path.isBlank()) {
+                    draft = h.text
+                    replyTo = ReplyHead(null, "", "", forwarded = true)
+                    send()
+                } else {
+                    val f = java.io.File(h.path)
+                    val uri = if (f.exists()) runCatching {
+                        androidx.core.content.FileProvider.getUriForFile(ctx, "${ctx.packageName}.files", f)
+                    }.getOrNull() else null
+                    when {
+                        uri == null -> android.widget.Toast.makeText(ctx, "That's no longer on this phone", android.widget.Toast.LENGTH_SHORT).show()
+                        h.asFile -> sendFile(uri, h.text, h.mime)
+                        else -> sendMedia(uri, h.text)
+                    }
+                }
+            }
+            null -> {}
+        }
     }
 
     Column(Modifier.fillMaxSize().background(ConvBg)) {
@@ -3944,6 +4109,56 @@ private fun ConversationScreen(
                 .mapNotNull { resolvePin(it.ref, pinTargetsNow) }.distinct()
         }
         val pinnedMsgs = pinnedIds.mapNotNull { id -> messages.firstOrNull { it.sealId == id } }
+        // Reactions (Respond.kt), by the message here they are on.
+        val reactionsByMsg = remember(reactions, messages.size, messages.lastOrNull()?.sealId) {
+            if (real && reactions.isNotEmpty()) reactionsOn(reactions, pinTargets(store.thread(chat.identityPub), chat.identityPub, myIdentityPub))
+            else emptyMap()
+        }
+        /** A reply's quote tapped: go to the message it answers, if it is here. */
+        fun goToQuoted(ref: PinRef) {
+            val id = resolvePin(ref, pinTargets(store.thread(chat.identityPub), chat.identityPub, myIdentityPub)) ?: return
+            val i = messages.indexOfFirst { it.sealId == id }
+            if (i < 0) return
+            scope.launch { listState.animateScrollToItem(i + 1) } // + the date chip first
+            flash = id
+        }
+        moreFor?.let { m ->
+            MoreReactionsDialog(
+                mine = reactionsByMsg[m.sealId]?.firstOrNull { it.by == myIdentityPub }?.emoji,
+                onPick = { e -> moreFor = null; react(m, e) },
+                onDismiss = { moreFor = null },
+            )
+        }
+        reactorsFor?.let { m ->
+            val list = reactionsByMsg[m.sealId].orEmpty()
+            if (list.isEmpty()) reactorsFor = null
+            else ReactorsDialog(
+                list, myIdentityPub,
+                nameOf = { id -> localName(id) ?: "Someone" },
+                onRemoveMine = {
+                    reactorsFor = null
+                    list.firstOrNull { it.by == myIdentityPub }?.let { react(m, it.emoji) } // the same again: taken away
+                },
+                onDismiss = { reactorsFor = null },
+            )
+        }
+        forwardFor?.let { m ->
+            val targets = remember(m.id) { forwardTargets() }
+            ForwardPicker(
+                targets,
+                onPick = { c ->
+                    forwardFor = null
+                    val h = when (m.kind) {
+                        Kind.TEXT -> Handoff.Forward(m.text, "", "", false)
+                        Kind.FILE -> Handoff.Forward(splitFileCaption(m.text).first, m.mediaPath, m.mediaMime, true)
+                        else -> Handoff.Forward(m.text, m.mediaPath, m.mediaMime, false) // a photo's caption goes with it
+                    }
+                    ComposeHandoff.put(c.identityPub, h)
+                    onOpenChat(c)
+                },
+                onDismiss = { forwardFor = null },
+            )
+        }
         LaunchedEffect(flash) {
             if (flash.isNotBlank()) {
                 delay(1600)
@@ -4013,37 +4228,88 @@ private fun ConversationScreen(
                 if (m.burnAfter != 0L && m.destroyAt == 0L && !m.viewed && m.state == State.OPENED && (m.incoming || isGroup)) {
                     LaunchedEffect(m.id) { startBurn(m.id) }
                 }
-                // Press and hold: Pin / Unpin (Pins.kt) and Copy, next to the message.
+                // Press and hold (Respond.kt, as WhatsApp): reactions, then Reply, Reply privately,
+                // Message <name>, Copy, Forward and Pin / Unpin (Pins.kt), next to the message.
                 val isPinned = m.sealId.isNotBlank() && m.sealId in pinnedIds
                 val pinnable = canPin(m)
                 val copyable = m.kind == Kind.TEXT && m.state == State.OPENED
+                val answerable = real && !leftGroup && !m.sys && m.sealId.isNotBlank() && m.state == State.OPENED
+                val forwardable = answerable && m.burnAfter == 0L && m.destroyAt == 0L && m.revealAt == 0L && m.kind != Kind.VOICE &&
+                    (m.kind == Kind.TEXT || (m.mediaPath.isNotBlank() && java.io.File(m.mediaPath).exists()))
+                val onMsg = reactionsByMsg[m.sealId].orEmpty()
                 val under by animateColorAsState(
                     if (flash.isNotBlank() && m.sealId == flash) Color(0x262E9BF6) else Color.Transparent, label = "pinned flash",
                 )
                 Box(
                     Modifier.fillMaxWidth().background(under, RoundedCornerShape(12.dp))
-                        .then(if (pinnable || copyable) Modifier.onLongPress { menuFor = m.id } else Modifier),
+                        .then(if (pinnable || copyable || answerable) Modifier.onLongPress { menuFor = m.id } else Modifier),
                 ) {
-                    Bubble(m, nowSecs, pinned = isPinned) { burnt(m) } // burn finished: gone for good
+                    Column(Modifier.fillMaxWidth(), horizontalAlignment = if (m.incoming) Alignment.Start else Alignment.End) {
+                        Bubble(
+                            m, nowSecs, pinned = isPinned, me = myIdentityPub,
+                            onQuote = m.quote?.ref?.let { ref -> { goToQuoted(ref) } },
+                            nameOf = ::localName,
+                        ) { burnt(m) } // burn finished: gone for good
+                        if (onMsg.isNotEmpty()) {
+                            ReactionChips(onMsg, onTap = { reactorsFor = m }, modifier = Modifier.padding(horizontal = 10.dp).offset(y = (-5).dp))
+                        }
+                    }
                     Box(Modifier.align(if (m.incoming) Alignment.BottomStart else Alignment.BottomEnd)) {
                         DropdownMenu(
                             expanded = menuFor == m.id, onDismissRequest = { menuFor = null },
                             modifier = Modifier.background(Color.White),
                         ) {
-                            if (pinnable) DropdownMenuItem(
-                                text = { Text(if (isPinned) "Unpin" else "Pin", color = Ink) },
-                                leadingIcon = { Icon(Icons.Outlined.PushPin, null, tint = Ink) },
-                                onClick = {
-                                    menuFor = null
-                                    if (isPinned) pinMessage(m, null) else pinAsk = m
-                                },
-                            )
+                            val member = remember(m.id, menuFor) { if (menuFor == m.id) memberChat(m) else null }
+                            if (answerable) {
+                                ReactionStrip(
+                                    mine = onMsg.firstOrNull { it.by == myIdentityPub }?.emoji,
+                                    onPick = { e -> menuFor = null; react(m, e) },
+                                    onMore = { menuFor = null; moreFor = m },
+                                )
+                                HorizontalDivider(color = Hair)
+                                DropdownMenuItem(
+                                    text = { Text("Reply", color = Ink) },
+                                    leadingIcon = { Icon(Icons.AutoMirrored.Outlined.Reply, null, tint = Ink) },
+                                    onClick = { menuFor = null; replyTo = headFor(m); if (replyTo != null) focusTick++ },
+                                )
+                            }
+                            if (answerable && member != null) {
+                                DropdownMenuItem(
+                                    text = { Text("Reply privately", color = Ink) },
+                                    leadingIcon = { Icon(Icons.Outlined.PersonOutline, null, tint = Ink) },
+                                    onClick = {
+                                        menuFor = null
+                                        headFor(m)?.let { h ->
+                                            ComposeHandoff.put(member.identityPub, Handoff.Reply(h.copy(where = group?.name ?: chat.name)))
+                                        }
+                                        onOpenChat(member)
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Message ${member.name}", color = Ink, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                    leadingIcon = { Icon(Icons.AutoMirrored.Outlined.Chat, null, tint = Ink) },
+                                    onClick = { menuFor = null; onOpenChat(member) },
+                                )
+                            }
                             if (copyable) DropdownMenuItem(
                                 text = { Text("Copy", color = Ink) },
                                 leadingIcon = { Icon(Icons.Outlined.ContentCopy, null, tint = Ink) },
                                 onClick = {
                                     menuFor = null
                                     clipboard.setText(AnnotatedString(m.text))
+                                },
+                            )
+                            if (forwardable) DropdownMenuItem(
+                                text = { Text("Forward", color = Ink) },
+                                leadingIcon = { Icon(Icons.AutoMirrored.Outlined.Forward, null, tint = Ink) },
+                                onClick = { menuFor = null; forwardFor = m },
+                            )
+                            if (pinnable) DropdownMenuItem(
+                                text = { Text(if (isPinned) "Unpin" else "Pin", color = Ink) },
+                                leadingIcon = { Icon(Icons.Outlined.PushPin, null, tint = Ink) },
+                                onClick = {
+                                    menuFor = null
+                                    if (isPinned) pinMessage(m, null) else pinAsk = m
                                 },
                             )
                         }
@@ -4055,6 +4321,8 @@ private fun ConversationScreen(
         }
 
         val timerLabel = timed.label(nowSecs)?.let { (if (timed.selfDestruct) "💥 " else "🔒 ") + it }
+        // replying (Respond.kt): the message answered, over the message box
+        if (!leftGroup) replyTo?.takeIf { it.quotes }?.let { h -> ReplyingBar(h, myIdentityPub, ::localName) { replyTo = null } }
         if (leftGroup) {
             // Left or removed: no message box, as other messengers do.
             Text(
@@ -4064,6 +4332,7 @@ private fun ConversationScreen(
             )
         } else Composer(
             draft, { draft = it }, timerLabel, { timerOpen = !timerOpen; if (timerOpen) { showAttach = false; showFiles = false } }, { timed = timed.cleared() },
+            focusTick = focusTick,
             timerOpen = timerOpen,
             timerPanel = {
                 TimedPanel(timed, { timed = it }, nowSecs)
@@ -4708,7 +4977,18 @@ private fun PinnedBar(msgs: List<Msg>, at: Int, group: Boolean, onTap: () -> Uni
 }
 
 @Composable
-private fun Bubble(m: Msg, now: Long = 0L, pinned: Boolean = false, onDestroyed: () -> Unit = {}) {
+private fun Bubble(
+    m: Msg,
+    now: Long = 0L,
+    pinned: Boolean = false,
+    /** My identity: a quote of my own message says "You" (Respond.kt). */
+    me: String = "",
+    /** The quote tapped: go to the message it answers. */
+    onQuote: (() -> Unit)? = null,
+    /** The name this phone knows a quoted writer by. */
+    nameOf: (String) -> String? = { null },
+    onDestroyed: () -> Unit = {},
+) {
     val align = if (m.incoming) Alignment.Start else Alignment.End
     val bg = if (m.incoming) Incoming else Outgoing
     val shape = RoundedCornerShape(
@@ -4744,6 +5024,8 @@ private fun Bubble(m: Msg, now: Long = 0L, pinned: Boolean = false, onDestroyed:
                         maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(bottom = 3.dp),
                     )
                 }
+                // a reply: the message it answers; a forwarded message: "Forwarded" (Respond.kt)
+                if (m.kind == Kind.TEXT) m.quote?.let { QuoteBlock(it, me, m.incoming, onQuote, nameOf) }
                 when {
                     m.state == State.SEALING -> SealingContent(m)
                     m.state == State.LOCKED -> LockedContent(m, now)
@@ -5124,11 +5406,20 @@ private fun Composer(
     /** The chat's folder, open in the same place (ChatFilesPanel). */
     filesOpen: Boolean = false,
     filesPanel: @Composable () -> Unit = {},
+    /** Goes up by one to put the cursor in the message box with the keyboard up (Reply, Respond.kt). */
+    focusTick: Int = 0,
 ) {
   val ctx = LocalContext.current
   val keyboard = LocalSoftwareKeyboardController.current
   val focus = LocalFocusManager.current
   val field = remember { FocusRequester() }
+  LaunchedEffect(focusTick) {
+      if (focusTick > 0) {
+          delay(60) // the menu closing first
+          runCatching { field.requestFocus() }
+          keyboard?.show()
+      }
+  }
   // With the clock's panel up, the message box becomes the bottom of a sheet: rounded on top,
   // lifted off the chat.
   val corner by animateDpAsState(if (timerOpen) 22.dp else 0.dp, label = "composerCorner")

@@ -95,6 +95,10 @@ struct Msg: Identifiable {
     var burnAfter: Int64 = 0
     /// A view-once message has been seen on this phone: it goes when the chat is left.
     var viewed: Bool = false
+    /// A reply: the message it answers; or a forwarded message (Respond.swift).
+    var quote: ReplyHead? = nil
+    /// Who sent it, in a group chat (identity), for Reply privately and Message <name>.
+    var fromId: String = ""
 }
 
 /// Give up opening a seal after this many *permanent* failures (see `openFailures`).
@@ -329,6 +333,9 @@ enum Store {
         return pinsOf(d.string(forKey: "pins_\(key)")).filter { $0.until > now }
     }
     static func savePins(_ key: String, _ pins: [Pin]) { d.set(pinsJSON(pins), forKey: "pins_\(key)") }
+    /// A chat's reactions (Respond.swift): one per person per message.
+    static func reactions(_ key: String) -> [Reaction] { reactionsOf(d.string(forKey: "reactions_\(key)")) }
+    static func saveReactions(_ key: String, _ list: [Reaction]) { d.set(reactionsJSON(list), forKey: "reactions_\(key)") }
     /// The one group pinned to the tab bar, between Chats and Settings (its id), or "". Only on this phone.
     static func pinnedGroup() -> String { d.string(forKey: "pinned_group") ?? "" }
     static func setPinnedGroup(_ id: String) { d.set(id, forKey: "pinned_group") }
@@ -525,8 +532,8 @@ func routeIncoming(me: String, sender: String, cardName: String, text: String) -
 
 /// The line under a chat's name: its newest message.
 func previewOf(_ o: [String: Any], group: Bool) -> String {
-    let text = o["text"] as? String ?? ""
-    if (o["sys"] as? Bool) == true { return text }
+    if (o["sys"] as? Bool) == true { return o["text"] as? String ?? "" }
+    let text = ReplyMark.body(o["text"] as? String ?? "") // a reply shows as its own text
     let mime = o["mime"] as? String ?? ""
     let media = o["media"] as? String ?? ""
     var body: String
@@ -1625,6 +1632,12 @@ struct ContentView: View {
                         listTick += 1
                         continue
                     }
+                    // a reaction (Respond.swift): onto the chat's reactions, not a message
+                    if let op = ReactMark.parse(rt.text) {
+                        if Store.addInbox(tag, sealId, "", rt.key) { applyReactOp(rt.key, op, by: sender, me: myIdentityPub) }
+                        listTick += 1
+                        continue
+                    }
                     if Store.addInbox(tag, sealId, keptText(rt.text, rt.burnAfter, (bmap?["destroy_at"] as? NSNumber)?.int64Value ?? 0), rt.key) {
                         // Carry the destroy deadline, or a self-destructing text received while
                         // the chat is closed is persisted with destroyAt = 0 and never burns.
@@ -1632,7 +1645,7 @@ struct ContentView: View {
                                            destroyAt: (bmap?["destroy_at"] as? NSNumber)?.int64Value ?? 0,
                                            from: rt.from, fromName: rt.fromName, sys: rt.sys, burnAfter: rt.burnAfter)
                         // A self-destructing message isn't put on the lock screen: it's for the chat.
-                        let shown = rt.burnAfter == 0 ? rt.text
+                        let shown = rt.burnAfter == 0 ? ReplyMark.body(rt.text)
                             : rt.burnAfter == BURN_VIEW_ONCE ? "👁 View-once message" : "💥 Disappearing message"
                         if let g = rt.group {
                             notifyMessage(g.name, rt.sys ? shown : "\(rt.fromName): \(shown)")
@@ -1727,7 +1740,8 @@ struct ContentView: View {
                         onWatchLive: { startWatching($0) },
                         myIdentityPub: myIdentityPub,
                         keyFor: { groupKeyFor($0) },
-                        onGroupInfo: { groupInfo = c.group }
+                        onGroupInfo: { groupInfo = c.group },
+                        onOpenChat: { openChat = $0 }
                     )
                     .id(c.identityPub)
                 } else if showNew {
@@ -2763,6 +2777,8 @@ struct ConversationView: View {
     var myIdentityPub: String = ""
     var keyFor: (GroupMember) -> String = { $0.devicePub }
     var onGroupInfo: () -> Void = {}
+    /// Open another chat (Reply privately, Message <name>, Forward: Respond.swift).
+    var onOpenChat: (Chat) -> Void = { _ in }
     @ObservedObject private var lives = LiveInvites.shared
     /// What the group's meetings left for its folder (RoomFiles.swift): an open folder reads it again.
     @ObservedObject private var roomFiles = RoomFiles.shared
@@ -2830,6 +2846,14 @@ struct ConversationView: View {
     @State private var flash = ""
     @State private var pinShown = 0
     @State private var scrollTo: UUID?
+    // Answering a message (Respond.swift): this chat's reactions (and by message here), the message
+    // being replied to, and the message whose full reaction list, reactors or forward picker is up.
+    @State private var reactions: [Reaction] = []
+    @State private var reactionsByMsg: [String: [Reaction]] = [:]
+    @State private var replyTo: ReplyHead?
+    @State private var moreFor: Msg?
+    @State private var reactorsFor: Msg?
+    @State private var forwardFor: Msg?
     private let tick = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     private var isGroup: Bool { !chat.group.isEmpty }
@@ -2944,21 +2968,56 @@ struct ConversationView: View {
                                 // "Maya added Tef": a note about the group, not a message
                                 DateChip(m.text).id(m.id)
                             } else {
-                            Bubble(m, now: nowSecs, pinned: !m.sealId.isEmpty && pinnedIds.contains(m.sealId)) { burnt(m) } // burn finished: gone for good
-                            .background(flash.isEmpty || m.sealId != flash ? Color.clear : Color.dvBlue.opacity(0.15))
-                            .animation(.easeInOut(duration: 0.3), value: flash)
-                            // press and hold: Pin / Unpin (Pins.swift) and Copy
+                            VStack(spacing: 0) {
+                            Bubble(m, now: nowSecs, pinned: !m.sealId.isEmpty && pinnedIds.contains(m.sealId),
+                                   quote: QuoteHooks(me: myIdentityPub, nameOf: { localName($0) }, onTap: quoteTap(m))) { burnt(m) } // burn finished: gone for good
+                            // press and hold (Respond.swift, as WhatsApp): reactions, then Reply, Reply
+                            // privately, Message <name>, Copy, Forward and Pin / Unpin (Pins.swift)
                             .contextMenu {
+                                if canAnswer(m) {
+                                    ControlGroup {
+                                        ForEach(QUICK_REACTIONS, id: \.self) { e in
+                                            Button { react(m, e) } label: { Text(e) }
+                                        }
+                                        Button { moreFor = m } label: { Label("More reactions", systemImage: "plus") }
+                                    }
+                                    .controlGroupStyle(.palette)
+                                    Button { replyTo = headFor(m); if replyTo != nil { focusSoon() } } label: {
+                                        Label("Reply", systemImage: "arrowshape.turn.up.left")
+                                    }
+                                    if hasMember(m) {
+                                        Button { replyPrivately(m) } label: { Label("Reply privately", systemImage: "person") }
+                                        Button { if let c = memberChat(m) { onOpenChat(c) } } label: {
+                                            Label("Message \(m.from.isEmpty ? "them" : m.from)", systemImage: "message")
+                                        }
+                                    }
+                                }
+                                if m.kind == .text && m.state == .opened {
+                                    Button { UIPasteboard.general.string = m.text } label: { Label("Copy", systemImage: "doc.on.doc") }
+                                }
+                                if canForward(m) {
+                                    Button { forwardFor = m } label: { Label("Forward", systemImage: "arrowshape.turn.up.right") }
+                                }
                                 if canPin(m) {
                                     let pinned = pinnedIds.contains(m.sealId)
                                     Button { if pinned { pinMessage(m, nil) } else { pinAsk = m } } label: {
                                         Label(pinned ? "Unpin" : "Pin", systemImage: pinned ? "pin.slash" : "pin")
                                     }
                                 }
-                                if m.kind == .text && m.state == .opened {
-                                    Button { UIPasteboard.general.string = m.text } label: { Label("Copy", systemImage: "doc.on.doc") }
-                                }
                             }
+                            // its reactions, just under it (tap: who reacted)
+                            if let list = reactionsByMsg[m.sealId], !list.isEmpty {
+                                HStack {
+                                    if !m.incoming { Spacer() }
+                                    ReactionChips(list: list, onTap: { reactorsFor = m })
+                                    if m.incoming { Spacer() }
+                                }
+                                .padding(.horizontal, 10)
+                                .offset(y: -4)
+                            }
+                            }
+                            .background(flash.isEmpty || m.sealId != flash ? Color.clear : Color.dvBlue.opacity(0.15))
+                            .animation(.easeInOut(duration: 0.3), value: flash)
                             .id(m.id)
                             // Self-destruct after opening: on screen for the first time (or just
                             // sent, in a group), so its countdown starts now.
@@ -2978,13 +3037,15 @@ struct ConversationView: View {
                 .onChange(of: messages.count) { _ in
                     if let last = messages.last { withAnimation { proxy.scrollTo(last.id, anchor: .bottom) } }
                     refreshPinned()
+                    refreshReactions()
                 }
                 // the pinned bar was tapped: go to that message
                 .onChange(of: scrollTo) { _, target in
                     if let target { withAnimation { proxy.scrollTo(target, anchor: .center) } }
                     scrollTo = nil
                 }
-                .onChange(of: messages.last?.sealId) { _, _ in refreshPinned() }
+                .onChange(of: messages.last?.sealId) { _, _ in refreshPinned(); refreshReactions() }
+                .onChange(of: reactions) { _, _ in refreshReactions() }
                 .onChange(of: nowSecs / 30) { _, _ in refreshPinned() } // a pin whose time is up goes
                 .confirmationDialog("Choose how long your pin lasts",
                                     isPresented: Binding(get: { pinAsk != nil }, set: { if !$0 { pinAsk = nil } }),
@@ -2996,6 +3057,25 @@ struct ConversationView: View {
                 } message: { _ in
                     Text("You can unpin at any time.")
                 }
+                // answering a message (Respond.swift): every reaction, who reacted, where to forward
+                .sheet(item: $moreFor) { m in
+                    MoreReactionsSheet(mine: reactionsByMsg[m.sealId]?.first(where: { $0.by == myIdentityPub })?.emoji,
+                                       onPick: { e in moreFor = nil; react(m, e) },
+                                       onClose: { moreFor = nil })
+                }
+                .sheet(item: $reactorsFor) { m in
+                    let list = reactionsByMsg[m.sealId] ?? []
+                    ReactorsSheet(list: list, me: myIdentityPub, nameOf: { localName($0) ?? "Someone" },
+                                  onRemoveMine: {
+                                      reactorsFor = nil
+                                      if let mine = list.first(where: { $0.by == myIdentityPub }) { react(m, mine.emoji) } // the same again: taken away
+                                  },
+                                  onClose: { reactorsFor = nil })
+                }
+                .sheet(item: $forwardFor) { m in
+                    ForwardSheet(chats: forwardTargets(), onPick: { c in forwardFor = nil; forward(m, to: c) },
+                                 onClose: { forwardFor = nil })
+                }
                 // Bring the bubble into view, but only for a reader already at the bottom: never
                 // pull someone away from older messages they scrolled up to read.
                 .onChange(of: peerTyping) { _, typing in
@@ -3004,6 +3084,10 @@ struct ConversationView: View {
             }
             .background(Color.dvConv)
 
+            // replying (Respond.swift): the message answered, over the message box
+            if !leftGroup, let h = replyTo, h.quotes {
+                ReplyingBar(h: h, me: myIdentityPub, nameOf: { localName($0) }, onClose: { replyTo = nil })
+            }
             if leftGroup {
                 // Left or removed: no message box, as other messengers do.
                 Text("You can't send messages to this group because you're no longer a member.")
@@ -3025,6 +3109,7 @@ struct ConversationView: View {
             for m in messages where m.destroyAt > 0 && nowSecs >= m.destroyAt + BURN_SWEEP_SECS { burnt(m) }
         }
         .onChange(of: draft) { _, value in draftChanged(value) }
+        .onChange(of: replyTo) { _, _ in draftChanged(draft) } // a reply is sealed ahead with its quote
         .onChange(of: pickedItem) { _, item in
             guard let item else { return }
             showAttach = false // picked from the + sheet's Photos
@@ -3089,8 +3174,12 @@ struct ConversationView: View {
                     // ...then restore the durable transcript for THIS peer (both directions, in order).
                     for o in Store.thread(chat.identityPub) {
                         let media = o["media"] as? String ?? ""
+                        let isSys = (o["sys"] as? Bool) == true
+                        // a reply's head comes off its text and shows as a quote (Respond.swift)
+                        let (head, body): (ReplyHead?, String) = media.isEmpty && !isSys
+                            ? ReplyMark.split(o["text"] as? String ?? "") : (nil, o["text"] as? String ?? "")
                         messages.append(Msg(
-                            text: o["text"] as? String ?? "",
+                            text: body,
                             incoming: (o["incoming"] as? Bool) ?? false, time: "",
                             kind: media.isEmpty ? .text
                                 : ((o["file"] as? Bool) == true || isFileMime(o["mime"] as? String ?? "") ? .file : .image),
@@ -3101,11 +3190,17 @@ struct ConversationView: View {
                             mediaPath: media, mediaMime: o["mime"] as? String ?? "",
                             sealId: o["id"] as? String ?? "",
                             from: o["from"] != nil ? ((o["from_name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Someone") : "",
-                            sys: (o["sys"] as? Bool) == true,
-                            burnAfter: (o["burn_after"] as? NSNumber)?.int64Value ?? 0
+                            sys: isSys,
+                            burnAfter: (o["burn_after"] as? NSNumber)?.int64Value ?? 0,
+                            quote: head,
+                            fromId: (o["incoming"] as? Bool) == true ? (o["from"] as? String ?? "") : ""
                         ))
                     }
                 }
+                // this chat's reactions, and a private reply or forward waiting for it (Respond.swift)
+                reactions = Store.reactions(chat.identityPub)
+                refreshReactions()
+                takeHandoff()
                 // Opening the chat acknowledges everything in it, as on Android: a message stored by
                 // the chat-list poll was never acknowledged, so the sender's R never turned blue (and
                 // a self-destruct on their side never started).
@@ -3575,6 +3670,12 @@ struct ConversationView: View {
                     }
                     continue
                 }
+                // a reaction (Respond.swift): onto the chat's reactions, not a message
+                if let op = ReactMark.parse(rt.text) {
+                    if Store.addInbox(myTag, sealId, "", rt.key) { applyReactOp(rt.key, op, by: sender, me: myIdentityPub) }
+                    if rt.key == chat.identityPub { reactions = Store.reactions(chat.identityPub) }
+                    continue
+                }
                 let plain = rt.text
                 // Carry the destroy deadline across, exactly as the media path above does.
                 // Without it the recipient's copy of a self-destructing TEXT lands with
@@ -3595,10 +3696,13 @@ struct ConversationView: View {
                 messages.removeAll { $0.lockedSealId == sealId }
                 if rt.key == chat.identityPub, !messages.contains(where: { $0.sealId == sealId }) {
                     if let g = rt.group { group = g }
-                    messages.append(Msg(text: plain, incoming: true, time: nowTime(), state: .opened,
+                    // a reply carries its head in front of its text (Respond.swift): shown as a quote
+                    let (head, body): (ReplyHead?, String) = rt.sys ? (nil, plain) : ReplyMark.split(plain)
+                    messages.append(Msg(text: body, incoming: true, time: nowTime(), state: .opened,
                                         destroyAt: dz, sealId: sealId,
                                         from: rt.group != nil && !rt.sys ? rt.fromName : "", sys: rt.sys,
-                                        burnAfter: rt.burnAfter))
+                                        burnAfter: rt.burnAfter, quote: head,
+                                        fromId: rt.group != nil ? rt.from : ""))
                     Store.markThreadSeen(chat.identityPub)
                 }
             } else if let r = (try? JSONSerialization.jsonObject(with: Data(openStr.utf8))) as? [String: Any],
@@ -3681,8 +3785,8 @@ struct ConversationView: View {
         // A caption travels inside the photo/video; a timelocked message needs the chain slot
         // at Send. Neither is sealed ahead.
         guard pending == nil, timed.revealAt(0) == 0 else { return }
-        // Sealed as it will go: with its burn time in front (Send seals again if the clock changed).
-        let fast = fastMode, sealText = BurnMark.wrap(timed.burn, text)
+        // Sealed as it will go: with its burn time and any reply in front (Send seals again if either changed).
+        let fast = fastMode, sealText = BurnMark.wrap(timed.burn, ReplyMark.wrap(replyTo, text))
         let pre = preseal
         presealTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: PRESEAL_PAUSE_NANOS) // restarted by every keystroke
@@ -3968,6 +4072,181 @@ struct ConversationView: View {
         if ids != pinnedIds { pinnedIds = ids }
     }
 
+    // ── answering a message (Respond.swift) ──
+
+    /// Reactions, Reply: a message here, opened, in a chat I can still write to.
+    private func canAnswer(_ m: Msg) -> Bool {
+        real && !leftGroup && !m.sys && !m.sealId.isEmpty && m.state == .opened
+    }
+
+    /// Forward: as Reply, not a timed message (it was meant to go), not a voice note, and its file still here.
+    private func canForward(_ m: Msg) -> Bool {
+        canAnswer(m) && m.burnAfter == 0 && m.destroyAt == 0 && m.revealAt == 0 && m.kind != .voice &&
+            (m.kind == .text || (!m.mediaPath.isEmpty && FileManager.default.fileExists(atPath: m.mediaPath)))
+    }
+
+    private var myName: String {
+        guard let pj = (try? JSONSerialization.jsonObject(with: Data(SealCore.parseCard(myCard).utf8))) as? [String: Any],
+              (pj["ok"] as? Bool) == true else { return "" }
+        return pj["name"] as? String ?? ""
+    }
+
+    /// The name this phone knows someone by: a group member, the person in this chat, a contact.
+    private func localName(_ id: String) -> String? {
+        if id.isEmpty { return nil }
+        if id == myIdentityPub { let n = myName; return n.isEmpty ? nil : n }
+        if isGroup, let member = (group ?? GroupStore.get(chat.group))?.member(id) { return knownName(id, member.name) }
+        if !isGroup && id == chat.identityPub { return chat.name }
+        let n = knownName(id, "")
+        return n.isEmpty ? nil : n
+    }
+
+    /// A group member's message (not mine), from someone still in the group: Reply privately, Message <name>.
+    private func hasMember(_ m: Msg) -> Bool {
+        isGroup && m.incoming && !m.fromId.isEmpty && m.fromId != myIdentityPub && group?.member(m.fromId) != nil
+    }
+
+    /// That member's own chat with me.
+    private func memberChat(_ m: Msg) -> Chat? {
+        guard hasMember(m), let member = group?.member(m.fromId) else { return nil }
+        let device = keyFor(member)
+        guard !device.isEmpty else { return nil }
+        let isContact = Store.contacts().contains { ($0["identity_pub"] as? String) == member.identityPub }
+        return Chat(name: knownName(member.identityPub, member.name), last: "", time: "",
+                    devicePub: device, identityPub: member.identityPub, isContact: isContact)
+    }
+
+    /// How a message is named in a reply: as pins name it, a few words of it, and what kind it is.
+    private func headFor(_ m: Msg) -> ReplyHead? {
+        let key = chat.identityPub
+        guard let t = pinTargets(Store.thread(key), key: key, me: myIdentityPub).first(where: { $0.id == m.sealId }) else { return nil }
+        let caption = m.text == "Photo" || m.text == "Video" ? "" : m.text
+        var snippet = "", kind = ""
+        if m.burnAfter != 0 {
+            snippet = "💥 Disappearing message"
+        } else {
+            switch m.kind {
+            case .file: snippet = "📄 " + splitFileCaption(m.text).0; kind = "file"
+            case .image where m.mediaMime.hasPrefix("video"): snippet = "🎥 " + (caption.isEmpty ? "Video" : caption); kind = "video"
+            case .image: snippet = "📷 " + (caption.isEmpty ? "Photo" : caption); kind = "photo"
+            case .voice: snippet = "🎤 Voice message"; kind = "voice"
+            case .text: snippet = m.text.components(separatedBy: "\n").first ?? ""
+            }
+        }
+        let me = myName
+        let name = !m.incoming ? (me.isEmpty ? "Me" : me) : isGroup ? (m.from.isEmpty ? "Someone" : m.from) : chat.name
+        return ReplyHead(ref: t.ref(), name: name, snippet: snippet, kind: kind)
+    }
+
+    /// React to `m` with `emoji`; the same one again takes mine away. Here at once, then to the others.
+    private func react(_ m: Msg, _ emoji: String) {
+        guard real, !m.sealId.isEmpty else { return }
+        let key = chat.identityPub
+        let targets = pinTargets(Store.thread(key), key: key, me: myIdentityPub)
+        guard let t = targets.first(where: { $0.id == m.sealId }) else { return }
+        let mine = reactionsOn(reactions, targets)[m.sealId]?.first(where: { $0.by == myIdentityPub })?.emoji
+        let op = ReactOp(ref: t.ref(), emoji: emoji == mine ? "" : emoji)
+        applyReactOp(key, op, by: myIdentityPub, me: myIdentityPub)
+        reactions = Store.reactions(key)
+        sendNote(ReactMark.note(op.ref, op.emoji))
+    }
+
+    /// The reactions here, by the message they are on.
+    private func refreshReactions() {
+        guard real, !reactions.isEmpty else {
+            if !reactionsByMsg.isEmpty { reactionsByMsg = [:] }
+            return
+        }
+        reactionsByMsg = reactionsOn(reactions, pinTargets(Store.thread(chat.identityPub), key: chat.identityPub, me: myIdentityPub))
+    }
+
+    /// The cursor into the message box, keyboard up, once the menu (or the chat opening) is done.
+    private func focusSoon() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { typing = true }
+    }
+
+    /// What tapping `m`'s quote does (nil: it quotes nothing to go to).
+    private func quoteTap(_ m: Msg) -> (() -> Void)? {
+        guard let ref = m.quote?.ref else { return nil }
+        return { goToQuoted(ref) }
+    }
+
+    /// A reply's quote tapped: go to the message it answers, if it is here.
+    private func goToQuoted(_ ref: PinRef) {
+        guard let id = resolvePin(ref, pinTargets(Store.thread(chat.identityPub), key: chat.identityPub, me: myIdentityPub)),
+              let target = messages.first(where: { $0.sealId == id }) else { return }
+        scrollTo = target.id
+        flash = id
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { if flash == id { flash = "" } }
+    }
+
+    /// Reply privately: the member's own chat opens with the reply waiting in the message box.
+    private func replyPrivately(_ m: Msg) {
+        guard let c = memberChat(m) else { return }
+        if var h = headFor(m) {
+            h.whereFrom = group?.name ?? chat.name
+            ComposeHandoff.put(c.identityPub, .reply(h))
+        }
+        onOpenChat(c)
+    }
+
+    /// Where a message can be forwarded: my other chats, newest first.
+    private func forwardTargets() -> [Chat] {
+        var out: [(ts: Double, chat: Chat)] = []
+        for o in Store.contacts() {
+            let id = o["identity_pub"] as? String ?? "", dev = o["device_pub"] as? String ?? ""
+            if id.isEmpty || dev.isEmpty || id == chat.identityPub || id == myIdentityPub || out.contains(where: { $0.chat.identityPub == id }) { continue }
+            let ts = (Store.threadSummary(id).last?["ts"] as? NSNumber)?.doubleValue ?? 0
+            out.append((ts, Chat(name: o["name"] as? String ?? "", last: "", time: "", devicePub: dev, identityPub: id, isContact: true)))
+        }
+        for g in GroupStore.all() where !g.gone && g.key != chat.identityPub {
+            let ts = (Store.threadSummary(g.key).last?["ts"] as? NSNumber)?.doubleValue ?? 0
+            out.append((ts, Chat(name: g.name, last: "", time: "", identityPub: g.key, group: g.id)))
+        }
+        return out.sorted { $0.ts > $1.ts }.map { $0.chat }
+    }
+
+    /// Forward `m` to `c`: that chat opens and sends it, as a message sent there would go.
+    private func forward(_ m: Msg, to c: Chat) {
+        switch m.kind {
+        case .text: ComposeHandoff.put(c.identityPub, .forward(text: m.text, path: "", mime: "", asFile: false))
+        case .file: ComposeHandoff.put(c.identityPub, .forward(text: splitFileCaption(m.text).0, path: m.mediaPath, mime: m.mediaMime, asFile: true))
+        default:
+            let caption = m.text == "Photo" || m.text == "Video" ? "" : m.text // a photo's caption goes with it
+            ComposeHandoff.put(c.identityPub, .forward(text: caption, path: m.mediaPath, mime: m.mediaMime, asFile: false))
+        }
+        onOpenChat(c)
+    }
+
+    /// Opened for a private reply or to forward something: the reply waits in the message box; a
+    /// forwarded message goes at once.
+    private func takeHandoff() {
+        guard let h = ComposeHandoff.take(chat.identityPub) else { return }
+        switch h {
+        case .reply(let head):
+            replyTo = head
+            focusSoon()
+        case .forward(let text, let path, let mime, let asFile):
+            guard real, !leftGroup else { return }
+            if path.isEmpty {
+                draft = text
+                replyTo = ReplyHead(ref: nil, name: "", snippet: "", forwarded: true)
+                send()
+                return
+            }
+            // sending uses up the file it is given: send a copy, never the one kept in the other chat
+            let src = URL(fileURLWithPath: path)
+            let copy = FileManager.default.temporaryDirectory
+                .appendingPathComponent("fwd-\(UUID().uuidString)-\(safeFileName(src.lastPathComponent))")
+            guard (try? FileManager.default.copyItem(at: src, to: copy)) != nil else {
+                mediaError = "That's no longer on this phone"
+                return
+            }
+            if asFile { sendFile(copy, name: text.isEmpty ? src.lastPathComponent : text, mime: mime) }
+            else { sendMedia(copy, mime, text) }
+        }
+    }
+
     /// Pin `m` for `secs` seconds, or unpin it (nil) (Pins.swift): here at once, with the line "You pinned a
     /// message", then to the others in the chat as a sealed note, as a message goes.
     private func pinMessage(_ m: Msg, _ secs: Int64?) {
@@ -3980,7 +4259,11 @@ struct ConversationView: View {
             messages.append(Msg(text: line, incoming: false, time: nowTime(), state: .opened, sys: true))
         }
         refreshPinned()
-        let note = op.pin ? PinMark.pin(ref, until: op.until) : PinMark.unpin(ref)
+        sendNote(op.pin ? PinMark.pin(ref, until: op.until) : PinMark.unpin(ref))
+    }
+
+    /// A pin, unpin or reaction to the others in the chat, as a sealed note (Pins.swift, Respond.swift).
+    private func sendNote(_ note: String) {
         let seed = myIdentitySeed, card = myCard, me = myIdentityPub, devicePub = chat.devicePub
         if isGroup {
             guard let g = group, !g.gone else { return }
@@ -4005,24 +4288,25 @@ struct ConversationView: View {
         }
     }
 
-    private func sendToGroup(_ text: String) {
+    private func sendToGroup(_ text: String, head: ReplyHead? = nil) {
         guard let g = group, !g.gone else { mediaError = "You're no longer in this group"; return }
+        let raw = ReplyMark.wrap(head, text) // a reply carries its head in front of its text (Respond.swift)
         let to = groupRecipients(g, myIdentityPub)
         guard !to.isEmpty else { mediaError = "No one else is in this group yet"; return }
         let fast = fastMode
         let rv = timed.revealAt(Int64(Date().timeIntervalSince1970)), burn = timed.burn
         messages.append(Msg(text: text, incoming: false, time: nowTime(), state: .sealing, mode: fast ? "FAST" : "STRICT",
-                            revealAt: rv, burnAfter: burn))
+                            revealAt: rv, burnAfter: burn, quote: head))
         let idx = messages.count - 1
         draft = ""; timed = timed.cleared(); timerOpen = false
         let seed = myIdentitySeed, card = myCard, me = myIdentityPub
         let keys = Dictionary(to.map { ($0.identityPub, keyFor($0)) }, uniquingKeysWith: { a, _ in a })
         Task { @MainActor in
             let slot: Int64 = rv > 0 ? await finalizedSlot() : 0 // only needed for a reveal floor
-            let ids = await groupSendText(g, me: me, seed: seed, card: card, event: "msg", body: BurnMark.wrap(burn, text),
+            let ids = await groupSendText(g, me: me, seed: seed, card: card, event: "msg", body: BurnMark.wrap(burn, raw),
                                           fast: fast, revealAt: rv, destroyAt: 0, slot: slot,
                                           keyFor: { keys[$0.identityPub] ?? $0.devicePub })
-            if let sid = ids.first { Store.addThreadMsg(chat.identityPub, sid, text, false, burnAfter: burn) }
+            if let sid = ids.first { Store.addThreadMsg(chat.identityPub, sid, raw, false, burnAfter: burn) }
             if messages.indices.contains(idx) {
                 messages[idx].state = ids.isEmpty ? .sealing : .opened
                 messages[idx].sealedFor = ids.count == 1 ? "1 person" : "\(ids.count) people"
@@ -4047,24 +4331,28 @@ struct ConversationView: View {
         }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
+        // a reply (or a forwarded text) carries its head in front of the text (Respond.swift)
+        let head = replyTo
+        replyTo = nil
+        let raw = ReplyMark.wrap(head, text)
         if isGroup {
-            sendToGroup(text)
+            sendToGroup(text, head: head)
             return
         }
         let fast = fastMode
         // capture the one-shot clock for THIS message; a burn time travels sealed in front of the text
         let rv = timed.revealAt(Int64(Date().timeIntervalSince1970)), burn = timed.burn
-        let sealText = BurnMark.wrap(burn, text)
+        let sealText = BurnMark.wrap(burn, raw)
         // Sealed during a pause in typing? Then its chain record is already being made.
         presealTask?.cancel()
         var early: (task: Task<String?, Never>, aheadMs: Int)?
         if rv == 0 { early = preseal.take(sealText, fast: fast, destroyAt: 0) } else { preseal.reset() }
         messages.append(Msg(text: text, incoming: false, time: nowTime(), state: .sealing, read: false,
-                            mode: fast ? "FAST" : "STRICT", revealAt: rv, burnAfter: burn))
+                            mode: fast ? "FAST" : "STRICT", revealAt: rv, burnAfter: burn, quote: head))
         // persist the outgoing message immediately so it survives leaving/reopening the chat; it is
         // filed under its seal id once sealed (a read receipt names the seal).
         let localId = "out-\(UUID().uuidString)"
-        if real { Store.addThreadMsg(chat.identityPub, localId, text, false, burnAfter: burn) }
+        if real { Store.addThreadMsg(chat.identityPub, localId, raw, false, burnAfter: burn) }
         let idx = messages.count - 1
         draft = ""; timed = timed.cleared(); timerOpen = false // the clock is for one message
         Task { @MainActor in
@@ -4305,9 +4593,11 @@ private struct Bubble: View {
     /// Pinned in this chat (Pins.swift).
     var pinned = false
     var onDestroyed: () -> Void = {}
+    /// A reply's quote: who I am, the names this phone knows, and where a tap goes (Respond.swift).
+    var quote = QuoteHooks()
     @Environment(\.playVideo) private var playVideo
-    init(_ m: Msg, now: Int64 = 0, pinned: Bool = false, onDestroyed: @escaping () -> Void = {}) {
-        self.m = m; self.now = now; self.pinned = pinned; self.onDestroyed = onDestroyed
+    init(_ m: Msg, now: Int64 = 0, pinned: Bool = false, quote: QuoteHooks = QuoteHooks(), onDestroyed: @escaping () -> Void = {}) {
+        self.m = m; self.now = now; self.pinned = pinned; self.quote = quote; self.onDestroyed = onDestroyed
     }
     var body: some View {
         // Self-destruct: the burn plays on both sides. The countdown shows on mine, and on theirs too
@@ -4374,6 +4664,10 @@ private struct Bubble: View {
             // In a group: who sent it, in their own colour.
             if m.incoming && !m.from.isEmpty {
                 Text(m.from).font(.system(size: 13, weight: .semibold)).foregroundColor(avatarColor(m.from)).lineLimit(1)
+            }
+            // a reply: the message it answers; a forwarded message: "Forwarded" (Respond.swift)
+            if m.kind == .text, let q = m.quote {
+                QuoteBlock(h: q, me: quote.me, incoming: m.incoming, nameOf: quote.nameOf, onTap: quote.onTap)
             }
             content
         }
