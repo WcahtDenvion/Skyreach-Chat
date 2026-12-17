@@ -209,7 +209,8 @@ func clearWakeAlerts() {
     }
 }
 
-/// A call's wake-up: read the mailbox until the call's invite is here (MeetInvites → Calls).
+/// A call's wake-up: read the mailbox until the call's invite is here (MeetInvites → Calls), then
+/// on while it rings, so "they hung up" is read too: nothing wakes the phone for that.
 @MainActor final class PushWake {
     static let shared = PushWake()
     private var rooms = Set<String>()
@@ -221,16 +222,22 @@ func clearWakeAlerts() {
             syncLiveMeFromStore()
             let me = LiveMe.current
             let began = Date()
-            while !me.tag.isEmpty, Date().timeIntervalSince(began) < 15 {
-                // Only invites here: messages wait for the app's own read (the mailbox keeps them).
+            var rang = false
+            // Up to 15 s for the invite; once it rings, up to 60 s (a call rings for 45).
+            while !me.tag.isEmpty, Date().timeIntervalSince(began) < (rang ? 60 : 15) {
+                // Only invites and their ends here: messages wait for the app's own read (the mailbox keeps them).
                 for item in await fetchInboxAll(me.tag, me.devicePub) where item["meet"] != nil {
                     MeetInvites.shared.consider(item)
                 }
-                if Calls.shared.ringing?.room == room || !CallKitBridge.shared.waiting(room) { return }
+                if Calls.shared.ringing?.room == room {
+                    rang = true
+                } else if rang || !CallKitBridge.shared.waiting(room) {
+                    return // answered, declined, hung up or missed; or nothing to wait for
+                }
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
             }
             // Nothing to ring for (it ended, or the invite never came): the system's call goes.
-            CallKitBridge.shared.giveUp(room)
+            if !rang { CallKitBridge.shared.giveUp(room) }
         }
     }
 }

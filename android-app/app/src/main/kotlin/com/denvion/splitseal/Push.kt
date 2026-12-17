@@ -13,6 +13,7 @@ import com.google.firebase.FirebaseApp
 import com.google.firebase.messaging.FirebaseMessaging
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -21,6 +22,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
@@ -228,7 +230,17 @@ class RingService : Service() {
         }
         if (watch?.isActive != true) {
             watch = scope.launch {
+                // "They hung up" is a mailbox item, and nothing wakes the phone for it: read the
+                // mailbox while this rings (the app's own reads only run while it's on screen).
+                val ctx = applicationContext
+                val reader = launch(Dispatchers.IO) {
+                    while (isActive) {
+                        delay(RING_READ_EVERY_MS)
+                        runCatching { Mailbox.readOnce(ctx) }.onFailure { if (it !is CancellationException) Log.w(TAG, "read while ringing: ${it.message}") }
+                    }
+                }
                 Calls.ringing.combine(Calls.visible) { r, v -> r != null && !v }.first { !it }
+                reader.cancel()
                 done()
             }
         }
@@ -247,6 +259,8 @@ class RingService : Service() {
     }
 
     companion object {
+        private const val RING_READ_EVERY_MS = 1_500L
+
         /** False when Android won't allow it (then the notification rings on its own). */
         fun start(ctx: Context): Boolean = try {
             ContextCompat.startForegroundService(ctx, Intent(ctx, RingService::class.java))

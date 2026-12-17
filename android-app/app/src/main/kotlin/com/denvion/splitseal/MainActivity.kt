@@ -1443,7 +1443,7 @@ private const val CHAT_LIST_POLL_MILLIS = 2_000L
  *  seconds after it was sent, and any wait added on top shows up directly as delivery delay. */
 private const val FRESH_SEAL_MILLIS = 60_000L
 
-private fun nextAnchorRetry(previous: AnchorRetry?, sealId: String): AnchorRetry {
+private fun nextAnchorRetry(previous: AnchorRetry?, sealId: String, seenLately: Boolean = false): AnchorRetry {
     val now = System.currentTimeMillis()
     val attempts = (previous?.attempts ?: 0) + 1
     val firstSeen = previous?.firstSeenMillis ?: now
@@ -1453,7 +1453,9 @@ private fun nextAnchorRetry(previous: AnchorRetry?, sealId: String): AnchorRetry
     // mailbox while the app was running, under a minute ago: a message that was already there
     // when the app started (say, one whose anchor never landed) used to be retried on every
     // poll for the first minute of every chat opened, slowing every check.
-    val fresh = InboxSync.arrivedWithin(sealId, FRESH_SEAL_MILLIS) && now - firstSeen < FRESH_SEAL_MILLIS
+    // seenLately: first seen under a minute ago by any run of the app (Unopened), so one that came
+    // just before a wake-up started the app counts as fresh too.
+    val fresh = (InboxSync.arrivedWithin(sealId, FRESH_SEAL_MILLIS) || seenLately) && now - firstSeen < FRESH_SEAL_MILLIS
     val delay = if (fresh) 0L else {
         minOf(30_000L, 3_000L * (1L shl (attempts - 3).coerceIn(0, 4)))
     }
@@ -1594,20 +1596,72 @@ private suspend fun collectShares(sealId: String, bundle: JSONObject): String = 
  * a wake-up (Push.kt) runs it while the app is closed. One reader per app, so the two never
  * handle the same item at once.
  */
+/**
+ * When this phone first saw each message it can't open yet (its chain record hasn't landed),
+ * kept across restarts. A wake-up (Push.kt) starts a new process, in which everything in the
+ * mailbox looks "already there": the message that just came and an old one whose record never
+ * landed alike. First seen under a minute ago: on its way. Older: don't wait for it.
+ */
+private object Unopened {
+    private const val KEEP = 300
+    private const val KEY = "unopened_since"
+    @Volatile private var since: java.util.concurrent.ConcurrentHashMap<String, Long>? = null
+
+    private fun load(ctx: Context): java.util.concurrent.ConcurrentHashMap<String, Long> =
+        since ?: java.util.concurrent.ConcurrentHashMap<String, Long>().also { m ->
+            runCatching {
+                val o = JSONObject(ctx.getSharedPreferences("denvion", Context.MODE_PRIVATE).getString(KEY, null) ?: "{}")
+                for (k in o.keys()) m[k] = o.optLong(k)
+            }
+            since = m
+        }
+
+    private fun save(ctx: Context, m: Map<String, Long>) {
+        ctx.getSharedPreferences("denvion", Context.MODE_PRIVATE).edit()
+            .putString(KEY, JSONObject(m.toMap()).toString()).apply()
+    }
+
+    /** When it was first seen (ms): now, if this is the first time. */
+    fun firstSeen(ctx: Context, sealId: String): Long {
+        val m = load(ctx)
+        m[sealId]?.let { return it }
+        val now = System.currentTimeMillis()
+        m[sealId] = now
+        while (m.size > KEEP) m.entries.minByOrNull { it.value }?.let { m.remove(it.key) } ?: break
+        save(ctx, m)
+        return now
+    }
+
+    /** Opened, or turned away: nothing to wait for any more. */
+    fun done(ctx: Context, sealId: String) {
+        val m = load(ctx)
+        if (m.remove(sealId) != null) save(ctx, m)
+    }
+
+    fun onItsWay(sealId: String, now: Long): Boolean =
+        since?.get(sealId)?.let { now - it < FRESH_SEAL_MILLIS } ?: false
+}
+
 internal object Mailbox {
     private val lock = Mutex()
     private var tag = ""
     /** Also read by a video's download in the background (Prefetch): a thread-safe set. */
     private val seen: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
     private val anchors = HashMap<String, Long>()
-    private val retries = HashMap<String, AnchorRetry>()
+    /** Read outside the lock too (waiting), so thread-safe. */
+    private val retries = java.util.concurrent.ConcurrentHashMap<String, AnchorRetry>()
     /** Bumped when the store changed (a message, a receipt, a pin...): the chat list reads it again. */
     val changed = MutableStateFlow(0)
     /** Bumped when someone who messaged me became a contact. */
     val contactsChanged = MutableStateFlow(0)
 
-    /** Messages here whose chain record hasn't landed yet: worth reading again soon. */
-    val waiting: Boolean get() = retries.isNotEmpty()
+    /** A message here that came under a minute ago and whose chain record hasn't landed yet:
+     *  worth reading again soon. Not one whose record never landed (it would hold a wake-up
+     *  open for its whole time, every time). */
+    val waiting: Boolean get() {
+        val now = System.currentTimeMillis()
+        return retries.keys.any { Unopened.onItsWay(it, now) }
+    }
 
     /**
      * One read. `fresh`: first read of a run, so what a chat on screen opened meanwhile counts as
@@ -1673,15 +1727,19 @@ internal object Mailbox {
                 ?: withContext(Dispatchers.IO) { verifiedAnchorSlot(sealId, bundle.toString(), item.optJSONObject("anchor_proof")?.toString()) }
             if (anchorSlot < 0) {
                 seen.add(sealId)
+                retries.remove(sealId)
+                Unopened.done(ctx, sealId)
                 android.util.Log.w("SealPoll", "rejecting ${sealId.take(12)}: invalid chain anchor")
                 continue
             }
             if (anchorSlot == 0L) {
-                retries[sealId] = nextAnchorRetry(retry, sealId)
+                val lately = System.currentTimeMillis() - Unopened.firstSeen(ctx, sealId) < FRESH_SEAL_MILLIS
+                retries[sealId] = nextAnchorRetry(retry, sealId, lately)
                 continue // proof/transaction still pending; retry with bounded backoff
             }
             anchors[sealId] = anchorSlot
             retries.remove(sealId)
+            Unopened.done(ctx, sealId)
             // The signed leaf already tells us this item is deliberately time-locked. Do
             // not hammer gateways for keys they must refuse until the window opens.
             if (signedRevealAt(bundle) > System.currentTimeMillis() / 1000L) continue
@@ -1705,6 +1763,7 @@ internal object Mailbox {
                 senderParsed?.let { if (store.addContactFromCard(it)) newContacts = true }
             }
             fun notify(r: Routed, shown: String) {
+                came++
                 // A self-destructing message isn't put on the lock screen: it's for the chat.
                 val text = when (r.burnAfter) {
                     0L -> shown
