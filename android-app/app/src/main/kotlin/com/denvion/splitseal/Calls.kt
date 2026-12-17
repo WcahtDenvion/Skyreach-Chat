@@ -1,6 +1,7 @@
 package com.denvion.splitseal
 
 import android.Manifest
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -43,7 +44,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 //   the room; a call that is never answered ends after CALL_RING_S, and the callee's ring stops.
 // * Audio and video are encrypted on the phone with the call's own key, as a meeting's are: the
 //   node forwards frames it cannot open.
-// * Ringing needs the app running (it hears the invite on its own poll): there is no push service.
+// * The app hears an invite on its own poll while it runs; while it's closed, the relay wakes it
+//   (Push.kt, owner 2026-12-17) and RingService keeps it up while the call rings. A phone without
+//   Google's services rings only while the app runs, as before.
 // * The call history (the Calls tab) is only on this phone.
 
 private const val TAG = "Calls"
@@ -134,8 +137,8 @@ internal object Calls {
     /** The call ringing on this phone, or null. */
     val ringing = MutableStateFlow<MeetInvite?>(null)
     /** The app is on screen (MainActivity onStart / onStop): a ringing call then needs no notification. */
-    @Volatile var appVisible = false
-        private set
+    val visible = MutableStateFlow(false)
+    val appVisible: Boolean get() = visible.value
 
     private val ticker = Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "calls").apply { isDaemon = true } }
     private val ticking = AtomicBoolean(false)
@@ -214,7 +217,7 @@ internal object Calls {
         Log.i(TAG, "${inv.fromName} is calling (${inv.call})")
         ringing.value = inv
         CallRinger.start(ctx)
-        if (!appVisible) showIncoming(ctx, inv)
+        if (!appVisible) ringOffScreen(ctx, inv)
         if (friend != null) Thread({ sendCallReply(friend, inv.room, inv.call, "ringing") }, "call-reply").start()
         if (ticking.compareAndSet(false, true)) ticker.scheduleWithFixedDelay({ runCatching { tick() } }, 2, 2, TimeUnit.SECONDS)
     }
@@ -265,12 +268,18 @@ internal object Calls {
 
     // ── the app on screen or not (MainActivity) ──
 
-    fun onAppVisible(visible: Boolean) {
-        appVisible = visible
+    fun onAppVisible(on: Boolean) {
+        visible.value = on
         val ctx = app ?: return
         val inv = ringing.value ?: return
-        // leaving the app while it rings: the notification takes over (and back: the screen does)
-        if (visible) runCatching { NotificationManagerCompat.from(ctx).cancel(INCOMING_ID) } else showIncoming(ctx, inv)
+        // leaving the app while it rings: the notification takes over (and back: the screen does;
+        // RingService goes by itself)
+        if (on) runCatching { NotificationManagerCompat.from(ctx).cancel(INCOMING_ID) } else ringOffScreen(ctx, inv)
+    }
+
+    /** Ringing with the app off screen: RingService keeps it up and shows the call; if Android won't, the notification alone. */
+    private fun ringOffScreen(ctx: Context, inv: MeetInvite) {
+        if (!canNotify(ctx) || !RingService.start(ctx)) showIncoming(ctx, inv)
     }
 
     /** The incoming call's notification was tapped: Answer, or just open the ringing screen. */
@@ -291,7 +300,7 @@ internal object Calls {
 
     private const val CALL_CHANNEL = "denvion_calls"
     private const val MISSED_CHANNEL = "denvion_missed_calls"
-    private const val INCOMING_ID = 7101
+    const val INCOMING_ID = 7101
     private var missedSeq = 7200
     const val ACTION_CALL = "com.denvion.splitseal.CALL"
     const val ACTION_DECLINE = "com.denvion.splitseal.CALL_DECLINE"
@@ -330,8 +339,21 @@ internal object Calls {
     }
 
     /** "Maya · Incoming voice call", with Decline and Answer; full screen on a locked phone. */
-    private fun showIncoming(ctx: Context, inv: MeetInvite) {
+    fun showIncoming(ctx: Context, inv: MeetInvite) {
         if (!canNotify(ctx)) return
+        runCatching { NotificationManagerCompat.from(ctx).notify(INCOMING_ID, incomingNotification(ctx, inv)) }
+            .onFailure { Log.w(TAG, "no call notification: ${it.message}") }
+    }
+
+    /** RingService's notification: the call ringing now, or (it stopped meanwhile) a quiet one it removes at once. */
+    fun ringNotification(ctx: Context): Notification = ringing.value?.let { incomingNotification(ctx, it) }
+        ?: NotificationCompat.Builder(ctx, CALL_CHANNEL)
+            .setSmallIcon(android.R.drawable.sym_call_incoming)
+            .setContentTitle("Denvion")
+            .setSilent(true)
+            .build()
+
+    private fun incomingNotification(ctx: Context, inv: MeetInvite): Notification {
         val decline = PendingIntent.getBroadcast(
             ctx, 3,
             Intent(ctx, CallActionReceiver::class.java).setAction(ACTION_DECLINE).putExtra(EXTRA_ROOM, inv.room),
@@ -354,7 +376,7 @@ internal object Calls {
             .addAction(0, "Answer", openIntent(ctx, inv.room, "answer"))
             .setTimeoutAfter(CALL_RING_S * 1000)
             .build()
-        runCatching { NotificationManagerCompat.from(ctx).notify(INCOMING_ID, n) }.onFailure { Log.w(TAG, "no call notification: ${it.message}") }
+        return n
     }
 
     private fun notifyMissed(ctx: Context, inv: MeetInvite) {

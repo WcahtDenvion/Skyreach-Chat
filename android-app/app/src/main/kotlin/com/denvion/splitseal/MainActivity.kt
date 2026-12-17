@@ -118,6 +118,13 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import androidx.lifecycle.lifecycleScope
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -310,6 +317,9 @@ private fun isPermanentOpenFailure(reason: String): Boolean {
 // ─────────────────────── identity + contacts (persisted) ────────────────────
 internal data class Contact(val name: String, val address: String, val devicePub: String, val identityPub: String, val phone: String)
 
+/** One lock for every Store: the screens' and a wake-up's (Push.kt) never overwrite each other. */
+private val STORE_LOCK = Any()
+
 private class Store(ctx: Context) {
     private val p = ctx.getSharedPreferences("denvion", Context.MODE_PRIVATE)
     private val app: Context = ctx.applicationContext
@@ -425,7 +435,7 @@ private class Store(ctx: Context) {
         sys: Boolean = false,
         // Self-destruct counted from when it's first seen (TimedMessage.kt); 0 = none.
         burnAfter: Long = 0,
-    ): Boolean { synchronized(this) {
+    ): Boolean { synchronized(STORE_LOCK) {
         if (peer.isBlank()) return false
         val a = thread(peer)
         for (i in 0 until a.length()) if (a.getJSONObject(i).optString("id") == id) return false
@@ -454,7 +464,7 @@ private class Store(ctx: Context) {
     }
 
     /** Change one stored message in place (Edits.kt); false if it isn't there. */
-    fun changeThreadMsg(peer: String, id: String, change: (JSONObject) -> Unit): Boolean { synchronized(this) {
+    fun changeThreadMsg(peer: String, id: String, change: (JSONObject) -> Unit): Boolean { synchronized(STORE_LOCK) {
         if (peer.isBlank() || id.isBlank()) return false
         val a = thread(peer)
         for (i in 0 until a.length()) {
@@ -490,7 +500,7 @@ private class Store(ctx: Context) {
     }
 
     /** The opened-seal log keeps each message's text: an edited or deleted one's goes (Edits.kt). */
-    fun forgetInboxText(sealId: String) { synchronized(this) {
+    fun forgetInboxText(sealId: String) { synchronized(STORE_LOCK) {
         if (sealId.isBlank()) return
         val e = p.edit()
         var changed = false
@@ -525,7 +535,7 @@ private class Store(ctx: Context) {
     }
 
     /** I opened the chat: everything in it is seen. */
-    fun markThreadSeen(peer: String) { synchronized(this) {
+    fun markThreadSeen(peer: String) { synchronized(STORE_LOCK) {
         if (peer.isBlank()) return
         val a = thread(peer)
         var changed = false
@@ -619,7 +629,7 @@ private class Store(ctx: Context) {
      * than a local counter: the receipt travels with the seal id and nothing else identifies the
      * message on both devices.
      */
-    fun markThreadRead(peer: String, sealId: String): Boolean { synchronized(this) {
+    fun markThreadRead(peer: String, sealId: String): Boolean { synchronized(STORE_LOCK) {
         if (peer.isBlank() || sealId.isBlank()) return false
         val a = thread(peer)
         for (i in 0 until a.length()) {
@@ -652,7 +662,7 @@ private class Store(ctx: Context) {
     }
 
     /** Drop one message (a burnt one) from the durable transcript, by its seal id. */
-    fun removeThreadMsg(peer: String, id: String) { synchronized(this) {
+    fun removeThreadMsg(peer: String, id: String) { synchronized(STORE_LOCK) {
         if (peer.isBlank() || id.isBlank()) return
         val a = thread(peer)
         val keep = JSONArray()
@@ -664,7 +674,7 @@ private class Store(ctx: Context) {
     } }
 
     /** A self-destructing message was seen: its countdown runs to [destroyAt], or (view once) it is [viewed]. */
-    fun startThreadBurn(peer: String, id: String, destroyAt: Long, viewed: Boolean) { synchronized(this) {
+    fun startThreadBurn(peer: String, id: String, destroyAt: Long, viewed: Boolean) { synchronized(STORE_LOCK) {
         if (peer.isBlank() || id.isBlank()) return
         val a = thread(peer)
         for (i in 0 until a.length()) {
@@ -682,7 +692,7 @@ private class Store(ctx: Context) {
      * time ran out while the chat was closed (or scrolled away), which used to come back on reopen
      * just long enough to burn again. Returns their files, to delete.
      */
-    fun dropBurnt(peer: String): List<String> { synchronized(this) {
+    fun dropBurnt(peer: String): List<String> { synchronized(STORE_LOCK) {
         if (peer.isBlank()) return emptyList()
         val a = thread(peer)
         val keep = JSONArray()
@@ -1576,14 +1586,267 @@ private suspend fun collectShares(sealId: String, bundle: JSONObject): String = 
     all.toString()
 }
 
+// ─────────────────────── reading my mailbox (the chat list, and wake-ups) ───────────────────────
+
+/**
+ * Reading my mailbox when no chat is on screen: fetch → open → keep the sender as a contact I
+ * can reply to (from the card in the bundle) → store → notify. The chat list runs it every 2 s;
+ * a wake-up (Push.kt) runs it while the app is closed. One reader per app, so the two never
+ * handle the same item at once.
+ */
+internal object Mailbox {
+    private val lock = Mutex()
+    private var tag = ""
+    /** Also read by a video's download in the background (Prefetch): a thread-safe set. */
+    private val seen: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+    private val anchors = HashMap<String, Long>()
+    private val retries = HashMap<String, AnchorRetry>()
+    /** Bumped when the store changed (a message, a receipt, a pin...): the chat list reads it again. */
+    val changed = MutableStateFlow(0)
+    /** Bumped when someone who messaged me became a contact. */
+    val contactsChanged = MutableStateFlow(0)
+
+    /** Messages here whose chain record hasn't landed yet: worth reading again soon. */
+    val waiting: Boolean get() = retries.isNotEmpty()
+
+    /**
+     * One read. `fresh`: first read of a run, so what a chat on screen opened meanwhile counts as
+     * seen. Returns how many messages came (each one notified, unless it was taken back).
+     */
+    suspend fun readOnce(context: Context, fresh: Boolean = false): Int = lock.withLock {
+        val ctx = context.applicationContext
+        val store = Store(ctx)
+        val identity = store.identity() ?: return@withLock 0
+        val devicePub = identity.optString("device_pub")
+        val deviceSeed = identity.optString("device_seed")
+        val myIdentityPub = identity.optString("identity_pub")
+        val myTag = runCatching { JSONObject(SealCore.mailboxTag(devicePub)).optString("mailbox_tag") }.getOrDefault("")
+        if (myTag.isBlank()) return@withLock 0
+        if (myTag != tag) {
+            tag = myTag
+            seen.clear(); anchors.clear(); retries.clear()
+        }
+        if (fresh || seen.isEmpty()) store.inbox(myTag).let { s -> for (i in 0 until s.length()) seen.add(s.getJSONObject(i).optString("id")) }
+        val groupStore = GroupStore(ctx)
+        var storeChanged = false
+        var newContacts = false
+        var came = 0
+        val items = withContext(Dispatchers.IO) { fetchInboxAll(myTag, devicePub) }
+        for (item in items) {
+            val sealId = item.optString("seal_id")
+            // A read receipt, not a message: no bundle, nothing to open. Mark OUR sent
+            // message read and move on. Handled before the bundle check below, which would
+            // otherwise skip it silently.
+            item.optJSONObject("receipt")?.let { rc ->
+                if (sealId in seen) return@let
+                seen.add(sealId)
+                val readSeal = rc.optString("read_seal")
+                val by = rc.optString("by")
+                if (readSeal.isNotBlank() && by.isNotBlank() && store.markThreadRead(by, readSeal)) {
+                    storeChanged = true // refresh so the list reflects it
+                }
+            }
+            if (item.has("receipt")) continue
+            // "A video is on its way": start pulling its locked pieces down now.
+            if (item.has("prefetch")) {
+                Prefetch.consider(
+                    ctx, item, devicePub,
+                    loadContacts(store).map { it.identityPub }.toSet(),
+                ) { it in seen }
+                continue
+            }
+            // A meeting invite, or its end: Meet.kt
+            if (item.has("meet")) {
+                MeetInvites.consider(item)
+                continue
+            }
+            // A friend went live (or changed the key, or ended): Live.kt
+            if (item.has("live")) {
+                LiveInvites.consider(item)
+                continue
+            }
+            val bundle = item.optJSONObject("bundle") ?: continue
+            if (sealId.isBlank() || sealId in seen) continue
+            val retry = retries[sealId]
+            if (retry != null && System.currentTimeMillis() < retry.retryAtMillis) continue
+            val anchorSlot = anchors[sealId]
+                ?: withContext(Dispatchers.IO) { verifiedAnchorSlot(sealId, bundle.toString(), item.optJSONObject("anchor_proof")?.toString()) }
+            if (anchorSlot < 0) {
+                seen.add(sealId)
+                android.util.Log.w("SealPoll", "rejecting ${sealId.take(12)}: invalid chain anchor")
+                continue
+            }
+            if (anchorSlot == 0L) {
+                retries[sealId] = nextAnchorRetry(retry, sealId)
+                continue // proof/transaction still pending; retry with bounded backoff
+            }
+            anchors[sealId] = anchorSlot
+            retries.remove(sealId)
+            // The signed leaf already tells us this item is deliberately time-locked. Do
+            // not hammer gateways for keys they must refuse until the window opens.
+            if (signedRevealAt(bundle) > System.currentTimeMillis() / 1000L) continue
+            val shares = withContext(Dispatchers.IO) { collectShares(sealId, bundle) }
+
+            val sender = bundle.optString("sender_id_pub")
+            var senderName = "New message"
+            val senderCard = bundle.optString("sender_card")
+            var senderParsed: JSONObject? = null
+            if (senderCard.isNotBlank()) {
+                val parsed = runCatching { JSONObject(SealCore.parseCard(senderCard)) }.getOrNull()
+                if (parsed != null && parsed.optBoolean("ok")) {
+                    senderName = parsed.optString("name").ifBlank { senderName }
+                    senderParsed = parsed
+                }
+            }
+            // Someone who messages me becomes a contact I can reply to; everyone in a group
+            // I'm in does not.
+            fun keepSender(r: Routed) {
+                if (r.group != null) return
+                senderParsed?.let { if (store.addContactFromCard(it)) newContacts = true }
+            }
+            fun notify(r: Routed, shown: String) {
+                // A self-destructing message isn't put on the lock screen: it's for the chat.
+                val text = when (r.burnAfter) {
+                    0L -> shown
+                    BURN_VIEW_ONCE -> "👁 View-once message"
+                    else -> "💥 Disappearing message"
+                }
+                if (r.group == null) notifyMessage(ctx, senderName, text, sealId)
+                else notifyMessage(ctx, r.group.name, if (r.sys) text else "${r.fromName}: $text", sealId)
+            }
+
+            // Media must use the manifest/chunk path. The text opener deliberately refuses
+            // it, so handling it here is what lets photos arrive while the chat is closed.
+            if (bundle.optJSONObject("signed_leaf")?.optJSONObject("leaf")?.optString("content_type") == "Media") {
+                val got = withContext(Dispatchers.IO) {
+                    receiveMedia(ctx, deviceSeed, sealId, bundle.toString(), shares, 0L)
+                }
+                if (got != null) {
+                    seen.add(sealId)
+                    val r = routeIncoming(groupStore, store, myIdentityPub, sender, senderName, got.caption)
+                    if (r == null) {
+                        runCatching { java.io.File(got.path).delete() }
+                        continue
+                    }
+                    keepSender(r)
+                    val asFile = got.kind == "file" || isFileMime(got.mime)
+                    val label = if (asFile) splitFileCaption(r.text).first
+                    else r.text.ifBlank { if (got.mime.startsWith("video")) "Video" else "Photo" }
+                    if (store.addInbox(myTag, sealId, keptText(label, r.burnAfter, bundle.optLong("destroy_at")), r.key)) {
+                        store.addThreadMsg(
+                            r.key, sealId, label, true,
+                            media = got.path, mime = got.mime,
+                            destroyAt = bundle.optLong("destroy_at"), asFile = asFile,
+                            from = r.from, fromName = r.fromName, burnAfter = r.burnAfter,
+                        )
+                        // not if a delete for everyone was waiting for it (Edits.kt)
+                        if (store.threadMsg(r.key, sealId)?.optBoolean("deleted") != true) notify(r, label)
+                    }
+                    storeChanged = true
+                }
+                continue
+            }
+
+            val opened = runCatching {
+                withContext(Dispatchers.IO) { JSONObject(SealCore.openReceived(deviceSeed, bundle.toString(), shares)) }
+            }.getOrNull()
+            if (opened != null && opened.optBoolean("ok")) {
+                seen.add(sealId)
+                android.util.Log.i("SealPoll", "chat list opened ${sealId.take(12)}")
+                val r = routeIncoming(groupStore, store, myIdentityPub, sender, senderName, opened.optString("plaintext"))
+                    ?: continue
+                keepSender(r)
+                // a pin or unpin (Pins.kt): onto the chat's pins, not a message
+                val pinOp = PinMark.parse(r.text)
+                if (pinOp != null) {
+                    if (store.addInbox(myTag, sealId, "", r.key)) {
+                        applyPinOp(store, r.key, pinOp, sender, myIdentityPub, r.fromName.ifBlank { knownName(store, sender, senderName.ifBlank { "Someone" }) }, "pin-$sealId")
+                    }
+                    storeChanged = true
+                    continue
+                }
+                // a reaction (Respond.kt): onto the chat's reactions, not a message
+                val reactOp = ReactMark.parse(r.text)
+                if (reactOp != null) {
+                    if (store.addInbox(myTag, sealId, "", r.key)) applyReactOp(store, r.key, reactOp, sender, myIdentityPub)
+                    storeChanged = true
+                    continue
+                }
+                // an edit or a delete for everyone (Edits.kt): onto the message it names, not a message
+                val changeOp = ChangeMark.parse(r.text)
+                if (changeOp != null) {
+                    if (store.addInbox(myTag, sealId, "", r.key)) applyChangeOp(store, r.key, changeOp, sender, myIdentityPub)
+                    storeChanged = true
+                    continue
+                }
+                val text = r.text
+                if (store.addInbox(myTag, sealId, keptText(text, r.burnAfter, bundle.optLong("destroy_at")), r.key)) {
+                    // Carry the destroy deadline, or a self-destructing text received while
+                    // the chat is closed is persisted with destroyAt = 0 and never burns.
+                    store.addThreadMsg(
+                        r.key, sealId, text, true, destroyAt = bundle.optLong("destroy_at"),
+                        from = r.from, fromName = r.fromName, sys = r.sys, burnAfter = r.burnAfter,
+                    )
+                    // as it is now: deleted (nothing to say) or edited, if a change was waiting for it (Edits.kt)
+                    val stored = store.threadMsg(r.key, sealId)
+                    if (stored?.optBoolean("deleted") != true) notify(r, ReplyMark.body(stored?.optString("text") ?: text))
+                }
+                storeChanged = true
+            }
+        }
+        if (storeChanged) changed.update { it + 1 }
+        if (newContacts) {
+            syncLiveMe(ctx)
+            contactsChanged.update { it + 1 }
+        }
+        came
+    }
+}
+
+/** The live, meeting and call code's view of me, my contacts and my groups (Live.kt LiveMe), from the store. */
+internal fun syncLiveMe(context: Context) {
+    val ctx = context.applicationContext
+    val store = Store(ctx)
+    val identity = store.identity() ?: return
+    LiveMe.identitySeed = identity.optString("identity_seed")
+    LiveMe.identityPub = identity.optString("identity_pub")
+    LiveMe.deviceSeed = identity.optString("device_seed")
+    LiveMe.devicePub = identity.optString("device_pub")
+    LiveMe.name = identity.optString("name")
+    LiveMe.tag = runCatching { JSONObject(SealCore.mailboxTag(LiveMe.devicePub)).optString("mailbox_tag") }.getOrDefault("")
+    LiveMe.friends = loadContacts(store).filter { it.devicePub.isNotBlank() && it.identityPub.isNotBlank() }
+        .distinctBy { it.identityPub }
+        .map { LiveFriend(it.name, it.identityPub, it.devicePub) }
+    LiveMe.groups = runCatching { GroupStore(ctx).all() }.getOrDefault(LiveMe.groups)
+}
+
+/** What the app sets up when it starts, with a screen or without one (a wake-up starts it: Push.kt). */
+internal object AppBoot {
+    @Volatile private var done = false
+
+    fun ensure(context: Context) = synchronized(this) {
+        if (done) return@synchronized
+        val ctx = context.applicationContext
+        Server.configure(ctx, Store(ctx).serverHost()) // apply settings + start validator discovery
+        LiveBans.load(ctx)
+        ensureNotifChannel(ctx)
+        Calls.init(ctx)
+        syncLiveMe(ctx)
+        done = true
+    }
+}
+
 // ─────────────────────────────── activity ───────────────────────────────────
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        Server.configure(this, Store(this).serverHost()) // apply settings + start validator discovery
-        LiveBans.load(this)
-        ensureNotifChannel(this)
-        Calls.init(this)
+        // settings, validator discovery, notification channels, calls, LiveMe: shared with a wake-up (Push.kt)
+        AppBoot.ensure(this)
+        // A call rings over the lock screen; once nothing rings and no call is on, the app goes back behind it.
+        if (intent?.action == Calls.ACTION_CALL) overLockScreen(true)
+        lifecycleScope.launch {
+            combine(Calls.ringing, MeetHost.current) { r, m -> r != null || m != null }.collect { on -> if (!on) overLockScreen(false) }
+        }
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
             runCatching { requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1001) }
         }
@@ -1598,7 +1861,20 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: android.content.Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (intent.action == Calls.ACTION_CALL) overLockScreen(true)
         Calls.fromIntent(this, intent)
+    }
+
+    /** Shown over the lock screen (and the screen turned on), for a call only. */
+    private fun overLockScreen(on: Boolean) {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(on)
+            setTurnScreenOn(on)
+        } else {
+            @Suppress("DEPRECATION")
+            val flags = android.view.WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or android.view.WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+            if (on) window.addFlags(flags) else window.clearFlags(flags)
+        }
     }
 
     // While the app is on screen a ringing call shows full screen; when it isn't, a notification rings.
@@ -1684,6 +1960,8 @@ private fun App(proto: String) {
         if (dp.isBlank()) "" else runCatching { JSONObject(SealCore.mailboxTag(dp)).optString("mailbox_tag") }.getOrDefault("")
     }
     var openChat by remember { mutableStateOf<Chat?>(null) }
+    // tell the relays where to wake this phone while the app is closed (Push.kt)
+    LaunchedEffect(myTag) { if (myTag.isNotBlank()) PushReg.refresh(ctx) }
 
     // ── Squad live (Live.kt) ──
     LaunchedEffect(identity, myTag) {
@@ -1797,181 +2075,19 @@ private fun App(proto: String) {
     }
 
     // ── Always-on inbox poll (whenever no chat is on screen) ──
-    // Receive messages even when the specific chat isn't open: fetch → open → auto-create the
-    // sender as a replyable contact (from the card embedded in the bundle) → store → notify.
-    val seenGlobal = remember { mutableSetOf<String>() }
-    val verifiedAnchorsGlobal = remember { mutableMapOf<String, Long>() }
-    val anchorRetriesGlobal = remember { mutableMapOf<String, AnchorRetry>() }
+    // Receive messages even when the specific chat isn't open (Mailbox, below): the same reader a
+    // wake-up uses while the app is closed (Push.kt).
     LaunchedEffect(chatOnScreen, myTag) {
         if (chatOnScreen || myTag.isBlank()) return@LaunchedEffect
-        store.inbox(myTag).let { s -> for (i in 0 until s.length()) seenGlobal.add(s.getJSONObject(i).optString("id")) }
+        var fresh = true
         while (true) { // stopped by the key changing: a chat came on screen
-            val items = withContext(Dispatchers.IO) { fetchInboxAll(myTag, identity.optString("device_pub")) }
-            for (item in items) {
-                val sealId = item.optString("seal_id")
-                // A read receipt, not a message: no bundle, nothing to open. Mark OUR sent
-                // message read and move on. Handled before the bundle check below, which would
-                // otherwise skip it silently.
-                item.optJSONObject("receipt")?.let { rc ->
-                    if (sealId in seenGlobal) return@let
-                    seenGlobal.add(sealId)
-                    val readSeal = rc.optString("read_seal")
-                    val by = rc.optString("by")
-                    if (readSeal.isNotBlank() && by.isNotBlank() && store.markThreadRead(by, readSeal)) {
-                        listTick++ // refresh so the list reflects it
-                    }
-                }
-                if (item.has("receipt")) continue
-                // "A video is on its way": start pulling its locked pieces down now.
-                if (item.has("prefetch")) {
-                    Prefetch.consider(
-                        ctx, item, identity.optString("device_pub"),
-                        contacts.map { it.identityPub }.toSet(),
-                    ) { it in seenGlobal }
-                    continue
-                }
-                // A meeting invite, or its end: Meet.kt
-                if (item.has("meet")) {
-                    MeetInvites.consider(item)
-                    continue
-                }
-                // A friend went live (or changed the key, or ended): Live.kt
-                if (item.has("live")) {
-                    LiveInvites.consider(item)
-                    continue
-                }
-                val bundle = item.optJSONObject("bundle") ?: continue
-                if (sealId.isBlank() || sealId in seenGlobal) continue
-                val retry = anchorRetriesGlobal[sealId]
-                if (retry != null && System.currentTimeMillis() < retry.retryAtMillis) continue
-                val anchorSlot = verifiedAnchorsGlobal[sealId]
-                    ?: withContext(Dispatchers.IO) { verifiedAnchorSlot(sealId, bundle.toString(), item.optJSONObject("anchor_proof")?.toString()) }
-                if (anchorSlot < 0) {
-                    seenGlobal.add(sealId)
-                    android.util.Log.w("SealPoll", "rejecting ${sealId.take(12)}: invalid chain anchor")
-                    continue
-                }
-                if (anchorSlot == 0L) {
-                    anchorRetriesGlobal[sealId] = nextAnchorRetry(retry, sealId)
-                    continue // proof/transaction still pending; retry with bounded backoff
-                }
-                verifiedAnchorsGlobal[sealId] = anchorSlot
-                anchorRetriesGlobal.remove(sealId)
-                // The signed leaf already tells us this item is deliberately time-locked. Do
-                // not hammer gateways for keys they must refuse until the window opens.
-                if (signedRevealAt(bundle) > System.currentTimeMillis() / 1000L) continue
-                val shares = withContext(Dispatchers.IO) { collectShares(sealId, bundle) }
-
-                val sender = bundle.optString("sender_id_pub")
-                var senderName = "New message"
-                val senderCard = bundle.optString("sender_card")
-                var senderParsed: JSONObject? = null
-                if (senderCard.isNotBlank()) {
-                    val parsed = runCatching { JSONObject(SealCore.parseCard(senderCard)) }.getOrNull()
-                    if (parsed != null && parsed.optBoolean("ok")) {
-                        senderName = parsed.optString("name").ifBlank { senderName }
-                        senderParsed = parsed
-                    }
-                }
-                // Someone who messages me becomes a contact I can reply to; everyone in a group
-                // I'm in does not.
-                fun keepSender(r: Routed) {
-                    if (r.group != null) return
-                    senderParsed?.let { if (store.addContactFromCard(it)) contacts = loadContacts(store) }
-                }
-                fun notify(r: Routed, shown: String) {
-                    // A self-destructing message isn't put on the lock screen: it's for the chat.
-                    val text = when (r.burnAfter) {
-                        0L -> shown
-                        BURN_VIEW_ONCE -> "👁 View-once message"
-                        else -> "💥 Disappearing message"
-                    }
-                    if (r.group == null) notifyMessage(ctx, senderName, text, sealId)
-                    else notifyMessage(ctx, r.group.name, if (r.sys) text else "${r.fromName}: $text", sealId)
-                }
-
-                // Media must use the manifest/chunk path. The text opener deliberately refuses
-                // it, so handling it here is what lets photos arrive while the chat is closed.
-                if (bundle.optJSONObject("signed_leaf")?.optJSONObject("leaf")?.optString("content_type") == "Media") {
-                    val got = withContext(Dispatchers.IO) {
-                        receiveMedia(ctx, identity.optString("device_seed"), sealId, bundle.toString(), shares, 0L)
-                    }
-                    if (got != null) {
-                        seenGlobal.add(sealId)
-                        val r = routeIncoming(groupStore, store, myIdentityPub, sender, senderName, got.caption)
-                        if (r == null) {
-                            runCatching { java.io.File(got.path).delete() }
-                            continue
-                        }
-                        keepSender(r)
-                        val asFile = got.kind == "file" || isFileMime(got.mime)
-                        val label = if (asFile) splitFileCaption(r.text).first
-                        else r.text.ifBlank { if (got.mime.startsWith("video")) "Video" else "Photo" }
-                        if (store.addInbox(myTag, sealId, keptText(label, r.burnAfter, bundle.optLong("destroy_at")), r.key)) {
-                            store.addThreadMsg(
-                                r.key, sealId, label, true,
-                                media = got.path, mime = got.mime,
-                                destroyAt = bundle.optLong("destroy_at"), asFile = asFile,
-                                from = r.from, fromName = r.fromName, burnAfter = r.burnAfter,
-                            )
-                            // not if a delete for everyone was waiting for it (Edits.kt)
-                            if (store.threadMsg(r.key, sealId)?.optBoolean("deleted") != true) notify(r, label)
-                        }
-                        listTick++
-                    }
-                    continue
-                }
-
-                val opened = runCatching {
-                    withContext(Dispatchers.IO) { JSONObject(SealCore.openReceived(identity.optString("device_seed"), bundle.toString(), shares)) }
-                }.getOrNull()
-                if (opened != null && opened.optBoolean("ok")) {
-                    seenGlobal.add(sealId)
-                    android.util.Log.i("SealPoll", "chat list opened ${sealId.take(12)}")
-                    val r = routeIncoming(groupStore, store, myIdentityPub, sender, senderName, opened.optString("plaintext"))
-                        ?: continue
-                    keepSender(r)
-                    // a pin or unpin (Pins.kt): onto the chat's pins, not a message
-                    val pinOp = PinMark.parse(r.text)
-                    if (pinOp != null) {
-                        if (store.addInbox(myTag, sealId, "", r.key)) {
-                            applyPinOp(store, r.key, pinOp, sender, myIdentityPub, r.fromName.ifBlank { knownName(store, sender, senderName.ifBlank { "Someone" }) }, "pin-$sealId")
-                        }
-                        listTick++
-                        continue
-                    }
-                    // a reaction (Respond.kt): onto the chat's reactions, not a message
-                    val reactOp = ReactMark.parse(r.text)
-                    if (reactOp != null) {
-                        if (store.addInbox(myTag, sealId, "", r.key)) applyReactOp(store, r.key, reactOp, sender, myIdentityPub)
-                        listTick++
-                        continue
-                    }
-                    // an edit or a delete for everyone (Edits.kt): onto the message it names, not a message
-                    val changeOp = ChangeMark.parse(r.text)
-                    if (changeOp != null) {
-                        if (store.addInbox(myTag, sealId, "", r.key)) applyChangeOp(store, r.key, changeOp, sender, myIdentityPub)
-                        listTick++
-                        continue
-                    }
-                    val text = r.text
-                    if (store.addInbox(myTag, sealId, keptText(text, r.burnAfter, bundle.optLong("destroy_at")), r.key)) {
-                        // Carry the destroy deadline, or a self-destructing text received while
-                        // the chat is closed is persisted with destroyAt = 0 and never burns.
-                        store.addThreadMsg(
-                            r.key, sealId, text, true, destroyAt = bundle.optLong("destroy_at"),
-                            from = r.from, fromName = r.fromName, sys = r.sys, burnAfter = r.burnAfter,
-                        )
-                        // as it is now: deleted (nothing to say) or edited, if a change was waiting for it (Edits.kt)
-                        val stored = store.threadMsg(r.key, sealId)
-                        if (stored?.optBoolean("deleted") != true) notify(r, ReplyMark.body(stored?.optString("text") ?: text))
-                    }
-                    listTick++
-                }
-            }
+            Mailbox.readOnce(ctx, fresh)
+            fresh = false
             delay(CHAT_LIST_POLL_MILLIS)
         }
     }
+    LaunchedEffect(Unit) { Mailbox.changed.drop(1).collect { listTick++ } }
+    LaunchedEffect(Unit) { Mailbox.contactsChanged.drop(1).collect { contacts = loadContacts(store) } }
     var tab by remember { mutableStateOf(TAB_CHATS) }
     var showNew by remember { mutableStateOf(false) }
     var scanned by remember { mutableStateOf<JSONObject?>(null) }

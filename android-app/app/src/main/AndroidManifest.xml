@@ -28,6 +28,10 @@
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+    <!-- A call ringing while the app is closed (Push.kt RingService): the app stays up while it
+         rings, as a phone app that manages its own calls. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_PHONE_CALL" />
+    <uses-permission android:name="android.permission.MANAGE_OWN_CALLS" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 
     <application
@@ -58,6 +62,21 @@
             android:name=".MeetService"
             android:exported="false"
             android:foregroundServiceType="camera|microphone|mediaProjection" />
+
+        <!-- Wake-ups from the relay through Google (Push.kt): empty, "something came". -->
+        <service
+            android:name=".PushService"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+            </intent-filter>
+        </service>
+
+        <!-- Keeps the app up while a call rings with the app closed (Push.kt). -->
+        <service
+            android:name=".RingService"
+            android:exported="false"
+            android:foregroundServiceType="phoneCall" />
 
         <!-- Decline on an incoming call's notification. Not exported: only the app's notification sends it. -->
         <receiver

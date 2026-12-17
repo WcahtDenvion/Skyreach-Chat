@@ -24,6 +24,12 @@ targets:
       - path: SplitSeal
     dependencies:
       - package: WebRTC
+    # Push (Push.swift): Apple's push service. Xcode sets "production" when the app is exported
+    # for the App Store / TestFlight. The App ID needs Push Notifications on (Apple Developer).
+    entitlements:
+      path: SplitSeal/SplitSeal.entitlements
+      properties:
+        aps-environment: development
     # The five backend services (relay/gateways/directory) are plain http on a raw IP and the
     # host is user-configurable in Settings, so no NSExceptionDomains entry can cover it.
     # Without this, ATS silently kills every URLSession call: sends hang on "Sealing…" and the
@@ -35,8 +41,10 @@ targets:
           NSAllowsArbitraryLoads: true
         # A live or a meeting keeps going (microphone, chat, uploads) when I leave the app:
         # recording sound in the background keeps the app running. The camera still stops.
+        # voip: a call's wake-up through Apple (Push.swift: PushKit + CallKit).
         UIBackgroundModes:
           - audio
+          - voip
     settings:
       base:
         PRODUCT_NAME: SplitSeal

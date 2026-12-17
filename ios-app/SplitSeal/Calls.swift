@@ -16,8 +16,9 @@ import UserNotifications
 //   (meta "re"): old apps drop them. An old app shows the call as a meeting invite it can join.
 // * Hanging up tells the other phone (["bye": 1] under the meeting key) and, from the caller, ends
 //   the room; a call that is never answered ends after CALL_RING_S, and the callee's ring stops.
-// * Ringing needs the app running (it hears the invite on its own poll): there is no push service,
-//   so a phone whose app is closed or suspended doesn't ring.
+// * The app hears an invite on its own poll while it runs; while it's closed or suspended, the
+//   relay wakes it (Push.swift, owner 2026-12-17) and the system's call screen rings (CallKit).
+//   Where CallKit isn't there (the simulator) the app rings itself, as before.
 // * The call history (the Calls tab) is only on this phone.
 
 let CALL_VOICE = "voice"
@@ -86,6 +87,9 @@ struct CallEntry: Codable, Identifiable, Equatable {
     static let shared = Calls()
     /// The call ringing on this phone, or nil.
     @Published private(set) var ringing: MeetInvite?
+    /// The room of the call ringing on the system's call screen (Push.swift CallKitBridge): the
+    /// app's own ringing screen, ring and notification stay away.
+    @Published private(set) var onSystem: String?
     /// The app is on screen (scene active): a ringing call then needs no notification.
     private(set) var appVisible = true
     private var ticker: Task<Void, Never>?
@@ -136,6 +140,7 @@ struct CallEntry: Codable, Identifiable, Equatable {
 
     /// Over (either end): how long it lasted, or why no one talked.
     func ended(_ s: MeetSession) {
+        CallKitBridge.shared.end(s.room, .remote) // an answered call on the system's call screen
         let since = s.connectedSince
         let outcome = s.callOutcome
         CallLog.shared.update(s.room) { e in
@@ -153,13 +158,17 @@ struct CallEntry: Codable, Identifiable, Equatable {
     /// A call's invite came in (MeetInvites.consider).
     func incoming(_ inv: MeetInvite) {
         // seen before (the app was restarted and the mailbox still has it): nothing new
-        if CallLog.shared.has(inv.room) { return }
+        if CallLog.shared.has(inv.room) {
+            CallKitBridge.shared.giveUp(inv.room) // a wake-up for it: nothing rings
+            return
+        }
         CallLog.shared.put(CallEntry(id: inv.room, peer: inv.from, name: inv.fromName, video: inv.call == CALL_VIDEO, out: false,
                                      outcome: "missed", at: Double(inv.invitedAt)))
         let friend = LiveMe.current.friends.first { $0.identityPub == inv.from }
         if !inv.ringing {
             // it reached me after it had stopped ringing (the app wasn't running)
             MeetInvites.shared.dismiss(inv)
+            CallKitBridge.shared.end(inv.room, .missed)
             if inv.age < 600 { notifyMissed(inv) }
             return
         }
@@ -167,6 +176,7 @@ struct CallEntry: Codable, Identifiable, Equatable {
         if busy {
             print("Calls: \(inv.fromName) called while I'm busy")
             MeetInvites.shared.dismiss(inv)
+            CallKitBridge.shared.end(inv.room, .missed)
             if let friend {
                 let (room, call) = (inv.room, inv.call)
                 Task.detached { await sendCallReply(friend, room: room, call: call, re: "busy") }
@@ -176,8 +186,16 @@ struct CallEntry: Codable, Identifiable, Equatable {
         }
         print("Calls: \(inv.fromName) is calling (\(inv.call))")
         ringing = inv
-        CallRinger.shared.start()
-        if !appVisible { showIncoming(inv) }
+        // the system's call screen rings; where it can't, the app does
+        CallKitBridge.shared.report(inv) { [weak self] system in
+            guard let self, self.ringing?.room == inv.room else { return }
+            if system {
+                self.onSystem = inv.room
+            } else {
+                CallRinger.shared.start()
+                if !self.appVisible { self.showIncoming(inv) }
+            }
+        }
         if let friend {
             let (room, call) = (inv.room, inv.call)
             Task.detached { await sendCallReply(friend, room: room, call: call, re: "ringing") }
@@ -203,6 +221,7 @@ struct CallEntry: Codable, Identifiable, Equatable {
 
     func decline(_ inv: MeetInvite) {
         stopRinging(inv.room)
+        CallKitBridge.shared.end(inv.room, .declined)
         MeetInvites.shared.dismiss(inv)
         CallLog.shared.update(inv.room) { $0.outcome = "declined" }
         guard let friend = LiveMe.current.friends.first(where: { $0.identityPub == inv.from }) else { return }
@@ -212,6 +231,7 @@ struct CallEntry: Codable, Identifiable, Equatable {
 
     /// The caller hung up (or gave up) before I answered.
     func cancelled(_ room: String) {
+        CallKitBridge.shared.end(room, .remote)
         guard let inv = ringing, inv.room == room else { return }
         stopRinging(room)
         notifyMissed(inv)
@@ -232,16 +252,18 @@ struct CallEntry: Codable, Identifiable, Equatable {
         if !inv.ringing {
             // no answer here in time
             stopRinging(inv.room)
+            CallKitBridge.shared.end(inv.room, .missed)
             MeetInvites.shared.dismiss(inv)
             notifyMissed(inv)
             return
         }
-        CallRinger.shared.buzz()
+        if onSystem != inv.room { CallRinger.shared.buzz() }
     }
 
     private func stopRinging(_ room: String) {
         guard let inv = ringing, inv.room == room else { return }
         ringing = nil
+        onSystem = nil
         CallRinger.shared.stop()
         UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["call-\(room)"])
         UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ["call-\(room)"])
@@ -255,7 +277,7 @@ struct CallEntry: Codable, Identifiable, Equatable {
         // leaving the app while it rings: the notification takes over (and back: the screen does)
         if visible {
             UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["call-\(inv.room)"])
-        } else {
+        } else if onSystem != inv.room {
             showIncoming(inv)
         }
     }

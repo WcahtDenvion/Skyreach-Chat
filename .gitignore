@@ -10,6 +10,8 @@ android-app/app/build/
 android-app/local.properties
 android-app/app/src/main/jniLibs/
 android-app/captures/
+# Firebase settings for push (owner's project): kept out of git
+android-app/app/google-services.json
 *.apk
 *.aab
 

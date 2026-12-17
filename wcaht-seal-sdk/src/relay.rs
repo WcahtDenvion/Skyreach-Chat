@@ -18,6 +18,7 @@
 //!   GET  /pending/<seal_id>           → {hashes, done, cancelled}: what the recipient prefetches
 //!   POST /lives                       a signed public-live card (seal_core::public_live), kept 40 s
 //!   GET  /lives                       → {lives: [cards]}: the public lives anyone can watch now
+//!   POST /push/challenge, /push/register   wake a phone whose app is closed (push.rs)
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write as _};
@@ -57,6 +58,8 @@ struct Relay {
     /// Public lives ("anyone on Denvion"): stream hex -> its newest signed card. Memory only,
     /// like typing notes: the streamer posts to every relay and repeats it every few seconds.
     lives: Mutex<HashMap<String, LiveCard>>,
+    /// Wake-ups for phones whose app is closed (push.rs).
+    push: Arc<crate::push::Push>,
 }
 
 /// A public live's card, as this relay keeps it.
@@ -157,6 +160,7 @@ pub fn serve_relay(addr: &str) -> Result<()> {
     println!("relay: {workers} worker threads; media kept {blob_days} days");
 
     let (replicate_tx, replicate_rx) = std::sync::mpsc::channel::<String>();
+    let push = crate::push::Push::start(&data_dir, &peers);
     let relay = Arc::new(Relay {
         store: Arc::new(Mutex::new(HashMap::new())),
         inbox,
@@ -177,6 +181,7 @@ pub fn serve_relay(addr: &str) -> Result<()> {
         pending: Mutex::new(HashMap::new()),
         typing: Mutex::new(HashMap::new()),
         lives: Mutex::new(HashMap::new()),
+        push,
     });
 
     // Copy new blobs to the peers, two at a time, off the request path.
@@ -360,6 +365,9 @@ fn handle_request(relay: &Relay, mut req: tiny_http::Request) {
                         *relay.total.lock().unwrap() += 1;
                         let minute = (now_unix() / 60) * 60;
                         *relay.buckets.lock().unwrap().entry(minute).or_default() += 1;
+                        // its phone's app may be closed: wake it (push.rs). Gossiped items too:
+                        // the sender may have reached only another relay.
+                        relay.push.on_item(&tag, &buf);
                         if !from_gossip {
                             if let Some(c) = &relay.gossip_http {
                                 gossip(c.clone(), relay.peers.clone(), tag.clone(), buf.clone()); // spread to peers
@@ -459,6 +467,15 @@ fn handle_request(relay: &Relay, mut req: tiny_http::Request) {
             Ok(buf) if buf.len() > seal_core::public_live::MAX_CARD => (413, json_err("card too big")),
             Ok(buf) => post_live_card(relay, &buf),
         },
+        // Wake-ups for phones whose app is closed (push.rs): prove the mailbox, then register.
+        (tiny_http::Method::Post, "/push/challenge") => match read_json_body(&mut req) {
+            Err(e) => (400, json_err(&e)),
+            Ok(buf) => relay.push.challenge(&buf),
+        },
+        (tiny_http::Method::Post, "/push/register") => match read_json_body(&mut req) {
+            Err(e) => (400, json_err(&e)),
+            Ok(buf) => relay.push.register(&buf),
+        },
         (tiny_http::Method::Get, "/lives") => {
             let mut map = relay.lives.lock().unwrap_or_else(|p| p.into_inner());
             map.retain(|_, c| c.at.elapsed() < LIVE_CARD_KEEP);
@@ -487,6 +504,7 @@ fn handle_request(relay: &Relay, mut req: tiny_http::Request) {
                     "mailboxes": relay.inbox.lock().unwrap().len(),
                     "per_minute": per_minute,
                     "pending_sends": relay.pending.lock().unwrap_or_else(|p| p.into_inner()).len(),
+                    "push_phones": relay.push.count(),
                 })
                 .to_string(),
             )

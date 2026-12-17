@@ -3,6 +3,28 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+// Push (Push.kt): Firebase's settings come from app/google-services.json (Firebase console ▸
+// project settings ▸ the Android app com.denvion.splitseal). Not in git. Without it the app
+// builds and runs as before, with no wake-ups while it's closed. Read here instead of with
+// Google's Gradle plugin: only these values are needed.
+val firebase: Map<String, String> = file("google-services.json").takeIf { it.exists() }?.let { f ->
+    @Suppress("UNCHECKED_CAST")
+    val j = groovy.json.JsonSlurper().parse(f) as Map<String, Any?>
+    val project = j["project_info"] as Map<String, Any?>
+    val client = (j["client"] as List<Map<String, Any?>>).first {
+        val info = (it["client_info"] as Map<String, Any?>)["android_client_info"] as Map<String, Any?>
+        info["package_name"] == "com.denvion.splitseal"
+    }
+    val key = ((client["api_key"] as List<Map<String, Any?>>).first())["current_key"] as String
+    mapOf(
+        "google_app_id" to ((client["client_info"] as Map<String, Any?>)["mobilesdk_app_id"] as String),
+        "gcm_defaultSenderId" to project["project_number"].toString(),
+        "project_id" to project["project_id"].toString(),
+        "google_api_key" to key,
+        "google_storage_bucket" to (project["storage_bucket"]?.toString() ?: ""),
+    )
+} ?: emptyMap()
+
 android {
     namespace = "com.denvion.splitseal"
     compileSdk = 34
@@ -19,6 +41,7 @@ android {
             // that ABI would let a 32-bit phone install the app and crash when it loads seal_ffi.
             abiFilters += listOf("arm64-v8a", "x86_64")
         }
+        firebase.forEach { (k, v) -> resValue("string", k, v) }
     }
 
     buildFeatures { compose = true }
@@ -73,5 +96,7 @@ dependencies {
     // jitter buffer, hardware video codecs) and FrameCryptor, which encrypts every frame end to end
     // with the meeting key. The meeting node is our own (meet-node, Rust). AAR sha1 9bb8c31b.
     implementation("io.github.webrtc-sdk:android:150.7871.09")
+    // Push (Push.kt): the relay wakes the app through Google with an empty message.
+    implementation("com.google.firebase:firebase-messaging:24.1.0")
     testImplementation("junit:junit:4.13.2")
 }

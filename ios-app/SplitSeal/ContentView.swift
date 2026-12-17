@@ -1237,7 +1237,8 @@ final class NotifDelegate: NSObject, UNUserNotificationCenterDelegate {
     static let shared = NotifDelegate()
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                 withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
-        completionHandler([.banner, .sound])
+        // a relay's "New message" (Push.swift): the open app reads it and shows its own, with the name
+        completionHandler(isWakeAlert(notification) ? [] : [.banner, .sound])
     }
 
     /// The incoming call's notification (Calls.swift): Answer, Decline, or a tap (the app opens on it).
@@ -1932,7 +1933,7 @@ struct ContentView: View {
             MeetRecordingPrompt()
 
             // A call ringing here: over everything (Calls.swift).
-            if let inv = calls.ringing {
+            if let inv = calls.ringing, calls.onSystem != inv.room {
                 IncomingCallView(inv: inv, onAnswer: { answerCall(inv) }, onDecline: { calls.decline(inv) })
                     .transition(.opacity)
                     .zIndex(5)
@@ -1952,7 +1953,11 @@ struct ContentView: View {
         } message: {
             Text("Copy the full \"denvion:…\" code from the other person's Settings (under \"Share this code\") — not their address.")
         }
-        .onAppear { requestNotifs(); syncLiveMe() }
+        .onAppear {
+            requestNotifs()
+            syncLiveMe()
+            PushReg.shared.refresh() // where the relays wake this phone (Push.swift)
+        }
         .onChange(of: contacts.map { $0.identityPub }) { syncLiveMe() }
         // My groups, for lives started from one of them (Live.swift LiveInvites.consider).
         .onChange(of: listTick) { _, _ in
@@ -1983,7 +1988,10 @@ struct ContentView: View {
             if meetHost.current?.isCall == true { watchingLive = nil }
         }
         // a call ringing while the app is away shows a notification instead (Calls.swift)
-        .onChange(of: scenePhase, initial: true) { _, phase in calls.setAppVisible(phase == .active) }
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            calls.setAppVisible(phase == .active)
+            if phase == .active { clearWakeAlerts() }
+        }
     }
 }
 

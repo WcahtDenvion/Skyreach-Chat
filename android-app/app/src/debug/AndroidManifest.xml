@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Debug builds only: a wake-up without Google, for testing on an emulator (PushTestReceiver). -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <receiver
+            android:name=".PushTestReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.denvion.splitseal.TEST_WAKE" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

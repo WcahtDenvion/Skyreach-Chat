@@ -17,6 +17,9 @@ blake3 = "1"
 bs58 = "0.5"
 hex = "0.4"
 tiny_http = "0.12"
+# push.rs: Google (RS256) and Apple (ES256) provider tokens. Both already in the lock file.
+ring = "0.17"
+base64 = "0.21"
 
 [[bin]]
 name = "wcaht-seal-probe"

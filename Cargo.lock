@@ -2604,11 +2604,13 @@ name = "wcaht-seal-sdk"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "blake3",
  "bs58",
  "ed25519-dalek",
  "hex",
  "reqwest",
+ "ring",
  "seal-core",
  "seal-crypto",
  "serde",
