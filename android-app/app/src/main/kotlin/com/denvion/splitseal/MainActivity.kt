@@ -102,6 +102,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.addPathNodes
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -268,7 +269,25 @@ private data class Msg(
     val quote: ReplyHead? = null,
     /** Who sent it in a group chat (identity), for Reply privately; "" otherwise. */
     val fromId: String = "",
+    /** When it went or came (ms): how long it can still be edited or deleted for everyone (Edits.kt). */
+    val at: Long = System.currentTimeMillis(),
+    /** Its writer changed its words (Edits.kt): [text] is the new words, "Edited" by the time. */
+    val edited: Boolean = false,
+    /** Deleted for everyone (Edits.kt): "This message was deleted" in its place. */
+    val deleted: Boolean = false,
 )
+
+/** [this] as the store has it now ([o], Edits.kt): its new words if edited, a gap if deleted. */
+private fun Msg.asStored(o: JSONObject?): Msg = when {
+    o == null -> this
+    o.optBoolean("deleted") -> if (deleted) this else copy(
+        deleted = true, text = "", kind = Kind.TEXT, mediaPath = "", mediaMime = "", mediaSize = 0,
+        quote = null, burnAfter = 0, destroyAt = 0, viewed = false, edited = false,
+        revealAt = 0, justRevealed = false, // no "opens in" under a gap
+    )
+    o.has("edited_at") -> ReplyMark.body(o.optString("text")).let { x -> if (edited && text == x) this else copy(text = x, edited = true) }
+    else -> this
+}
 
 /** Give up opening a seal after this many *permanent* failures (see `openFailures`). Generous
  *  enough that a blip never discards a real message, small enough that a dead seal stops eating
@@ -293,6 +312,7 @@ internal data class Contact(val name: String, val address: String, val devicePub
 
 private class Store(ctx: Context) {
     private val p = ctx.getSharedPreferences("denvion", Context.MODE_PRIVATE)
+    private val app: Context = ctx.applicationContext
     fun identity(): JSONObject? = p.getString("identity", null)?.let { JSONObject(it) }
     fun saveIdentity(j: JSONObject) = p.edit().putString("identity", j.toString()).apply()
     fun contacts(): JSONArray = p.getString("contacts", null)?.let { JSONArray(it) } ?: JSONArray()
@@ -420,8 +440,74 @@ private class Store(ctx: Context) {
         if (burnAfter != 0L) o.put("burn_after", burnAfter)
         a.put(o)
         p.edit().putString("thread_$peer", a.toString()).apply()
+        // an edit or a delete that came before this message (Edits.kt): applied now, so it never shows
+        if (incoming && !sys && p.contains("pending_changes_$peer")) applyPendingChanges(this, peer)
         return true
     } }
+
+    /** One stored message of a conversation, by its id; null if it isn't there. */
+    fun threadMsg(peer: String, id: String): JSONObject? {
+        if (peer.isBlank() || id.isBlank()) return null
+        val a = thread(peer)
+        for (i in 0 until a.length()) a.optJSONObject(i)?.takeIf { it.optString("id") == id }?.let { return it }
+        return null
+    }
+
+    /** Change one stored message in place (Edits.kt); false if it isn't there. */
+    fun changeThreadMsg(peer: String, id: String, change: (JSONObject) -> Unit): Boolean { synchronized(this) {
+        if (peer.isBlank() || id.isBlank()) return false
+        val a = thread(peer)
+        for (i in 0 until a.length()) {
+            val o = a.optJSONObject(i) ?: continue
+            if (o.optString("id") != id) continue
+            change(o)
+            p.edit().putString("thread_$peer", a.toString()).apply()
+            return true
+        }
+        return false
+    } }
+
+    /** Edits and deletes waiting for their message (Edits.kt). */
+    fun pendingChanges(peer: String): List<PendingChange> = pendingChangesOf(p.getString("pending_changes_$peer", null))
+    fun savePendingChanges(peer: String, list: List<PendingChange>) {
+        if (list.isEmpty()) p.edit().remove("pending_changes_$peer").apply()
+        else p.edit().putString("pending_changes_$peer", pendingChangesJson(list, System.currentTimeMillis())).apply()
+    }
+
+    /**
+     * Delete a message's file from this phone, unless something else still shows it (another
+     * message, here or in another chat, or a group's folder) or it isn't the app's own.
+     */
+    fun dropFile(path: String) {
+        if (path.isBlank()) return
+        val f = java.io.File(path)
+        val mine = runCatching { f.canonicalPath.startsWith(app.filesDir.canonicalPath + java.io.File.separator) }.getOrDefault(false)
+        if (!mine) return
+        val quoted = JSONObject.quote(path).removeSurrounding("\"")
+        val used = p.all.any { (k, v) -> k.startsWith("thread_") && v is String && (v.contains(quoted) || v.contains(path)) }
+        if (used || RoomFiles.has(app, path)) return
+        runCatching { f.delete() }
+    }
+
+    /** The opened-seal log keeps each message's text: an edited or deleted one's goes (Edits.kt). */
+    fun forgetInboxText(sealId: String) { synchronized(this) {
+        if (sealId.isBlank()) return
+        val e = p.edit()
+        var changed = false
+        for ((k, v) in p.all) {
+            if (!k.startsWith("inbox_") || v !is String || !v.contains(sealId)) continue
+            val a = runCatching { JSONArray(v) }.getOrNull() ?: continue
+            for (i in 0 until a.length()) a.optJSONObject(i)?.takeIf { it.optString("id") == sealId }?.put("text", "")
+            e.putString(k, a.toString())
+            changed = true
+        }
+        if (changed) e.apply()
+    } }
+
+    /** A message deleted for everyone: its notification goes too (posted under its seal id). */
+    fun cancelNotification(sealId: String) {
+        runCatching { androidx.core.app.NotificationManagerCompat.from(app).cancel(sealId, NOTIF_MSG_ID) }
+    }
 
     /** The newest entry of a conversation and how many incoming ones I haven't seen. */
     fun threadSummary(peer: String): Pair<JSONObject?, Int> {
@@ -704,6 +790,83 @@ private fun applyReactOp(store: Store, key: String, op: ReactOp, by: String, me:
     store.saveReactions(key, reactionsAfter(store.reactions(key), op, by, targets, System.currentTimeMillis()))
 }
 
+/**
+ * An edit or a delete in chat [key] from [by] (me included), Edits.kt. Only the message's own
+ * writer can change it. One for a message not here yet waits for it. Returns the message's id
+ * when something changed.
+ */
+private fun applyChangeOp(store: Store, key: String, op: ChangeOp, by: String, me: String): String? {
+    val targets = pinTargets(store.thread(key), key, me)
+    val target = resolvePin(op.ref, targets)?.let { id -> targets.firstOrNull { it.id == id } }
+    if (target == null) {
+        // not here (yet): a timelocked message still shut, or one still on its way
+        if (by != me) store.savePendingChanges(key, store.pendingChanges(key) + PendingChange(op, by, System.currentTimeMillis()))
+        return null
+    }
+    if (target.author != by) {
+        android.util.Log.w("Edits", "refused a change to ${target.id.take(12)}: not its writer")
+        return null
+    }
+    return if (op.delete) {
+        deleteStored(store, key, target, targets)
+        target.id
+    } else if (target.hash.isEmpty()) {
+        null // a photo or a file: only words are edited
+    } else {
+        store.changeThreadMsg(key, target.id) { markEdited(it, op.text, System.currentTimeMillis()) }
+        store.forgetInboxText(target.id)
+        target.id
+    }
+}
+
+/** A message deleted for everyone: its pins, reactions and file go, a gap stays in its place. */
+private fun deleteStored(store: Store, key: String, target: PinTarget, targets: List<PinTarget>) {
+    store.savePins(key, store.pins(key).filter { resolvePin(it.ref, targets) != target.id })
+    store.saveReactions(key, store.reactions(key).filter { resolvePin(it.ref, targets) != target.id })
+    var file = ""
+    store.changeThreadMsg(key, target.id) { o ->
+        file = o.optString("media")
+        tombstone(o, target.ref())
+    }
+    store.dropFile(file)
+    store.forgetInboxText(target.id)
+    store.cancelNotification(target.id)
+    // replies quoting it: its words come out of their quotes too
+    val t = store.thread(key)
+    for (i in 0 until t.length()) {
+        val o = t.optJSONObject(i) ?: continue
+        if (o.optBoolean("deleted") || o.optBoolean("sys") || o.optString("media").isNotBlank()) continue
+        val head = ReplyMark.split(o.optString("text")).first ?: continue
+        val ref = head.ref ?: continue
+        if (head.snippet.isEmpty() || resolvePin(ref, targets) != target.id) continue
+        val id = o.optString("id")
+        store.changeThreadMsg(key, id) { unquote(it) }
+        store.forgetInboxText(id)
+    }
+}
+
+/** A message came: any edit or delete that was waiting for it now applies (Edits.kt). */
+private fun applyPendingChanges(store: Store, key: String) {
+    val waiting = store.pendingChanges(key)
+    if (waiting.isEmpty()) return
+    // only someone else's message can have a change waiting: whose mine are doesn't matter here
+    val targets = pinTargets(store.thread(key), key, "")
+    val left = ArrayList<PendingChange>()
+    for (w in waiting) {
+        val target = resolvePin(w.op.ref, targets)?.let { id -> targets.firstOrNull { it.id == id } }
+        when {
+            target == null -> left += w
+            target.author != w.by -> {} // not its writer: dropped
+            w.op.delete -> deleteStored(store, key, target, targets)
+            target.hash.isNotEmpty() -> {
+                store.changeThreadMsg(key, target.id) { markEdited(it, w.op.text, w.at) }
+                store.forgetInboxText(target.id)
+            }
+        }
+    }
+    store.savePendingChanges(key, left)
+}
+
 /** The name in a seal's sender card ("" if none). */
 private fun cardNameOf(bundle: JSONObject): String {
     val card = bundle.optString("sender_card")
@@ -718,6 +881,8 @@ private fun people(n: Int) = if (n == 1) "1 person" else "$n people"
 /** The line under a chat's name: its newest message. */
 private fun previewOf(o: JSONObject, group: Boolean): String {
     if (o.optBoolean("sys")) return o.optString("text")
+    // deleted for everyone, or edited (Edits.kt)
+    if (o.optBoolean("deleted")) return if (o.optBoolean("incoming")) "🚫 This message was deleted" else "🚫 You deleted this message"
     val mime = o.optString("mime")
     val text = ReplyMark.body(o.optString("text"))
     val body = when {
@@ -1460,7 +1625,10 @@ private fun ensureNotifChannel(ctx: Context) {
     }
 }
 
-private fun notifyMessage(ctx: Context, title: String, text: String) {
+/** A message's notification is posted under its seal id (the tag) and this id, so a delete can take it away (Edits.kt). */
+private const val NOTIF_MSG_ID = 1
+
+private fun notifyMessage(ctx: Context, title: String, text: String, sealId: String = "") {
     if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU &&
         androidx.core.content.ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.POST_NOTIFICATIONS) !=
         android.content.pm.PackageManager.PERMISSION_GRANTED
@@ -1472,7 +1640,10 @@ private fun notifyMessage(ctx: Context, title: String, text: String) {
         .setAutoCancel(true)
         .setPriority(androidx.core.app.NotificationCompat.PRIORITY_HIGH)
         .build()
-    runCatching { androidx.core.app.NotificationManagerCompat.from(ctx).notify(notifSeq++, n) }
+    runCatching {
+        val nm = androidx.core.app.NotificationManagerCompat.from(ctx)
+        if (sealId.isNotBlank()) nm.notify(sealId, NOTIF_MSG_ID, n) else nm.notify(notifSeq++, n)
+    }
 }
 
 @Composable
@@ -1715,8 +1886,8 @@ private fun App(proto: String) {
                         BURN_VIEW_ONCE -> "👁 View-once message"
                         else -> "💥 Disappearing message"
                     }
-                    if (r.group == null) notifyMessage(ctx, senderName, text)
-                    else notifyMessage(ctx, r.group.name, if (r.sys) text else "${r.fromName}: $text")
+                    if (r.group == null) notifyMessage(ctx, senderName, text, sealId)
+                    else notifyMessage(ctx, r.group.name, if (r.sys) text else "${r.fromName}: $text", sealId)
                 }
 
                 // Media must use the manifest/chunk path. The text opener deliberately refuses
@@ -1743,7 +1914,8 @@ private fun App(proto: String) {
                                 destroyAt = bundle.optLong("destroy_at"), asFile = asFile,
                                 from = r.from, fromName = r.fromName, burnAfter = r.burnAfter,
                             )
-                            notify(r, label)
+                            // not if a delete for everyone was waiting for it (Edits.kt)
+                            if (store.threadMsg(r.key, sealId)?.optBoolean("deleted") != true) notify(r, label)
                         }
                         listTick++
                     }
@@ -1775,6 +1947,13 @@ private fun App(proto: String) {
                         listTick++
                         continue
                     }
+                    // an edit or a delete for everyone (Edits.kt): onto the message it names, not a message
+                    val changeOp = ChangeMark.parse(r.text)
+                    if (changeOp != null) {
+                        if (store.addInbox(myTag, sealId, "", r.key)) applyChangeOp(store, r.key, changeOp, sender, myIdentityPub)
+                        listTick++
+                        continue
+                    }
                     val text = r.text
                     if (store.addInbox(myTag, sealId, keptText(text, r.burnAfter, bundle.optLong("destroy_at")), r.key)) {
                         // Carry the destroy deadline, or a self-destructing text received while
@@ -1783,7 +1962,9 @@ private fun App(proto: String) {
                             r.key, sealId, text, true, destroyAt = bundle.optLong("destroy_at"),
                             from = r.from, fromName = r.fromName, sys = r.sys, burnAfter = r.burnAfter,
                         )
-                        notify(r, ReplyMark.body(text))
+                        // as it is now: deleted (nothing to say) or edited, if a change was waiting for it (Edits.kt)
+                        val stored = store.threadMsg(r.key, sealId)
+                        if (stored?.optBoolean("deleted") != true) notify(r, ReplyMark.body(stored?.optString("text") ?: text))
                     }
                     listTick++
                 }
@@ -3025,11 +3206,19 @@ private fun ConversationScreen(
                 store.dropBurnt(chat.identityPub).forEach { runCatching { java.io.File(it).delete() } }
                 // restore the durable transcript for THIS peer (both directions, in order).
                 val t = store.thread(chat.identityPub)
+                // a reply quoting a message deleted for everyone says so, not what it said (Edits.kt)
+                val gone = deletedTargets(t)
+                val live = if (gone.isEmpty()) emptyList() else pinTargets(t, chat.identityPub, myIdentityPub)
                 for (i in 0 until t.length()) {
                     val o = t.getJSONObject(i)
                     val media = o.optString("media")
+                    val deleted = o.optBoolean("deleted")
                     // a reply's (or forward's) head comes off for showing (Respond.kt)
-                    val (head, body) = if (media.isBlank() && !o.optBoolean("sys")) ReplyMark.split(o.optString("text")) else null to o.optString("text")
+                    val (head0, body0) = if (media.isBlank() && !o.optBoolean("sys") && !deleted) ReplyMark.split(o.optString("text")) else null to o.optString("text")
+                    val head = head0?.let { h -> if (quotesDeleted(h.ref, live, gone)) h.copy(snippet = DELETED_QUOTE, kind = "") else h }
+                    // edited (Edits.kt): "Edited" by the time
+                    val edited = !deleted && o.has("edited_at")
+                    val body = body0
                     add(
                         Msg(
                             // the transcript keeps epoch millis, so rebuild the clock from it —
@@ -3054,6 +3243,7 @@ private fun ConversationScreen(
                             burnAfter = o.optLong("burn_after"),
                             quote = head,
                             fromId = if (o.optBoolean("incoming")) o.optString("from") else "",
+                            at = o.optLong("ts"), edited = edited, deleted = deleted,
                         )
                     )
                 }
@@ -3088,6 +3278,60 @@ private fun ConversationScreen(
     var reactorsFor by remember { mutableStateOf<Msg?>(null) }
     var forwardFor by remember { mutableStateOf<Msg?>(null) }
     var focusTick by remember { mutableIntStateOf(0) }
+    // Editing one of my messages, and the message whose "Delete message?" is up (Edits.kt);
+    // changeTick: a message here was edited or deleted (the chat's folder reads again).
+    var editing by remember { mutableStateOf<Msg?>(null) }
+    var deleteAsk by remember { mutableStateOf<Msg?>(null) }
+    var changeTick by remember { mutableIntStateOf(0) }
+
+    /** Edits and deletes (Edits.kt) onto the messages on screen, as the store has them now. */
+    fun syncChanges() {
+        if (!real) return
+        val t = store.thread(chat.identityPub)
+        val byId = HashMap<String, JSONObject>(t.length())
+        for (i in 0 until t.length()) t.optJSONObject(i)?.let { o -> o.optString("id").takeIf { it.isNotBlank() }?.let { byId[it] = o } }
+        var changed = false
+        var lastChanged = false
+        for (i in messages.indices) {
+            val m = messages[i]
+            if (m.sealId.isBlank()) continue
+            val upd = m.asStored(byId[m.sealId])
+            if (upd != m) { messages[i] = upd; changed = true; if (i == messages.lastIndex) lastChanged = true }
+            if (upd.deleted && editing?.id == m.id) { editing = null; draft = "" }
+        }
+        // a reply quoting a message now deleted says so, not what it said
+        val gone = deletedTargets(t)
+        if (gone.isNotEmpty()) {
+            val live = pinTargets(t, chat.identityPub, myIdentityPub)
+            for (i in messages.indices) {
+                val q = messages[i].quote ?: continue
+                if (q.snippet != DELETED_QUOTE && quotesDeleted(q.ref, live, gone)) {
+                    messages[i] = messages[i].copy(quote = q.copy(snippet = DELETED_QUOTE, kind = ""))
+                    changed = true
+                }
+            }
+        }
+        if (changed) {
+            pins = store.pins(chat.identityPub)
+            reactions = store.reactions(chat.identityPub)
+            changeTick++
+        }
+        // the newest message grew or shrank: keep it whole in view for someone reading at the bottom
+        if (lastChanged) scope.launch {
+            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: return@launch
+            if (lastVisible >= messages.size - 1) listState.animateScrollToItem(messages.size) // + the date chip first
+        }
+    }
+
+    /**
+     * Change the bubble [id] (Msg.id), found by its id rather than its place in the list: a message
+     * above it may have gone meanwhile (deleted, burnt), and a place kept from before would then be
+     * another message's, or past the end.
+     */
+    fun updateMsg(id: Long, change: (Msg) -> Msg) {
+        val i = messages.indexOfFirst { it.id == id }
+        if (i >= 0) messages[i] = change(messages[i])
+    }
     var flash by remember { mutableStateOf("") }
     var pinShown by remember { mutableIntStateOf(0) }
     val clipboard = LocalClipboardManager.current
@@ -3302,7 +3546,7 @@ private fun ConversationScreen(
                                     mediaSize = java.io.File(got.path).length(),
                                     destroyAt = dz, sealId = sealId, justRevealed = cameOutOfLock,
                                     from = if (r.group != null) r.fromName else "", burnAfter = r.burnAfter,
-                                )
+                                ).asStored(store.threadMsg(r.key, sealId)), // an edit or delete that was waiting for it (Edits.kt)
                             )
                             store.markThreadSeen(chat.identityPub)
                             listState.animateScrollToItem(messages.lastIndex)
@@ -3369,6 +3613,13 @@ private fun ConversationScreen(
                         if (r.key == chat.identityPub) reactions = store.reactions(chat.identityPub)
                         continue
                     }
+                    // an edit or a delete for everyone (Edits.kt): onto the message it names, not a message
+                    val changeOp = ChangeMark.parse(r.text)
+                    if (changeOp != null) {
+                        if (store.addInbox(myTag, sealId, "", r.key)) applyChangeOp(store, r.key, changeOp, sender, myIdentityPub)
+                        if (r.key == chat.identityPub) syncChanges()
+                        continue
+                    }
                     val text = r.text
                     InboxSync.stopTyping(sender) // their message is here: no longer "typing…"
                     // Carry the destroy deadline across, exactly as the media path above does.
@@ -3410,7 +3661,7 @@ private fun ConversationScreen(
                                 System.nanoTime(), body, true, now(), state = State.OPENED, destroyAt = dz, sealId = sealId,
                                 from = if (r.group != null && !r.sys) r.fromName else "", sys = r.sys, burnAfter = r.burnAfter,
                                 quote = head, fromId = if (r.group != null && !r.sys) r.from else "",
-                            ),
+                            ).asStored(store.threadMsg(r.key, sealId)), // an edit or delete that was waiting for it (Edits.kt)
                         )
                         store.markThreadSeen(chat.identityPub)
                         listState.animateScrollToItem(messages.lastIndex)
@@ -3548,7 +3799,7 @@ private fun ConversationScreen(
                 mode = if (fast) "FAST" else "STRICT", revealAt = rv, burnAfter = burn,
             )
         )
-        val idx = messages.lastIndex
+        val idx = messages.last().id
         timed = timed.cleared(); timerOpen = false
         // Self-destruct after opening travels sealed in front of the caption (TimedMessage.kt).
         val caption = BurnMark.wrap(burn, sealCaption)
@@ -3577,13 +3828,13 @@ private fun ConversationScreen(
             }
             val r = result
             if (r != null) {
-                messages[idx] = messages[idx].copy(
+                updateMsg(idx) { it.copy(
                     state = State.OPENED, sealedFor = chat.name, mediaPath = r.first, mediaMime = item.mime,
                     mediaSize = r.third, sealId = r.second, read = false,
-                )
+                ) }
                 store.addThreadMsg(chat.identityPub, r.second, label, false, media = r.first, mime = item.mime, asFile = asFile, burnAfter = burn)
             } else {
-                messages.removeAt(idx)
+                messages.removeAll { it.id == idx }
                 val why = if (item.failure == "too_big") "$label is over the 512 MB limit for one item"
                 else "Couldn't send $label — check the server"
                 android.widget.Toast.makeText(ctx, why, android.widget.Toast.LENGTH_LONG).show()
@@ -3632,7 +3883,7 @@ private fun ConversationScreen(
                 mode = if (fast) "FAST" else "STRICT", revealAt = rv, burnAfter = burn,
             )
         )
-        val idx = messages.lastIndex
+        val idx = messages.last().id
         timed = timed.cleared(); timerOpen = false
         val sealCaption = BurnMark.wrap(burn, caption) // inside the group envelope, in front of the caption
         val first = to.first()
@@ -3669,16 +3920,16 @@ private fun ConversationScreen(
                 path
             }
             if (ids.isNotEmpty()) {
-                messages[idx] = messages[idx].copy(
+                updateMsg(idx) { it.copy(
                     state = State.OPENED, sealedFor = people(ids.size), mediaPath = mine, mediaMime = mime,
                     mediaSize = size, sealId = ids.first(), read = false,
-                )
+                ) }
                 store.addThreadMsg(chat.identityPub, ids.first(), label, false, media = mine, mime = mime, asFile = asFile, burnAfter = burn)
                 if (ids.size < to.size) {
                     android.widget.Toast.makeText(ctx, "$label went to ${ids.size} of ${to.size} people", android.widget.Toast.LENGTH_LONG).show()
                 }
             } else {
-                messages.removeAt(idx)
+                messages.removeAll { it.id == idx }
                 val why = if (pre.failure == "too_big") "$label is over the 512 MB limit for one item"
                 else "Couldn't send $label — check the server"
                 android.widget.Toast.makeText(ctx, why, android.widget.Toast.LENGTH_LONG).show()
@@ -3796,10 +4047,11 @@ private fun ConversationScreen(
         }
     }
     val typingNoteAt = remember { longArrayOf(0L) }
-    LaunchedEffect(draft, replyTo) {
+    LaunchedEffect(draft, replyTo, editing) {
         val text = draft.trim()
         // No typing notes or sealing ahead in a group: each member gets their own copy at Send.
-        if (!real || isGroup || text.isEmpty()) return@LaunchedEffect
+        // Nor while editing (Edits.kt): the new words go as an edit, not as a message.
+        if (!real || isGroup || text.isEmpty() || editing != null) return@LaunchedEffect
         val now = android.os.SystemClock.elapsedRealtime()
         if (now - typingNoteAt[0] > TYPING_NOTE_EVERY_MS) {
             typingNoteAt[0] = now
@@ -3842,11 +4094,18 @@ private fun ConversationScreen(
     }
 
     /** Can [m] be pinned: a message that has gone or come (it has its seal id), not timed or going. */
-    fun canPin(m: Msg) = real && !leftGroup && !m.sys && m.sealId.isNotBlank() && m.state == State.OPENED &&
+    fun canPin(m: Msg) = real && !leftGroup && !m.sys && !m.deleted && m.sealId.isNotBlank() && m.state == State.OPENED &&
         m.burnAfter == 0L && m.destroyAt == 0L && m.revealAt == 0L
 
-    /** A pin, unpin or reaction to the others in the chat, as a sealed note (Pins.kt, Respond.kt). */
-    fun sendNote(note: String) {
+    /**
+     * A pin, unpin, reaction, edit or delete to the others in the chat, as a sealed note (Pins.kt,
+     * Respond.kt, Edits.kt). [failed]: what to say if it can't go; [onDone]: whether it went.
+     */
+    fun sendNote(
+        note: String,
+        failed: String = "Couldn't reach the server: the others don't see this yet",
+        onDone: (Boolean) -> Unit = {},
+    ) {
         val g = group
         scope.launch {
             val ok = withContext(Dispatchers.IO) {
@@ -3859,7 +4118,8 @@ private fun ConversationScreen(
                     }
                 }.getOrDefault(false)
             }
-            if (!ok) android.widget.Toast.makeText(ctx, "Couldn't reach the server: the others don't see this yet", android.widget.Toast.LENGTH_SHORT).show()
+            if (!ok) android.widget.Toast.makeText(ctx, failed, android.widget.Toast.LENGTH_SHORT).show()
+            onDone(ok)
         }
     }
 
@@ -3933,6 +4193,71 @@ private fun ConversationScreen(
         sendNote(ReactMark.note(op.ref, op.emoji))
     }
 
+    // ── editing and deleting (Edits.kt) ──
+
+    /** One of my texts, sent less than 15 minutes ago: its words can be changed. */
+    fun canEdit(m: Msg) = real && !leftGroup && !m.incoming && !m.sys && !m.deleted && m.kind == Kind.TEXT &&
+        m.state == State.OPENED && m.sealId.isNotBlank() && m.burnAfter == 0L && m.destroyAt == 0L && m.revealAt == 0L &&
+        m.quote?.forwarded != true && System.currentTimeMillis() - m.at < EDIT_WINDOW_MS
+
+    /** One of mine that went to the others (and is still there): it may be changed or taken back. */
+    fun sentByMe(m: Msg) = real && !leftGroup && !m.incoming && !m.sys && !m.deleted &&
+        m.state == State.OPENED && m.sealId.isNotBlank()
+
+    /** One of mine that went less than 60 hours ago: it can go from every phone. */
+    fun canDeleteForEveryone(m: Msg) = sentByMe(m) && System.currentTimeMillis() - m.at < DELETE_WINDOW_MS
+
+    /** Edit: the message box takes its words (Send puts the new ones in its place). */
+    fun startEdit(m: Msg) {
+        replyTo = null
+        pending?.let { pendingPre?.cancel(); pendingPre = null; pending = null; pendingOriginal = false }
+        timed = timed.cleared(); timerOpen = false
+        editing = m
+        draft = m.text
+        focusTick++
+    }
+
+    /** The new words for [m]: here at once, marked "Edited", then to the others. */
+    fun saveEdit(m: Msg, words: String) {
+        editing = null
+        draft = ""
+        if (words.isBlank() || words == m.text) return
+        if (System.currentTimeMillis() - m.at >= EDIT_WINDOW_MS) {
+            android.widget.Toast.makeText(ctx, "A message can be edited for 15 minutes after it's sent", android.widget.Toast.LENGTH_SHORT).show()
+            return
+        }
+        val key = chat.identityPub
+        val target = pinTargets(store.thread(key), key, myIdentityPub).firstOrNull { it.id == m.sealId } ?: return
+        store.changeThreadMsg(key, m.sealId) { markEdited(it, words, System.currentTimeMillis()) }
+        syncChanges()
+        sendNote(ChangeMark.edit(target.ref(), words), failed = "Couldn't reach the server: the others still see the old words")
+    }
+
+    /** Delete for everyone: to the others first, then here (so it never looks gone when it isn't). */
+    fun deleteForEveryone(m: Msg) {
+        val key = chat.identityPub
+        val target = pinTargets(store.thread(key), key, myIdentityPub).firstOrNull { it.id == m.sealId } ?: return
+        val op = ChangeOp(target.ref(), delete = true)
+        sendNote(ChangeMark.delete(op.ref), failed = "Couldn't reach the server: it isn't deleted for everyone yet") { ok ->
+            if (!ok) return@sendNote
+            applyChangeOp(store, key, op, myIdentityPub, myIdentityPub)
+            syncChanges()
+        }
+    }
+
+    /** Delete for me: off this phone only (its file too, unless something else shows it). */
+    fun deleteForMe(m: Msg) {
+        messages.removeAll { it.id == m.id }
+        if (editing?.id == m.id) { editing = null; draft = "" }
+        if (real) {
+            if (m.sealId.isNotBlank()) store.removeThreadMsg(chat.identityPub, m.sealId)
+            else if (m.mediaPath.isNotBlank()) store.removeThreadMedia(chat.identityPub, m.mediaPath)
+            store.forgetInboxText(m.sealId) // its words out of the opened-seal log too
+            store.dropFile(m.mediaPath)
+        }
+        changeTick++
+    }
+
     /** A group member's own chat with me (Reply privately, Message <name>). */
     fun memberChat(m: Msg): Chat? {
         if (!isGroup || !m.incoming || m.fromId.isBlank() || m.fromId == myIdentityPub) return null
@@ -3962,6 +4287,11 @@ private fun ConversationScreen(
     }
 
     fun send() {
+        // editing one of mine (Edits.kt): Send puts the new words in its place
+        editing?.let { m ->
+            saveEdit(m, draft.trim())
+            return
+        }
         // An attached photo/video takes the typed text as its (sealed) caption, so the two
         // travel as ONE item rather than a picture followed by a stray message.
         pending?.let { uri ->
@@ -3995,7 +4325,7 @@ private fun ConversationScreen(
             val fast = fastMode
             val rv = timed.revealAt(System.currentTimeMillis() / 1000); val burn = timed.burn
             messages.add(Msg(System.nanoTime(), text, false, now(), state = State.SEALING, mode = if (fast) "FAST" else "STRICT", revealAt = rv, burnAfter = burn, quote = head))
-            val idx = messages.lastIndex
+            val idx = messages.last().id
             draft = ""; timed = timed.cleared(); timerOpen = false; replyTo = null
             scope.launch {
                 listState.animateScrollToItem(messages.lastIndex)
@@ -4005,10 +4335,10 @@ private fun ConversationScreen(
                     groupSendText(g, myIdentityPub, myIdentitySeed, myCard, "msg", BurnMark.wrap(burn, raw), fast, rv, 0L, slot, keyFor)
                 }
                 if (ids.isNotEmpty()) store.addThreadMsg(chat.identityPub, ids.first(), raw, false, burnAfter = burn)
-                messages[idx] = messages[idx].copy(
+                updateMsg(idx) { it.copy(
                     state = if (ids.isNotEmpty()) State.OPENED else State.SEALING,
                     sealedFor = people(ids.size), sealId = ids.firstOrNull().orEmpty(), read = false,
-                )
+                ) }
                 when {
                     ids.isEmpty() -> android.widget.Toast.makeText(ctx, "Couldn't reach the server — message not sent", android.widget.Toast.LENGTH_SHORT).show()
                     ids.size < to.size -> android.widget.Toast.makeText(ctx, "Sent to ${ids.size} of ${to.size} people", android.widget.Toast.LENGTH_LONG).show()
@@ -4023,7 +4353,7 @@ private fun ConversationScreen(
         // Sealed during a pause in typing? Then its chain record is already being made.
         val early = if (rv == 0L) preseal.take(sealText, fast, 0L) else { preseal.reset(); null }
         messages.add(Msg(System.nanoTime(), text, false, now(), state = State.SEALING, mode = if (fast) "FAST" else "STRICT", revealAt = rv, burnAfter = burn, quote = head))
-        val idx = messages.lastIndex
+        val idx = messages.last().id
         draft = ""; timed = timed.cleared(); timerOpen = false; replyTo = null // the clock is for one message
         scope.launch {
             listState.animateScrollToItem(messages.lastIndex)
@@ -4057,7 +4387,7 @@ private fun ConversationScreen(
                     store.addThreadMsg(chat.identityPub, sentSealId, raw, false, burnAfter = burn)
                 }
                 delay(if (fast) 400 else 800)
-                messages[idx] = messages[idx].copy(state = if (ok) State.OPENED else State.SEALING, sealedFor = chat.name, sealId = sentSealId, read = false)
+                updateMsg(idx) { it.copy(state = if (ok) State.OPENED else State.SEALING, sealedFor = chat.name, sealId = sentSealId, read = false) }
                 if (!ok) android.widget.Toast.makeText(ctx, "Couldn't reach the server — message not sent", android.widget.Toast.LENGTH_SHORT).show()
                 poll() // pick up a self-loopback / any pending inbound right away
             } else {
@@ -4066,7 +4396,7 @@ private fun ConversationScreen(
                 }.getOrNull()
                 delay(if (fast) 550 else 1150)
                 val opened = transcript?.let { runCatching { JSONObject(it).getJSONArray("transcript").let { a -> a.toString().contains("OPENED") } }.getOrDefault(true) } ?: true
-                messages[idx] = messages[idx].copy(state = if (opened) State.OPENED else State.SEALING)
+                updateMsg(idx) { it.copy(state = if (opened) State.OPENED else State.SEALING) }
             }
         }
     }
@@ -4304,6 +4634,15 @@ private fun ConversationScreen(
                 onUnpin = { pinMessage(pinnedMsgs[at], null) },
             )
         }
+        deleteAsk?.let { m ->
+            DeleteMessageDialog(
+                mine = sentByMe(m), // went to the others: "too late" for them if not forEveryone
+                forEveryone = canDeleteForEveryone(m),
+                onEveryone = { deleteAsk = null; deleteForEveryone(m) },
+                onMe = { deleteAsk = null; deleteForMe(m) },
+                onDismiss = { deleteAsk = null },
+            )
+        }
         pinAsk?.let { m ->
             var choice by remember(m.id) { mutableIntStateOf(PIN_DEFAULT) }
             AlertDialog(
@@ -4356,8 +4695,9 @@ private fun ConversationScreen(
                 // Message <name>, Copy, Forward and Pin / Unpin (Pins.kt), next to the message.
                 val isPinned = m.sealId.isNotBlank() && m.sealId in pinnedIds
                 val pinnable = canPin(m)
-                val copyable = m.kind == Kind.TEXT && m.state == State.OPENED
-                val answerable = real && !leftGroup && !m.sys && m.sealId.isNotBlank() && m.state == State.OPENED
+                val copyable = m.kind == Kind.TEXT && m.state == State.OPENED && !m.deleted
+                val answerable = real && !leftGroup && !m.sys && !m.deleted && m.sealId.isNotBlank() && m.state == State.OPENED
+                val editable = canEdit(m)
                 val forwardable = answerable && m.burnAfter == 0L && m.destroyAt == 0L && m.revealAt == 0L && m.kind != Kind.VOICE &&
                     (m.kind == Kind.TEXT || (m.mediaPath.isNotBlank() && java.io.File(m.mediaPath).exists()))
                 val onMsg = reactionsByMsg[m.sealId].orEmpty()
@@ -4366,7 +4706,9 @@ private fun ConversationScreen(
                 )
                 Box(
                     Modifier.fillMaxWidth().background(under, RoundedCornerShape(12.dp))
-                        .then(if (pinnable || copyable || answerable) Modifier.onLongPress { menuFor = m.id } else Modifier),
+                        // every message can at least be deleted from this phone (Edits.kt); not a
+                        // sealed placeholder (it comes back when it opens) or one still going out
+                        .then(if (m.state == State.OPENED || m.state == State.PLAIN) Modifier.onLongPress { menuFor = m.id } else Modifier),
                 ) {
                     Column(Modifier.fillMaxWidth(), horizontalAlignment = if (m.incoming) Alignment.Start else Alignment.End) {
                         Bubble(
@@ -4428,6 +4770,11 @@ private fun ConversationScreen(
                                 leadingIcon = { Icon(Icons.AutoMirrored.Outlined.Forward, null, tint = Ink) },
                                 onClick = { menuFor = null; forwardFor = m },
                             )
+                            if (editable) DropdownMenuItem(
+                                text = { Text("Edit", color = Ink) },
+                                leadingIcon = { Icon(Icons.Outlined.Edit, null, tint = Ink) },
+                                onClick = { menuFor = null; startEdit(m) },
+                            )
                             if (pinnable) DropdownMenuItem(
                                 text = { Text(if (isPinned) "Unpin" else "Pin", color = Ink) },
                                 leadingIcon = { Icon(Icons.Outlined.PushPin, null, tint = Ink) },
@@ -4435,6 +4782,11 @@ private fun ConversationScreen(
                                     menuFor = null
                                     if (isPinned) pinMessage(m, null) else pinAsk = m
                                 },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Delete", color = Color(0xFFE0403A)) },
+                                leadingIcon = { Icon(Icons.Outlined.Delete, null, tint = Color(0xFFE0403A)) },
+                                onClick = { menuFor = null; deleteAsk = m },
                             )
                         }
                     }
@@ -4446,7 +4798,9 @@ private fun ConversationScreen(
 
         val timerLabel = timed.label(nowSecs)?.let { (if (timed.selfDestruct) "💥 " else "🔒 ") + it }
         // replying (Respond.kt): the message answered, over the message box
-        if (!leftGroup) replyTo?.takeIf { it.quotes }?.let { h -> ReplyingBar(h, myIdentityPub, ::localName) { replyTo = null } }
+        // editing (Edits.kt): the message being changed, over the message box
+        if (!leftGroup) editing?.let { m -> EditingBar(m.text) { editing = null; draft = "" } }
+        if (!leftGroup && editing == null) replyTo?.takeIf { it.quotes }?.let { h -> ReplyingBar(h, myIdentityPub, ::localName) { replyTo = null } }
         if (leftGroup) {
             // Left or removed: no message box, as other messengers do.
             Text(
@@ -4468,7 +4822,7 @@ private fun ConversationScreen(
                 // Read again whenever a message comes or goes, so something arriving shows up too,
                 // and when a group's meeting leaves something (a recording, a file: RoomFiles.kt).
                 val roomRev by RoomFiles.rev.collectAsState()
-                val files = remember(messages.size, roomRev) {
+                val files = remember(messages.size, roomRev, changeTick) {
                     chatFiles(store.thread(chat.identityPub), chat.name, RoomFiles.list(ctx, chat.identityPub.takeIf { isGroup }.orEmpty()))
                 }
                 ChatFilesPanel(
@@ -5151,6 +5505,7 @@ private fun Bubble(
                 // a reply: the message it answers; a forwarded message: "Forwarded" (Respond.kt)
                 if (m.kind == Kind.TEXT) m.quote?.let { QuoteBlock(it, me, m.incoming, onQuote, nameOf) }
                 when {
+                    m.deleted -> DeletedContent(m) // deleted for everyone (Edits.kt)
                     m.state == State.SEALING -> SealingContent(m)
                     m.state == State.LOCKED -> LockedContent(m, now)
                     // Sealed and not yet open: show the lock card on the SENDER's side too.
@@ -5252,6 +5607,22 @@ private fun TextContent(m: Msg) {
             // text's baseline-ish bottom edge is what reads as "on the same line".
             meta.place(w - meta.width, h - meta.height)
         }
+    }
+}
+
+/** Deleted for everyone (Edits.kt): a gap with its time, in the message's place. */
+@Composable
+private fun DeletedContent(m: Msg) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Icon(Icons.Outlined.Block, null, tint = Sub, modifier = Modifier.size(15.dp))
+        Spacer(Modifier.width(6.dp))
+        Text(
+            if (m.incoming) "This message was deleted" else "You deleted this message",
+            color = Sub, fontSize = 14.sp, fontStyle = FontStyle.Italic,
+            modifier = Modifier.weight(1f, fill = false),
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(m.time, color = Sub, fontSize = 11.sp, maxLines = 1, softWrap = false)
     }
 }
 
@@ -5474,6 +5845,11 @@ private fun MetaRow(m: Msg, modifier: Modifier = Modifier) {
             Spacer(Modifier.width(3.dp))
             Text("Sealed for $it", color = Blue, fontSize = 10.sp)
             Spacer(Modifier.width(6.dp))
+        }
+        // its writer changed its words (Edits.kt)
+        if (m.edited) {
+            Text("Edited", color = Sub, fontSize = 11.sp)
+            Spacer(Modifier.width(5.dp))
         }
         Text(m.time, color = Sub, fontSize = 11.sp)
         // Read status on our own messages: a grey R once delivered, blue once the recipient has

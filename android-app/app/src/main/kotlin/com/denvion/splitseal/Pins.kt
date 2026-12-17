@@ -107,7 +107,7 @@ internal data class PinTarget(val id: String, val author: String, val hash: Stri
     fun ref() = PinRef(author, id, hash, mime, size, ts)
 }
 
-private fun pinHash(text: String): String =
+internal fun pinHash(text: String): String =
     MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
         .take(8).joinToString("") { "%02x".format(it) }
 
@@ -119,7 +119,8 @@ internal fun pinTargets(thread: JSONArray, key: String, me: String): List<PinTar
     val out = ArrayList<PinTarget>(thread.length())
     for (i in 0 until thread.length()) {
         val o = thread.optJSONObject(i) ?: continue
-        if (o.optBoolean("sys")) continue
+        // a line about the chat, or a message deleted (Edits.kt): nothing to pin
+        if (o.optBoolean("sys") || o.optBoolean("deleted")) continue
         val id = o.optString("id")
         if (id.isBlank()) continue
         val author = when {
@@ -129,7 +130,8 @@ internal fun pinTargets(thread: JSONArray, key: String, me: String): List<PinTar
         }
         val media = o.optString("media")
         out += if (media.isBlank()) {
-            PinTarget(id, author, pinHash(o.optString("text")), "", 0, o.optLong("ts"))
+            // an edited message (Edits.kt) is still known by its first words' hash, kept in "h"
+            PinTarget(id, author, o.optString("h").ifEmpty { pinHash(o.optString("text")) }, "", 0, o.optLong("ts"))
         } else {
             PinTarget(id, author, "", o.optString("mime"), File(media).length(), o.optLong("ts"))
         }

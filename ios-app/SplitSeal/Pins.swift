@@ -124,7 +124,7 @@ struct PinTarget {
     func ref() -> PinRef { PinRef(author: author, seal: id, hash: hash, mime: mime, size: size, ts: ts) }
 }
 
-private func pinHash(_ text: String) -> String {
+func pinHash(_ text: String) -> String {
     SHA256.hash(data: Data(text.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
 }
 
@@ -133,7 +133,8 @@ private func pinHash(_ text: String) -> String {
 func pinTargets(_ thread: [[String: Any]], key: String, me: String) -> [PinTarget] {
     var out: [PinTarget] = []
     for o in thread {
-        if (o["sys"] as? Bool) == true { continue }
+        // a deleted message (Edits.swift) is pinned, reacted to and replied to no more
+        if (o["sys"] as? Bool) == true || (o["deleted"] as? Bool) == true { continue }
         guard let id = o["id"] as? String, !id.isEmpty else { continue }
         let incoming = (o["incoming"] as? Bool) ?? false
         let author = !incoming ? me : (key.hasPrefix("g:") ? (o["from"] as? String ?? "") : key)
@@ -141,7 +142,9 @@ func pinTargets(_ thread: [[String: Any]], key: String, me: String) -> [PinTarge
         let ts = Int64(((o["ts"] as? NSNumber)?.doubleValue ?? 0) * 1000)
         let media = o["media"] as? String ?? ""
         if media.isEmpty {
-            out.append(PinTarget(id: id, author: author, hash: pinHash(o["text"] as? String ?? ""), mime: "", size: 0, ts: ts))
+            // an edited message is still known by its first words (Edits.swift keeps their hash in "h")
+            let h = (o["h"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? pinHash(o["text"] as? String ?? "")
+            out.append(PinTarget(id: id, author: author, hash: h, mime: "", size: 0, ts: ts))
         } else {
             let size = ((try? FileManager.default.attributesOfItem(atPath: media)[.size]) as? NSNumber)?.int64Value ?? 0
             out.append(PinTarget(id: id, author: author, hash: "", mime: o["mime"] as? String ?? "", size: size, ts: ts))

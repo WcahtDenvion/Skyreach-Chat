@@ -99,6 +99,12 @@ struct Msg: Identifiable {
     var quote: ReplyHead? = nil
     /// Who sent it, in a group chat (identity), for Reply privately and Message <name>.
     var fromId: String = ""
+    /// When it went or came (unix seconds): edited for 15 minutes, deleted for everyone for 60 hours (Edits.swift).
+    var at: Double = Date().timeIntervalSince1970
+    /// Its words were changed after it went: "Edited" by its time (Edits.swift).
+    var edited: Bool = false
+    /// Deleted for everyone: "This message was deleted" in its place (Edits.swift).
+    var deleted: Bool = false
 }
 
 /// Give up opening a seal after this many *permanent* failures (see `openFailures`).
@@ -278,6 +284,8 @@ enum Store {
         if !incoming { o["read"] = false }
         a.append(o)
         saveThread(peer, a)
+        // an edit or a delete that came before this message (Edits.swift): applied now, so it never shows
+        if incoming && !sys && hasPendingChanges(peer) { applyPendingChanges(peer) }
         return true
     }
     private static func saveThread(_ peer: String, _ a: [[String: Any]]) {
@@ -533,6 +541,10 @@ func routeIncoming(me: String, sender: String, cardName: String, text: String) -
 /// The line under a chat's name: its newest message.
 func previewOf(_ o: [String: Any], group: Bool) -> String {
     if (o["sys"] as? Bool) == true { return o["text"] as? String ?? "" }
+    // deleted for everyone (Edits.swift)
+    if (o["deleted"] as? Bool) == true {
+        return (o["incoming"] as? Bool) == true ? "🚫 This message was deleted" : "🚫 You deleted this message"
+    }
     let text = ReplyMark.body(o["text"] as? String ?? "") // a reply shows as its own text
     let mime = o["mime"] as? String ?? ""
     let media = o["media"] as? String ?? ""
@@ -1243,10 +1255,11 @@ func requestNotifs() {
     UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
     Calls.registerCategory()
 }
-func notifyMessage(_ title: String, _ body: String) {
+/// `sealId`: the message's seal id, so a delete for everyone can take the notification away (Edits.swift).
+func notifyMessage(_ title: String, _ body: String, sealId: String = "") {
     let c = UNMutableNotificationContent()
     c.title = title; c.body = body; c.sound = .default
-    UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: nil))
+    UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: sealId.isEmpty ? UUID().uuidString : sealId, content: c, trigger: nil))
 }
 
 // ─────────────────────────────── root nav ───────────────────────────────────
@@ -1675,19 +1688,31 @@ struct ContentView: View {
                         listTick += 1
                         continue
                     }
+                    // an edit or a delete for everyone (Edits.swift): onto the message it names, not a message
+                    if let op = ChangeMark.parse(rt.text) {
+                        if Store.addInbox(tag, sealId, "", rt.key) { applyChangeOp(rt.key, op, by: sender, me: myIdentityPub) }
+                        listTick += 1
+                        continue
+                    }
                     if Store.addInbox(tag, sealId, keptText(rt.text, rt.burnAfter, (bmap?["destroy_at"] as? NSNumber)?.int64Value ?? 0), rt.key) {
                         // Carry the destroy deadline, or a self-destructing text received while
                         // the chat is closed is persisted with destroyAt = 0 and never burns.
                         Store.addThreadMsg(rt.key, sealId, rt.text, true,
                                            destroyAt: (bmap?["destroy_at"] as? NSNumber)?.int64Value ?? 0,
                                            from: rt.from, fromName: rt.fromName, sys: rt.sys, burnAfter: rt.burnAfter)
-                        // A self-destructing message isn't put on the lock screen: it's for the chat.
-                        let shown = rt.burnAfter == 0 ? ReplyMark.body(rt.text)
-                            : rt.burnAfter == BURN_VIEW_ONCE ? "👁 View-once message" : "💥 Disappearing message"
-                        if let g = rt.group {
-                            notifyMessage(g.name, rt.sys ? shown : "\(rt.fromName): \(shown)")
-                        } else {
-                            notifyMessage(senderName, shown)
+                        // As stored: a delete that was waiting for it (Edits.swift) means no notification,
+                        // an edit that was waiting means its new words.
+                        let stored = Store.threadMsg(rt.key, sealId)
+                        if (stored?["deleted"] as? Bool) != true {
+                            let words = ReplyMark.body(stored?["text"] as? String ?? rt.text)
+                            // A self-destructing message isn't put on the lock screen: it's for the chat.
+                            let shown = rt.burnAfter == 0 ? words
+                                : rt.burnAfter == BURN_VIEW_ONCE ? "👁 View-once message" : "💥 Disappearing message"
+                            if let g = rt.group {
+                                notifyMessage(g.name, rt.sys ? shown : "\(rt.fromName): \(shown)", sealId: sealId)
+                            } else {
+                                notifyMessage(senderName, shown, sealId: sealId)
+                            }
                         }
                     }
                     listTick += 1
@@ -2986,6 +3011,11 @@ struct ConversationView: View {
     @State private var moreFor: Msg?
     @State private var reactorsFor: Msg?
     @State private var forwardFor: Msg?
+    // Editing one of my messages, and the message whose "Delete message?" is up (Edits.swift);
+    // changeTick: a message here was edited or deleted.
+    @State private var editing: Msg?
+    @State private var deleteAsk: Msg?
+    @State private var changeTick = 0
     private let tick = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     private var isGroup: Bool { !chat.group.isEmpty }
@@ -3134,17 +3164,24 @@ struct ConversationView: View {
                                         }
                                     }
                                 }
-                                if m.kind == .text && m.state == .opened {
+                                if m.kind == .text && m.state == .opened && !m.deleted {
                                     Button { UIPasteboard.general.string = m.text } label: { Label("Copy", systemImage: "doc.on.doc") }
                                 }
                                 if canForward(m) {
                                     Button { forwardFor = m } label: { Label("Forward", systemImage: "arrowshape.turn.up.right") }
+                                }
+                                // Edit, Delete (Edits.swift)
+                                if canEdit(m) {
+                                    Button { startEdit(m) } label: { Label("Edit", systemImage: "pencil") }
                                 }
                                 if canPin(m) {
                                     let pinned = pinnedIds.contains(m.sealId)
                                     Button { if pinned { pinMessage(m, nil) } else { pinAsk = m } } label: {
                                         Label(pinned ? "Unpin" : "Pin", systemImage: pinned ? "pin.slash" : "pin")
                                     }
+                                }
+                                if !m.sys && (m.state == .opened || m.state == .plain) {
+                                    Button(role: .destructive) { deleteAsk = m } label: { Label("Delete", systemImage: "trash") }
                                 }
                             }
                             // its reactions, just under it (tap: who reacted)
@@ -3189,6 +3226,23 @@ struct ConversationView: View {
                 .onChange(of: messages.last?.sealId) { _, _ in refreshPinned(); refreshReactions() }
                 .onChange(of: reactions) { _, _ in refreshReactions() }
                 .onChange(of: nowSecs / 30) { _, _ in refreshPinned() } // a pin whose time is up goes
+                // a message here edited or deleted (Edits.swift): the newest one kept whole in view
+                // for someone reading at the bottom
+                .onChange(of: changeTick) { _, _ in
+                    if atBottom, let last = messages.last { withAnimation { proxy.scrollTo(last.id, anchor: .bottom) } }
+                }
+                // "Delete message?" (Edits.swift), as WhatsApp asks
+                .confirmationDialog("Delete message?",
+                                    isPresented: Binding(get: { deleteAsk != nil }, set: { if !$0 { deleteAsk = nil } }),
+                                    titleVisibility: .visible, presenting: deleteAsk) { m in
+                    if canDeleteForEveryone(m) {
+                        Button("Delete for everyone", role: .destructive) { deleteForEveryone(m) }
+                    }
+                    Button("Delete for me", role: .destructive) { deleteForMe(m) }
+                    Button("Cancel", role: .cancel) {}
+                } message: { m in
+                    Text(verbatim: deleteQuestion(m))
+                }
                 .confirmationDialog("Choose how long your pin lasts",
                                     isPresented: Binding(get: { pinAsk != nil }, set: { if !$0 { pinAsk = nil } }),
                                     titleVisibility: .visible, presenting: pinAsk) { m in
@@ -3226,8 +3280,11 @@ struct ConversationView: View {
             }
             .background(Color.dvConv)
 
-            // replying (Respond.swift): the message answered, over the message box
-            if !leftGroup, let h = replyTo, h.quotes {
+            // editing (Edits.swift): the message being changed, over the message box
+            if !leftGroup, let e = editing {
+                EditingBar(was: e.text, onClose: { editing = nil; draft = "" })
+            } else if !leftGroup, let h = replyTo, h.quotes {
+                // replying (Respond.swift): the message answered, over the message box
                 ReplyingBar(h: h, me: myIdentityPub, nameOf: { localName($0) }, onClose: { replyTo = nil })
             }
             if leftGroup {
@@ -3314,7 +3371,8 @@ struct ConversationView: View {
                     // Gone since last time: view-once messages seen, and ones whose time ran out.
                     for f in Store.dropBurnt(chat.identityPub) { try? FileManager.default.removeItem(atPath: f) }
                     // ...then restore the durable transcript for THIS peer (both directions, in order).
-                    for o in Store.thread(chat.identityPub) {
+                    let stored = Store.thread(chat.identityPub)
+                    for o in stored {
                         let media = o["media"] as? String ?? ""
                         let isSys = (o["sys"] as? Bool) == true
                         // a reply's head comes off its text and shows as a quote (Respond.swift)
@@ -3335,9 +3393,14 @@ struct ConversationView: View {
                             sys: isSys,
                             burnAfter: (o["burn_after"] as? NSNumber)?.int64Value ?? 0,
                             quote: head,
-                            fromId: (o["incoming"] as? Bool) == true ? (o["from"] as? String ?? "") : ""
+                            fromId: (o["incoming"] as? Bool) == true ? (o["from"] as? String ?? "") : "",
+                            // edited or deleted for everyone (Edits.swift)
+                            at: (o["ts"] as? NSNumber)?.doubleValue ?? 0,
+                            edited: o["edited_at"] != nil,
+                            deleted: (o["deleted"] as? Bool) == true
                         ))
                     }
+                    _ = markDeletedQuotes(stored)
                 }
                 // this chat's reactions, and a private reply or forward waiting for it (Respond.swift)
                 reactions = Store.reactions(chat.identityPub)
@@ -3762,11 +3825,13 @@ struct ConversationView: View {
                     // persisted first never shows up live.
                     if rt.key == chat.identityPub, !messages.contains(where: { $0.sealId == sealId }) {
                         if let g = rt.group { group = g }
-                        messages.append(Msg(text: label, incoming: true, time: nowTime(),
-                                            kind: asFile ? .file : .image, state: .opened, destroyAt: dz,
-                                            mediaPath: got.0, mediaMime: got.1, sealId: sealId,
-                                            justRevealed: cameOutOfLock,
-                                            from: rt.group != nil ? rt.fromName : "", burnAfter: rt.burnAfter))
+                        let fresh = Msg(text: label, incoming: true, time: nowTime(),
+                                        kind: asFile ? .file : .image, state: .opened, destroyAt: dz,
+                                        mediaPath: got.0, mediaMime: got.1, sealId: sealId,
+                                        justRevealed: cameOutOfLock,
+                                        from: rt.group != nil ? rt.fromName : "", burnAfter: rt.burnAfter)
+                        // as stored: a delete that was waiting for it (Edits.swift) leaves a gap
+                        messages.append(fresh.asStored(Store.threadMsg(rt.key, sealId)) ?? fresh)
                         Store.markThreadSeen(chat.identityPub)
                     }
                 } else {
@@ -3818,6 +3883,12 @@ struct ConversationView: View {
                     if rt.key == chat.identityPub { reactions = Store.reactions(chat.identityPub) }
                     continue
                 }
+                // an edit or a delete for everyone (Edits.swift): onto the message it names, not a message
+                if let op = ChangeMark.parse(rt.text) {
+                    if Store.addInbox(myTag, sealId, "", rt.key) { applyChangeOp(rt.key, op, by: sender, me: myIdentityPub) }
+                    if rt.key == chat.identityPub { syncChanges() }
+                    continue
+                }
                 let plain = rt.text
                 // Carry the destroy deadline across, exactly as the media path above does.
                 // Without it the recipient's copy of a self-destructing TEXT lands with
@@ -3840,11 +3911,13 @@ struct ConversationView: View {
                     if let g = rt.group { group = g }
                     // a reply carries its head in front of its text (Respond.swift): shown as a quote
                     let (head, body): (ReplyHead?, String) = rt.sys ? (nil, plain) : ReplyMark.split(plain)
-                    messages.append(Msg(text: body, incoming: true, time: nowTime(), state: .opened,
-                                        destroyAt: dz, sealId: sealId,
-                                        from: rt.group != nil && !rt.sys ? rt.fromName : "", sys: rt.sys,
-                                        burnAfter: rt.burnAfter, quote: head,
-                                        fromId: rt.group != nil ? rt.from : ""))
+                    let fresh = Msg(text: body, incoming: true, time: nowTime(), state: .opened,
+                                    destroyAt: dz, sealId: sealId,
+                                    from: rt.group != nil && !rt.sys ? rt.fromName : "", sys: rt.sys,
+                                    burnAfter: rt.burnAfter, quote: head,
+                                    fromId: rt.group != nil ? rt.from : "")
+                    // as stored: an edit or a delete that was waiting for it (Edits.swift) shows at once
+                    messages.append(fresh.asStored(Store.threadMsg(rt.key, sealId)) ?? fresh)
                     Store.markThreadSeen(chat.identityPub)
                 }
             } else if let r = (try? JSONSerialization.jsonObject(with: Data(openStr.utf8))) as? [String: Any],
@@ -3917,8 +3990,9 @@ struct ConversationView: View {
     private func draftChanged(_ value: String) {
         presealTask?.cancel()
         let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        // No typing notes or sealing ahead in a group: each member gets their own copy at Send.
-        guard real, !isGroup, !text.isEmpty else { return }
+        // No typing notes or sealing ahead in a group: each member gets their own copy at Send. Nor
+        // while editing (Edits.swift): Send then changes a message, it sends none.
+        guard real, !isGroup, !text.isEmpty, editing == nil else { return }
         let seed = myIdentitySeed, card = myCard, peer = chat.devicePub
         if Date().timeIntervalSince(typingNoteAt) > TYPING_NOTE_EVERY {
             typingNoteAt = Date()
@@ -3961,7 +4035,7 @@ struct ConversationView: View {
         messages.append(Msg(text: label, incoming: false, time: nowTime(), kind: .image,
                             state: .sealing, read: false, mode: fast ? "FAST" : "STRICT",
                             revealAt: rv, burnAfter: burn))
-        let idx = messages.count - 1
+        let mid = messages[messages.count - 1].id // its own id: a message above may go meanwhile (Edits.swift)
         timed = timed.cleared(); timerOpen = false
         // Self-destruct after opening travels sealed in front of the caption (TimedMessage.swift).
         let sealCaption = BurnMark.wrap(burn, caption)
@@ -3996,7 +4070,7 @@ struct ConversationView: View {
             }
             let why = await item.failure
             await MainActor.run {
-                guard idx < messages.count else { return }
+                guard let idx = messages.firstIndex(where: { $0.id == mid }) else { return }
                 guard let r = result else {
                     messages.remove(at: idx)
                     mediaError = why == "too_big" ? "\(label) is over the 512 MB limit for one item"
@@ -4056,7 +4130,7 @@ struct ConversationView: View {
         let rv = timed.revealAt(Int64(Date().timeIntervalSince1970)), burn = timed.burn
         messages.append(Msg(text: label, incoming: false, time: nowTime(), kind: asFile ? .file : .image,
                             state: .sealing, mode: fast ? "FAST" : "STRICT", revealAt: rv, burnAfter: burn))
-        let idx = messages.count - 1
+        let mid = messages[messages.count - 1].id // its own id: a message above may go meanwhile (Edits.swift)
         timed = timed.cleared(); timerOpen = false
         let full = fullSize
         let sealCaption = BurnMark.wrap(burn, caption) // inside the group envelope, in front of the caption
@@ -4101,7 +4175,7 @@ struct ConversationView: View {
             if let file, file != src { try? FileManager.default.removeItem(at: file) }
             try? FileManager.default.removeItem(at: src)
             await MainActor.run {
-                guard idx < messages.count else { return }
+                guard let idx = messages.firstIndex(where: { $0.id == mid }) else { return }
                 guard let sid = ids.first else {
                     messages.remove(at: idx)
                     mediaError = why == "too_big" ? "\(label) is over the 512 MB limit for one item"
@@ -4162,7 +4236,7 @@ struct ConversationView: View {
         messages.append(Msg(text: name, incoming: false, time: nowTime(), kind: .file,
                             state: .sealing, read: false, mode: fast ? "FAST" : "STRICT",
                             revealAt: rv, burnAfter: burn))
-        let idx = messages.count - 1
+        let mid = messages[messages.count - 1].id // its own id: a message above may go meanwhile (Edits.swift)
         timed = timed.cleared(); timerOpen = false
         let sealCaption = BurnMark.wrap(burn, fileCaption(name, ""))
         let pre = PreSend(peerDevicePub: chat.devicePub, myIdentitySeed: myIdentitySeed)
@@ -4174,7 +4248,7 @@ struct ConversationView: View {
             let why = await pre.failure
             try? FileManager.default.removeItem(at: src)
             await MainActor.run {
-                guard idx < messages.count else { return }
+                guard let idx = messages.firstIndex(where: { $0.id == mid }) else { return }
                 guard let r = result else {
                     messages.remove(at: idx)
                     mediaError = why == "too_big" ? "\(name) is over the 512 MB limit for one item"
@@ -4195,7 +4269,7 @@ struct ConversationView: View {
     /// One sealed copy of `text` for each member, each chain-anchored on its own.
     /// Can `m` be pinned: a message that has gone or come (it has its seal id), not timed or going.
     private func canPin(_ m: Msg) -> Bool {
-        real && !leftGroup && !m.sys && !m.sealId.isEmpty && m.state == .opened && m.burnAfter == 0 && m.destroyAt == 0 && m.revealAt == 0
+        real && !leftGroup && !m.sys && !m.deleted && !m.sealId.isEmpty && m.state == .opened && m.burnAfter == 0 && m.destroyAt == 0 && m.revealAt == 0
     }
 
     /// The pinned messages here, newest pin first (a pin on one not here yet waits); its time up, gone.
@@ -4218,7 +4292,7 @@ struct ConversationView: View {
 
     /// Reactions, Reply: a message here, opened, in a chat I can still write to.
     private func canAnswer(_ m: Msg) -> Bool {
-        real && !leftGroup && !m.sys && !m.sealId.isEmpty && m.state == .opened
+        real && !leftGroup && !m.sys && !m.deleted && !m.sealId.isEmpty && m.state == .opened
     }
 
     /// Forward: as Reply, not a timed message (it was meant to go), not a voice note, and its file still here.
@@ -4404,18 +4478,21 @@ struct ConversationView: View {
         sendNote(op.pin ? PinMark.pin(ref, until: op.until) : PinMark.unpin(ref))
     }
 
-    /// A pin, unpin or reaction to the others in the chat, as a sealed note (Pins.swift, Respond.swift).
-    private func sendNote(_ note: String) {
+    /// A pin, unpin, reaction, edit or delete to the others in the chat, as a sealed note (Pins.swift,
+    /// Respond.swift, Edits.swift). `failed`: what to say if it can't go; `onDone`: whether it went.
+    private func sendNote(_ note: String, failed: String = "Couldn't reach the server: the others don't see this yet",
+                          onDone: @escaping (Bool) -> Void = { _ in }) {
         let seed = myIdentitySeed, card = myCard, me = myIdentityPub, devicePub = chat.devicePub
         if isGroup {
-            guard let g = group, !g.gone else { return }
+            guard let g = group, !g.gone else { onDone(false); return }
             let to = groupRecipients(g, me)
             let keys = Dictionary(to.map { ($0.identityPub, keyFor($0)) }, uniquingKeysWith: { a, _ in a })
             Task { @MainActor in
                 let ids = await groupSendText(g, me: me, seed: seed, card: card, event: "msg", body: note,
                                               fast: true, revealAt: 0, destroyAt: 0, slot: 0,
                                               keyFor: { keys[$0.identityPub] ?? $0.devicePub })
-                if ids.isEmpty { mediaError = "Couldn't reach the server: the others don't see this yet" }
+                if ids.isEmpty { mediaError = failed }
+                onDone(!ids.isEmpty)
             }
         } else {
             Task { @MainActor in
@@ -4425,9 +4502,132 @@ struct ConversationView: View {
                    (ship["ok"] as? Bool) == true {
                     ok = await shipSeal(ship)
                 }
-                if !ok { mediaError = "Couldn't reach the server: the others don't see this yet" }
+                if !ok { mediaError = failed }
+                onDone(ok)
             }
         }
+    }
+
+    // ── editing and deleting (Edits.swift) ──
+
+    /// One of mine that went to the others (and is still there): it may be changed or taken back.
+    private func sentByMe(_ m: Msg) -> Bool {
+        real && !leftGroup && !m.incoming && !m.sys && !m.deleted && m.state == .opened && !m.sealId.isEmpty
+    }
+
+    /// One of my texts, sent less than 15 minutes ago: its words can be changed.
+    private func canEdit(_ m: Msg) -> Bool {
+        guard sentByMe(m), m.kind == .text, m.burnAfter == 0, m.destroyAt == 0, m.revealAt == 0 else { return false }
+        if m.quote?.forwarded == true { return false }
+        return Date().timeIntervalSince1970 - m.at < EDIT_WINDOW_SECS
+    }
+
+    /// One of mine that went less than 60 hours ago: it can go from every phone.
+    private func canDeleteForEveryone(_ m: Msg) -> Bool {
+        sentByMe(m) && Date().timeIntervalSince1970 - m.at < DELETE_WINDOW_SECS
+    }
+
+    /// The words under "Delete message?".
+    private func deleteQuestion(_ m: Msg) -> String {
+        if canDeleteForEveryone(m) { return "Delete for everyone takes it off their phones too. They'll see \"This message was deleted\"." }
+        if sentByMe(m) { return "It's too late to delete this for everyone. It goes from this phone only." }
+        return "It goes from this phone only."
+    }
+
+    /// Edit: the message box takes its words (Send puts the new ones in its place).
+    private func startEdit(_ m: Msg) {
+        replyTo = nil
+        if pending != nil {
+            if let p = pendingPre { Task { await p.cancel() } }
+            pendingPre = nil
+            pending = nil
+        }
+        timed = timed.cleared(); timerOpen = false
+        presealTask?.cancel()
+        preseal.reset()
+        editing = m
+        draft = m.text
+        focusSoon()
+    }
+
+    /// The new words for `m`: here at once, marked "Edited", then to the others.
+    private func saveEdit(_ m: Msg, _ words: String) {
+        editing = nil
+        draft = ""
+        guard !words.isEmpty, words != m.text else { return }
+        guard Date().timeIntervalSince1970 - m.at < EDIT_WINDOW_SECS else {
+            mediaError = "A message can be edited for 15 minutes after it's sent"
+            return
+        }
+        let key = chat.identityPub
+        guard let target = pinTargets(Store.thread(key), key: key, me: myIdentityPub).first(where: { $0.id == m.sealId }) else { return }
+        Store.changeThreadMsg(key, m.sealId) { markEdited(&$0, words, at: Date().timeIntervalSince1970) }
+        syncChanges()
+        sendNote(ChangeMark.edit(target.ref(), words), failed: "Couldn't reach the server: the others still see the old words")
+    }
+
+    /// Delete for everyone: to the others first, then here (so it never looks gone when it isn't).
+    private func deleteForEveryone(_ m: Msg) {
+        let key = chat.identityPub, me = myIdentityPub
+        guard let target = pinTargets(Store.thread(key), key: key, me: me).first(where: { $0.id == m.sealId }) else { return }
+        let op = ChangeOp(ref: target.ref(), delete: true)
+        sendNote(ChangeMark.delete(op.ref), failed: "Couldn't reach the server: it isn't deleted for everyone yet") { ok in
+            guard ok else { return }
+            applyChangeOp(key, op, by: me, me: me)
+            syncChanges()
+        }
+    }
+
+    /// Delete for me: off this phone only (its file too, unless something else shows it).
+    private func deleteForMe(_ m: Msg) {
+        messages.removeAll { $0.id == m.id }
+        if editing?.id == m.id { editing = nil; draft = "" }
+        if real {
+            if !m.sealId.isEmpty { Store.removeThreadMsg(chat.identityPub, m.sealId) }
+            else if !m.mediaPath.isEmpty { Store.removeThreadMedia(chat.identityPub, m.mediaPath) }
+            Store.forgetInboxText(m.sealId)
+            Store.dropFile(m.mediaPath)
+            refreshPinned()
+            refreshReactions()
+        }
+        changeTick += 1
+    }
+
+    /// Edits and deletes onto the messages on screen, as the store has them now.
+    private func syncChanges() {
+        guard real else { return }
+        let t = Store.thread(chat.identityPub)
+        var byId: [String: [String: Any]] = [:]
+        for o in t { if let id = o["id"] as? String, !id.isEmpty { byId[id] = o } }
+        var changed = false
+        for i in messages.indices where !messages[i].sealId.isEmpty {
+            guard let upd = messages[i].asStored(byId[messages[i].sealId]) else { continue }
+            if upd.deleted && editing?.id == messages[i].id { editing = nil; draft = "" }
+            messages[i] = upd
+            changed = true
+        }
+        if markDeletedQuotes(t) { changed = true }
+        if changed {
+            refreshPinned()
+            reactions = Store.reactions(chat.identityPub)
+            refreshReactions()
+            changeTick += 1
+        }
+    }
+
+    /// A reply quoting a message deleted here says so, not what it said. True if any changed.
+    private func markDeletedQuotes(_ t: [[String: Any]]) -> Bool {
+        let gone = deletedTargets(t)
+        guard !gone.isEmpty else { return false }
+        let live = pinTargets(t, key: chat.identityPub, me: myIdentityPub)
+        var changed = false
+        for i in messages.indices {
+            guard let q = messages[i].quote, q.snippet != DELETED_QUOTE, quotesDeleted(q.ref, live: live, gone: gone) else { continue }
+            messages[i].quote = ReplyHead(ref: q.ref, name: q.name, snippet: DELETED_QUOTE, kind: "",
+                                          forwarded: q.forwarded, whereFrom: q.whereFrom)
+            changed = true
+        }
+        return changed
     }
 
     private func sendToGroup(_ text: String, head: ReplyHead? = nil) {
@@ -4439,7 +4639,7 @@ struct ConversationView: View {
         let rv = timed.revealAt(Int64(Date().timeIntervalSince1970)), burn = timed.burn
         messages.append(Msg(text: text, incoming: false, time: nowTime(), state: .sealing, mode: fast ? "FAST" : "STRICT",
                             revealAt: rv, burnAfter: burn, quote: head))
-        let idx = messages.count - 1
+        let mid = messages[messages.count - 1].id // its own id: a message above may go meanwhile (Edits.swift)
         draft = ""; timed = timed.cleared(); timerOpen = false
         let seed = myIdentitySeed, card = myCard, me = myIdentityPub
         let keys = Dictionary(to.map { ($0.identityPub, keyFor($0)) }, uniquingKeysWith: { a, _ in a })
@@ -4449,7 +4649,7 @@ struct ConversationView: View {
                                           fast: fast, revealAt: rv, destroyAt: 0, slot: slot,
                                           keyFor: { keys[$0.identityPub] ?? $0.devicePub })
             if let sid = ids.first { Store.addThreadMsg(chat.identityPub, sid, raw, false, burnAfter: burn) }
-            if messages.indices.contains(idx) {
+            if let idx = messages.firstIndex(where: { $0.id == mid }) {
                 messages[idx].state = ids.isEmpty ? .sealing : .opened
                 messages[idx].sealedFor = ids.count == 1 ? "1 person" : "\(ids.count) people"
                 messages[idx].sealId = ids.first ?? ""
@@ -4460,6 +4660,11 @@ struct ConversationView: View {
     }
 
     private func send() {
+        // Editing (Edits.swift): Send puts the new words in the message's place.
+        if let e = editing {
+            saveEdit(e, draft.trimmingCharacters(in: .whitespacesAndNewlines))
+            return
+        }
         // An attached photo/video takes the typed text as its (sealed) caption, so the two
         // travel as ONE item rather than a picture followed by a stray message.
         if let p = pending {
@@ -4495,7 +4700,7 @@ struct ConversationView: View {
         // filed under its seal id once sealed (a read receipt names the seal).
         let localId = "out-\(UUID().uuidString)"
         if real { Store.addThreadMsg(chat.identityPub, localId, raw, false, burnAfter: burn) }
-        let idx = messages.count - 1
+        let mid = messages[messages.count - 1].id // its own id: a message above may go meanwhile (Edits.swift)
         draft = ""; timed = timed.cleared(); timerOpen = false // the clock is for one message
         Task { @MainActor in
             if real {
@@ -4524,7 +4729,7 @@ struct ConversationView: View {
                     }
                 }
                 try? await Task.sleep(nanoseconds: fast ? 400_000_000 : 800_000_000)
-                if messages.indices.contains(idx) {
+                if let idx = messages.firstIndex(where: { $0.id == mid }) {
                     messages[idx].state = ok ? .opened : .sealing
                     messages[idx].sealedFor = chat.name
                     messages[idx].sealId = sentSealId
@@ -4534,7 +4739,7 @@ struct ConversationView: View {
                 let json = fast ? SealCore.runFastDemo() : SealCore.runDemo()
                 try? await Task.sleep(nanoseconds: fast ? 550_000_000 : 1_150_000_000)
                 let opened = json.contains("OPENED")
-                if messages.indices.contains(idx) { messages[idx].state = opened ? .opened : .sealing }
+                if let idx = messages.firstIndex(where: { $0.id == mid }) { messages[idx].state = opened ? .opened : .sealing }
             }
         }
     }
@@ -4844,6 +5049,9 @@ private struct Bubble: View {
     }
 
     @ViewBuilder private var content: some View {
+        if m.deleted {
+            DeletedContent(incoming: m.incoming, time: m.time) // deleted for everyone (Edits.swift)
+        } else {
         switch m.state {
         case .sealing: sealing
         case .locked: lockedContent
@@ -4857,6 +5065,7 @@ private struct Bubble: View {
             case .text: textContent
             case .file: fileContent
             }
+        }
         }
     }
 
@@ -5010,6 +5219,8 @@ private struct Bubble: View {
             t = t + Text(Image(systemName: "lock.fill")).font(.system(size: 10)).foregroundColor(.dvBlue)
                   + Text(" Sealed for \(who)  ").font(.system(size: 10)).foregroundColor(.dvBlue)
         }
+        // its words changed after it went (Edits.swift)
+        if m.edited { t = t + Text("Edited  ").font(.system(size: 11)).foregroundColor(.dvSub) }
         t = t + Text(m.time).font(.system(size: 11)).foregroundColor(.dvSub)
         // Read status on our own messages: grey R once delivered, blue once the recipient has
         // opened it. An R rather than ticks, because ticks read as "delivered" everywhere else
