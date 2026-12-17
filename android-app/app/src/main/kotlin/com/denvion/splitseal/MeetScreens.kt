@@ -322,8 +322,13 @@ internal fun MeetScreen(session: MeetSession, full: Boolean, onMinimize: () -> U
         )
     }
     LaunchedEffect(Unit) {
-        val need = listOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO).filter { !granted(it) }
-        if (need.isEmpty()) session.begin(micOk = true, camOk = true) else ask.launch(need.toTypedArray())
+        // a voice call asks only for the microphone (the camera, if already allowed, can be turned on in it)
+        val want = if (session.call == CALL_VOICE) listOf(Manifest.permission.RECORD_AUDIO)
+        else listOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
+        val need = want.filter { !granted(it) }
+        if (need.isEmpty()) {
+            session.begin(micOk = granted(Manifest.permission.RECORD_AUDIO), camOk = granted(Manifest.permission.CAMERA))
+        } else ask.launch(need.toTypedArray())
     }
     val status by session.status.collectAsState()
     val notice by session.notice.collectAsState()
@@ -334,14 +339,18 @@ internal fun MeetScreen(session: MeetSession, full: Boolean, onMinimize: () -> U
     }
     val ended = status as? MeetStatus.Ended
     if (ended != null) {
-        if (ended.reason != null) MeetEnded(ended.reason) { MeetHost.close(session) }
+        if (ended.reason != null) {
+            if (session.isCall) CallEnded(session, ended.reason) else MeetEnded(ended.reason) { MeetHost.close(session) }
+        }
         return
     }
+    // a call (Calls.kt) has its own screens: one other person, no chat, people or presenting
     if (!full) {
-        MeetPill(session, onExpand)
+        // a call's bar is part of the app's own layout (MainActivity CallBar), not drawn over it
+        if (!session.isCall) MeetPill(session, onExpand)
         return
     }
-    MeetFull(session, status, onMinimize)
+    if (session.isCall) CallFull(session, status, onMinimize) else MeetFull(session, status, onMinimize)
 }
 
 @Composable
@@ -986,7 +995,7 @@ private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
 
 /** A person's video, drawn by WebRTC straight onto a surface (no copies through Compose). */
 @Composable
-private fun MeetVideo(track: VideoTrack, mirror: Boolean, overlay: Boolean, modifier: Modifier, fit: Boolean = false) {
+internal fun MeetVideo(track: VideoTrack, mirror: Boolean, overlay: Boolean, modifier: Modifier, fit: Boolean = false) {
     val ctx = LocalContext.current
     // fit: the picture's shape (width / height), from its first frame
     var aspect by remember { mutableFloatStateOf(0f) }

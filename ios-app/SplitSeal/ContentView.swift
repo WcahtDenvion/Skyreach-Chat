@@ -1227,10 +1227,21 @@ final class NotifDelegate: NSObject, UNUserNotificationCenterDelegate {
                                 withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
         completionHandler([.banner, .sound])
     }
+
+    /// The incoming call's notification (Calls.swift): Answer, Decline, or a tap (the app opens on it).
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                withCompletionHandler completionHandler: @escaping () -> Void) {
+        if let room = response.notification.request.content.userInfo["call_room"] as? String {
+            let action = response.actionIdentifier
+            Task { @MainActor in Calls.shared.fromNotification(room: room, action: action) }
+        }
+        completionHandler()
+    }
 }
 func requestNotifs() {
     UNUserNotificationCenter.current().delegate = NotifDelegate.shared
     UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
+    Calls.registerCategory()
 }
 func notifyMessage(_ title: String, _ body: String) {
     let c = UNMutableNotificationContent()
@@ -1266,6 +1277,9 @@ struct ContentView: View {
     @ObservedObject private var meetInvites = MeetInvites.shared
     @State private var meetFull = true
     @State private var meetSetup = false
+    /// A call ringing here (Calls.swift), and whether the app is on screen.
+    @ObservedObject private var calls = Calls.shared
+    @Environment(\.scenePhase) private var scenePhase
     /// Moves every 10 s, so an invite card goes away once it has rung long enough.
     @State private var ringTick = 0
     @State private var meetNote: String? = nil
@@ -1333,6 +1347,26 @@ struct ContentView: View {
         } else {
             meetFull = true
         }
+    }
+
+    /// Ring a contact (their identity): a voice call or a video call. Watching a live stops.
+    private func startCall(_ who: String, video: Bool) {
+        syncLiveMe()
+        guard let friend = LiveMe.current.friends.first(where: { $0.identityPub == who }) else {
+            showMeetNote("Save them as a contact to call them")
+            return
+        }
+        if meetHost.current != nil { showMeetNote("You're already in a call or meeting"); meetFull = true; return }
+        if liveHost.current != nil { showMeetNote("End your live first"); return }
+        watchingLive = nil
+        if calls.start(friend, video: video) == nil { showMeetNote("The call couldn't start") } else { meetFull = true }
+    }
+
+    /// Answer the call ringing here.
+    private func answerCall(_ inv: MeetInvite) {
+        syncLiveMe()
+        watchingLive = nil
+        if calls.answer(inv) { meetFull = true } else { showMeetNote(inv.ended ? "The call has ended" : "End your live first") }
     }
 
     private func showMeetNote(_ text: String) {
@@ -1664,6 +1698,11 @@ struct ContentView: View {
         // Under a full-screen live the app keeps its state but isn't drawn.
         let liveCovers = (liveFull && (liveHost.current != nil || watchingLive != nil)) || (meetFull && meetHost.current != nil)
         ZStack {
+          VStack(spacing: 0) {
+            // A call goes on while the app is used: its green bar on top, pushing the app down (covers nothing).
+            if let call = meetHost.current, call.isCall, !meetFull {
+                CallBar(session: call) { meetFull = true }
+            }
             Group {
                 if let setup = liveSetup, meetSetup {
                     MeetSetupView(friends: LiveMe.current.friends, preselected: setup, group: liveGroup,
@@ -1741,7 +1780,8 @@ struct ContentView: View {
                         myIdentityPub: myIdentityPub,
                         keyFor: { groupKeyFor($0) },
                         onGroupInfo: { groupInfo = c.group },
-                        onOpenChat: { openChat = $0 }
+                        onOpenChat: { openChat = $0 },
+                        onCall: { video in startCall(c.identityPub, video: video) }
                     )
                     .id(c.identityPub)
                 } else if showNew {
@@ -1801,7 +1841,8 @@ struct ContentView: View {
                         lists: customLists,
                         onSaveLists: { customLists = $0; Store.saveCustomLists($0) },
                         pinnedGroup: pinnedGroup,
-                        onPin: { c, on in pinGroup(c.group, on) }
+                        onPin: { c, on in pinGroup(c.group, on) },
+                        onCall: { who, video in startCall(who, video: video) }
                     )
                 }
             }
@@ -1809,6 +1850,7 @@ struct ContentView: View {
             .environment(\.pinnedTab, pinnedTab)
             .opacity(liveCovers ? 0 : 1)
             .accessibilityHidden(liveCovers)
+          }
 
             // The meeting, or the live, on top: full screen, or floating while the app is used underneath.
             if let meeting = meetHost.current {
@@ -1852,6 +1894,13 @@ struct ContentView: View {
             }
             // a finished meeting recording: Save to Photos / Share / Delete (in the meeting or after it)
             MeetRecordingPrompt()
+
+            // A call ringing here: over everything (Calls.swift).
+            if let inv = calls.ringing {
+                IncomingCallView(inv: inv, onAnswer: { answerCall(inv) }, onDecline: { calls.decline(inv) })
+                    .transition(.opacity)
+                    .zIndex(5)
+            }
         }
         .fullScreenCover(isPresented: $showScanner) {
             QRScannerView(
@@ -1892,8 +1941,13 @@ struct ContentView: View {
                 ringTick += 1
             }
         }
-        // A new meeting (mine, or one I joined) opens full screen.
-        .onChange(of: meetHost.current?.room) { _, room in if room != nil { meetFull = true } }
+        // A new meeting (mine, or one I joined) opens full screen; a call stops a live I'm watching.
+        .onChange(of: meetHost.current?.room) { _, room in
+            if room != nil { meetFull = true }
+            if meetHost.current?.isCall == true { watchingLive = nil }
+        }
+        // a call ringing while the app is away shows a notification instead (Calls.swift)
+        .onChange(of: scenePhase, initial: true) { _, phase in calls.setAppVisible(phase == .active) }
     }
 }
 
@@ -1945,7 +1999,11 @@ struct ChatListView: View {
     /// The group pinned to the tab bar (its id, or ""), and pinning (true) or unpinning a group.
     var pinnedGroup: String = ""
     var onPin: (Chat, Bool) -> Void = { _, _ in }
+    /// Ring someone (their identity): a video call (true) or a voice call (Calls.swift).
+    var onCall: (String, Bool) -> Void = { _, _ in }
     @ObservedObject private var lives = LiveInvites.shared
+    @ObservedObject private var callLog = CallLog.shared
+    @State private var confirmClearCalls = false
     @ObservedObject private var meets = MeetInvites.shared
     @ObservedObject private var meetHost = MeetHost.shared
     @State private var filter = ListFilter.all
@@ -2027,6 +2085,9 @@ struct ChatListView: View {
                     Menu {
                         Button(action: onNewGroup) { Label("New group", systemImage: "person.2.badge.plus") }
                         Button(action: onReadAll) { Label("Read all", systemImage: "checkmark.circle") }
+                        if tab == TAB_CALLS && !callLog.entries.isEmpty {
+                            Button(role: .destructive, action: { confirmClearCalls = true }) { Label("Clear call log", systemImage: "trash") }
+                        }
                         Button(action: { onTab(TAB_SETTINGS) }) { Label("Settings", systemImage: "gearshape") }
                     } label: {
                         Image(systemName: "ellipsis").font(.system(size: 18, weight: .semibold)).foregroundColor(.dvInk)
@@ -2110,8 +2171,34 @@ struct ChatListView: View {
                                   // meetings I can join (not the one I'm in): first, with a blue ring
                                   meetings: meets.joinable.filter { $0.room != meetHost.current?.room },
                                   onJoinMeeting: { inv in hideKeyboard(); onJoinMeeting(inv) })
+                        if tab == TAB_CALLS {
+                            // Recent calls (who, in or out, missed in red, when), then everyone to call.
+                            let shown = q.isEmpty ? callLog.entries : callLog.entries.filter { $0.name.localizedCaseInsensitiveContains(q) }
+                            if !shown.isEmpty {
+                                CallsHeading(text: "Recent")
+                                ForEach(shown) { e in
+                                    CallRow(e: e, onCall: { hideKeyboard(); onCall(e.peer, e.video) })
+                                        .contextMenu {
+                                            Button(action: { onCall(e.peer, false) }) { Label("Voice call", systemImage: "phone") }
+                                            Button(action: { onCall(e.peer, true) }) { Label("Video call", systemImage: "video") }
+                                            Button(role: .destructive, action: { callLog.remove(e.id) }) {
+                                                Label("Remove from call log", systemImage: "trash")
+                                            }
+                                        }
+                                }
+                            } else if q.isEmpty {
+                                Text("No calls yet. Call someone from their chat, or from the list below.")
+                                    .font(.system(size: 14)).foregroundColor(.dvSub)
+                                    .padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 4)
+                            }
+                            if !rows.isEmpty { CallsHeading(text: "Contacts") }
+                        }
                         ForEach(rows.indices, id: \.self) { i in
                             let c = rows[i]
+                            if tab == TAB_CALLS {
+                                CallContactRow(name: c.name, onVoice: { hideKeyboard(); onCall(c.identityPub, false) },
+                                               onVideo: { hideKeyboard(); onCall(c.identityPub, true) })
+                            } else {
                             // Someone on the list who is live right now shows it on their row (owner 2026-12-05).
                             let live = c.group.isEmpty && !c.identityPub.isEmpty ? lives.liveFrom(c.identityPub) : nil
                             ChatListRow(c, live: live, onWatchLive: { inv in hideKeyboard(); onWatchLive(inv) })
@@ -2135,8 +2222,9 @@ struct ChatListView: View {
                                               systemImage: "trash")
                                     }
                                 }
+                            }
                         }
-                        if rows.isEmpty {
+                        if rows.isEmpty && tab != TAB_CALLS {
                             VStack(spacing: 8) {
                                 Image(systemName: "bubble.left").font(.system(size: 40)).foregroundColor(chipLine)
                                 Text(emptyTitle(q)).font(.system(size: 17, weight: .semibold)).foregroundColor(.dvInk)
@@ -2168,6 +2256,12 @@ struct ChatListView: View {
         .background(Color.white)
         // Search belongs to the tab it was typed in, and a new tab starts without the keyboard.
         .onChange(of: tab) { _, _ in query = ""; hideKeyboard() }
+        .alert("Clear call log?", isPresented: $confirmClearCalls) {
+            Button("Clear", role: .destructive) { callLog.clear() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Every call is removed from this phone's list. Nothing else changes.")
+        }
         .alert(confirm.map { c in !c.group.isEmpty ? "Leave “\(c.name)”?" : (tab != TAB_CHATS && c.isContact ? "Delete contact" : "Delete chat") } ?? "",
                isPresented: Binding(get: { confirm != nil }, set: { if !$0 { confirm = nil } })) {
             Button(confirm.map { !$0.group.isEmpty } == true ? "Leave" : "Delete", role: .destructive) {
@@ -2779,6 +2873,8 @@ struct ConversationView: View {
     var onGroupInfo: () -> Void = {}
     /// Open another chat (Reply privately, Message <name>, Forward: Respond.swift).
     var onOpenChat: (Chat) -> Void = { _ in }
+    /// Ring this contact: a video call (true) or a voice call (Calls.swift).
+    var onCall: (Bool) -> Void = { _ in }
     @ObservedObject private var lives = LiveInvites.shared
     /// What the group's meetings left for its folder (RoomFiles.swift): an open folder reads it again.
     @ObservedObject private var roomFiles = RoomFiles.shared
@@ -2934,7 +3030,17 @@ struct ConversationView: View {
                 // Squad live: start one with this friend (or this group's members) already picked
                 // (LiveScreens.swift). In a group only its admins can (owner 2026-12-06).
                 if real && !leftGroup && (!isGroup || group?.isAdmin(myIdentityPub) == true) { GoLiveButton(action: onGoLive) }
-                if !isGroup { headerCircle("phone", "Call") {} }
+                // Call: a voice call or a video call (Calls.swift)
+                if !isGroup {
+                    Menu {
+                        Button(action: { onCall(false) }) { Label("Voice call", systemImage: "phone") }
+                        Button(action: { onCall(true) }) { Label("Video call", systemImage: "video") }
+                    } label: {
+                        Image(systemName: "phone").font(.system(size: 17, weight: .regular)).foregroundColor(Color(hex: 0x334155))
+                            .frame(width: 40, height: 40).background(Circle().fill(Color(hex: 0xF1F3F5)))
+                    }
+                    .accessibilityLabel("Call")
+                }
             }
             .padding(.leading, 6).padding(.trailing, 8).padding(.vertical, 8)
             .frame(maxWidth: .infinity)

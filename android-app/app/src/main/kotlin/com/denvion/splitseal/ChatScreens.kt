@@ -20,6 +20,10 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.automirrored.filled.CallMade
+import androidx.compose.material.icons.automirrored.filled.CallMissed
+import androidx.compose.material.icons.automirrored.filled.CallMissedOutgoing
+import androidx.compose.material.icons.automirrored.filled.CallReceived
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -174,7 +178,8 @@ internal data class CustomList(val id: String, val name: String, val keys: Set<S
 
 /**
  * The home screen. Chats: every conversation and group, newest first, with filters along the
- * top; the "+" opens New chat. Contacts and Calls list the people saved.
+ * top; the "+" opens New chat. Contacts lists the people saved; Calls, the calls made and missed
+ * (Calls.kt), then the contacts to call.
  */
 @Composable
 internal fun ChatListScreen(
@@ -198,6 +203,11 @@ internal fun ChatListScreen(
     /** The group pinned to the tab bar (its id, or ""), and pinning (true) or unpinning a group. */
     pinnedGroup: String = "",
     onPin: (Chat, Boolean) -> Unit = { _, _ -> },
+    /** The call history (Calls tab), ringing someone (their identity; video or not), and tidying it. */
+    calls: List<CallEntry> = emptyList(),
+    onCall: (String, Boolean) -> Unit = { _, _ -> },
+    onDeleteCall: (CallEntry) -> Unit = {},
+    onClearCalls: () -> Unit = {},
 ) {
     SystemBars(Color.White, darkIcons = true)
     var filter by remember { mutableStateOf(ListFilter.ALL) }
@@ -222,6 +232,9 @@ internal fun ChatListScreen(
     var menu by remember { mutableStateOf(false) }
     var pressed by remember { mutableStateOf<Chat?>(null) }
     var confirm by remember { mutableStateOf<Chat?>(null) }
+    /** A call in the history, pressed and held: remove it. */
+    var pressedCall by remember { mutableStateOf<CallEntry?>(null) }
+    var confirmClear by remember { mutableStateOf(false) }
     val lives by LiveInvites.active.collectAsState()
     val meets by MeetInvites.active.collectAsState()
     val joinCtx = androidx.compose.ui.platform.LocalContext.current
@@ -284,6 +297,11 @@ internal fun ChatListScreen(
                             text = { Text("Read all") },
                             leadingIcon = { Icon(Icons.Filled.DoneAll, null) },
                             onClick = { menu = false; onReadAll() },
+                        )
+                        if (tab == TAB_CALLS && calls.isNotEmpty()) DropdownMenuItem(
+                            text = { Text("Clear call log") },
+                            leadingIcon = { Icon(Icons.Filled.DeleteSweep, null) },
+                            onClick = { menu = false; confirmClear = true },
                         )
                         DropdownMenuItem(
                             text = { Text("Settings") },
@@ -373,7 +391,36 @@ internal fun ChatListScreen(
                         )
                     }
                 }
-                items(rows) { c ->
+                if (tab == TAB_CALLS) {
+                    // Recent calls (who, in or out, missed in red, when), then everyone to call.
+                    val shownCalls = if (q.isEmpty()) calls else calls.filter { it.name.contains(q, true) }
+                    if (shownCalls.isNotEmpty()) {
+                        item { CallsHeading("Recent") }
+                        items(shownCalls, key = { it.id }) { e ->
+                            CallRow(
+                                e,
+                                onCall = { focus.clearFocus(); onCall(e.peer, e.video) },
+                                onLongClick = { focus.clearFocus(); pressedCall = e },
+                            )
+                        }
+                    } else if (q.isEmpty()) item {
+                        Text(
+                            "No calls yet. Call someone from their chat, or from the list below.",
+                            color = Sub, fontSize = 14.sp,
+                            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 4.dp),
+                        )
+                    }
+                    if (rows.isNotEmpty()) {
+                        item { CallsHeading("Contacts") }
+                        items(rows) { c ->
+                            CallContactRow(
+                                c,
+                                onVoice = { focus.clearFocus(); onCall(c.identityPub, false) },
+                                onVideo = { focus.clearFocus(); onCall(c.identityPub, true) },
+                            )
+                        }
+                    }
+                } else items(rows) { c ->
                     // Someone on the list who is live right now shows it on their row (owner 2026-12-05).
                     val live = if (c.group.isBlank() && c.identityPub.isNotBlank()) LiveInvites.liveFrom(c.identityPub, lives) else null
                     ChatListRow(
@@ -381,7 +428,7 @@ internal fun ChatListScreen(
                         live = live, onWatchLive = { focus.clearFocus(); onWatchLive(it) },
                     )
                 }
-                if (rows.isEmpty()) item {
+                if (rows.isEmpty() && (tab != TAB_CALLS || calls.isEmpty())) item {
                     EmptyList(
                         when {
                             q.isNotEmpty() -> "Nothing matches “$q”"
@@ -433,6 +480,33 @@ internal fun ChatListScreen(
             )
         }
     }
+
+    pressedCall?.let { e ->
+        AlertDialog(
+            onDismissRequest = { pressedCall = null },
+            title = { Text(e.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            text = {
+                Column {
+                    MenuLine("Voice call", Icons.Filled.Call, Ink) { onCall(e.peer, false); pressedCall = null }
+                    MenuLine("Video call", Icons.Filled.Videocam, Ink) { onCall(e.peer, true); pressedCall = null }
+                    MenuLine("Remove from call log", Icons.Filled.Delete, Danger) { onDeleteCall(e); pressedCall = null }
+                }
+            },
+            confirmButton = {},
+            dismissButton = { TextButton(onClick = { pressedCall = null }) { Text("Cancel", color = Sub) } },
+        )
+    }
+    if (confirmClear) AlertDialog(
+        onDismissRequest = { confirmClear = false },
+        title = { Text("Clear call log?") },
+        text = { Text("Every call is removed from this phone's list. Nothing else changes.") },
+        confirmButton = {
+            TextButton(onClick = { confirmClear = false; onClearCalls() }) {
+                Text("Clear", color = Danger, fontWeight = FontWeight.SemiBold)
+            }
+        },
+        dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("Cancel", color = Sub) } },
+    )
 
     pressed?.let { c ->
         val inChats = tab == TAB_CHATS
@@ -590,6 +664,94 @@ private fun ChatListRow(
             }
             Spacer(Modifier.height(12.dp))
             Box(Modifier.fillMaxWidth().height(1.dp).background(Hair))
+        }
+    }
+}
+
+// ─────────────────────────────── Calls ──────────────────────────────────────
+
+@Composable
+private fun CallsHeading(text: String) {
+    Text(
+        text, color = Ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+        modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 18.dp, bottom = 2.dp),
+    )
+}
+
+/** "↗ Outgoing · 2:31", "↙ Missed", "No answer": how a call went, and how long. */
+private fun callLine(e: CallEntry): String {
+    val talk = if (e.secs > 0) " · ${callClock(e.secs)}" else ""
+    return when (e.outcome) {
+        "answered" -> (if (e.out) "Outgoing" else "Incoming") + talk
+        "missed" -> "Missed"
+        "declined" -> if (e.out) "Declined" else "You declined"
+        "no_answer" -> "No answer"
+        "busy" -> "Busy"
+        else -> if (e.out) "Cancelled" else "Missed"
+    }
+}
+
+/** One call: who, in or out (missed in red), when; the round button rings them back the same way. */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun CallRow(e: CallEntry, onCall: () -> Unit, onLongClick: () -> Unit) {
+    val missed = e.missed
+    val bad = missed || (!e.out && e.outcome == "declined")
+    Row(
+        Modifier.fillMaxWidth().combinedClickable(onClick = onCall, onLongClick = onLongClick)
+            .padding(start = 16.dp, end = 10.dp, top = 10.dp, bottom = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Avatar(e.name, 48.dp)
+        Spacer(Modifier.width(14.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                e.name, color = if (missed) Danger else Ink, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(2.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    when {
+                        e.out && e.outcome != "answered" -> Icons.AutoMirrored.Filled.CallMissedOutgoing
+                        e.out -> Icons.AutoMirrored.Filled.CallMade
+                        bad -> Icons.AutoMirrored.Filled.CallMissed
+                        else -> Icons.AutoMirrored.Filled.CallReceived
+                    },
+                    null, tint = if (bad) Danger else if (e.outcome == "answered") Green else Sub, modifier = Modifier.size(16.dp),
+                )
+                Spacer(Modifier.width(5.dp))
+                Text(callLine(e), color = Sub, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        Text(chatTime(e.at), color = Sub, fontSize = 13.sp)
+        Box(
+            Modifier.padding(start = 6.dp).size(42.dp).clip(CircleShape).clickable(onClick = onCall),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                if (e.video) Icons.Filled.Videocam else Icons.Filled.Call,
+                if (e.video) "Video call ${e.name}" else "Call ${e.name}", tint = Blue, modifier = Modifier.size(23.dp),
+            )
+        }
+    }
+}
+
+/** A contact to call: a voice call, or a video call. */
+@Composable
+private fun CallContactRow(c: Chat, onVoice: () -> Unit, onVideo: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().padding(start = 16.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Avatar(c.name, 44.dp)
+        Spacer(Modifier.width(14.dp))
+        Text(c.name, color = Ink, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+        Box(Modifier.size(42.dp).clip(CircleShape).clickable(onClick = onVoice), contentAlignment = Alignment.Center) {
+            Icon(Icons.Filled.Call, "Call ${c.name}", tint = Blue, modifier = Modifier.size(23.dp))
+        }
+        Box(Modifier.size(42.dp).clip(CircleShape).clickable(onClick = onVideo), contentAlignment = Alignment.Center) {
+            Icon(Icons.Filled.Videocam, "Video call ${c.name}", tint = Blue, modifier = Modifier.size(24.dp))
         }
     }
 }

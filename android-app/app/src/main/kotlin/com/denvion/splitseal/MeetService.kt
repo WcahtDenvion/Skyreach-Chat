@@ -93,6 +93,16 @@ class MeetService : Service() {
     }
 
     private fun noteText(s: MeetSession): String {
+        if (s.isCall) {
+            val since = s.connectedAt.value
+            val line = when {
+                s.status.value == MeetStatus.Reconnecting -> "Reconnecting…"
+                since != null -> "Connected"
+                s.isHost -> if (s.ringingThere.value) "Ringing…" else "Calling…"
+                else -> "Connecting…"
+            }
+            return line + (if (!s.mic.value) " · muted" else "")
+        }
         val others = s.people.value.count { !it.me }
         val who = when (s.status.value) {
             MeetStatus.Connecting -> "Joining…"
@@ -110,12 +120,18 @@ class MeetService : Service() {
         // The lock screen shows only that a meeting is on, never its name or who is in it.
         val public = NotificationCompat.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.presence_video_online)
-            .setContentTitle("In a meeting")
+            .setContentTitle(if (s.isCall) "On a call" else "In a meeting")
             .setContentText("Tap to open Denvion")
             .build()
+        // a call: "Voice call · Maya" (the lock screen still shows only "On a call")
+        val title = when {
+            s.isCall -> "${if (s.call == CALL_VIDEO) "Video call" else "Voice call"} · ${callPeerName(s)}"
+            s.title.isNotBlank() -> "In a meeting · ${s.title}"
+            else -> "In a meeting"
+        }
         return NotificationCompat.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.presence_video_online)
-            .setContentTitle(if (s.title.isNotBlank()) "In a meeting · ${s.title}" else "In a meeting")
+            .setContentTitle(title)
             .setContentText(noteText(s))
             .setOngoing(true)
             .setOnlyAlertOnce(true)

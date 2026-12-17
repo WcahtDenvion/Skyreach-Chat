@@ -215,7 +215,14 @@ struct MeetView: View {
 
     var body: some View {
         ZStack(alignment: .top) {
-            if case .ended(let reason) = session.status {
+            if session.isCall {
+                // a call (CallViews.swift): minimised, its bar is over the app (ContentView), not here
+                if case .ended(let reason) = session.status {
+                    if let reason { CallEndedView(session: session, reason: reason) }
+                } else if full {
+                    CallFullView(session: session, onMinimize: onMinimize)
+                }
+            } else if case .ended(let reason) = session.status {
                 if let reason { MeetEndedView(reason: reason) { MeetHost.shared.close(session) } }
             } else if full {
                 MeetFullView(session: session, onMinimize: onMinimize)
@@ -243,8 +250,14 @@ struct MeetView: View {
     }
 
     /// The camera and the microphone, asked for once; then the meeting starts with what was allowed.
+    /// A voice call asks only for the microphone (the camera, if already allowed, can be turned on).
     private func askAndBegin() async {
-        let cam = await allowed(.video)
+        let cam: Bool
+        if session.call == CALL_VOICE {
+            cam = AVCaptureDevice.authorizationStatus(for: .video) == .authorized
+        } else {
+            cam = await allowed(.video)
+        }
         let mic = await allowed(.audio)
         session.begin(micOk: mic, camOk: cam)
     }
@@ -942,7 +955,7 @@ private struct MeetTile: View {
 }
 
 /// A person's video, drawn by WebRTC straight into a Metal view (no copies through SwiftUI).
-private struct MeetVideo: UIViewRepresentable {
+struct MeetVideo: UIViewRepresentable {
     let track: RTCVideoTrack
     let mirror: Bool
     /// What is presented is shown whole (black around it); a person's picture fills their tile.

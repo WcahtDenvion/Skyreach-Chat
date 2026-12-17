@@ -171,6 +171,8 @@ final class MeetInvite: Identifiable, @unchecked Sendable {
     let invitedAt: Int64
     /// The group whose meeting this is (an admin started it from the group), or "".
     let group: String
+    /// A call (Calls.swift): CALL_VOICE or CALL_VIDEO; "" for a meeting.
+    let call: String
     var ended = false
     /// "Not now", or I joined it: no card again for this invite (it stays in the row to join).
     var dismissed = false
@@ -182,8 +184,9 @@ final class MeetInvite: Identifiable, @unchecked Sendable {
     var id: String { room }
 
     init(room: String, key: String, from: String, fromName: String, title: String, started: Int64, invitedAt: Int64,
-         group: String = "") {
+         group: String = "", call: String = "") {
         self.group = group
+        self.call = call
         self.room = room
         self.key = key
         self.from = from
@@ -195,7 +198,7 @@ final class MeetInvite: Identifiable, @unchecked Sendable {
 
     var age: Int64 { Int64(Date().timeIntervalSince1970) - invitedAt }
     var fresh: Bool { !ended && !empty && age < MEET_INVITE_MAX_AGE_S }
-    var ringing: Bool { fresh && !dismissed && age < MEET_RING_S }
+    var ringing: Bool { fresh && !dismissed && age < (call.isEmpty ? MEET_RING_S : CALL_RING_S) }
 }
 
 @MainActor final class MeetInvites: ObservableObject {
@@ -239,25 +242,41 @@ final class MeetInvite: Identifiable, @unchecked Sendable {
         guard !room.isEmpty else { return }
         let ts = (a["ts"] as? NSNumber)?.int64Value ?? 0
         if Int64(Date().timeIntervalSince1970) - ts > MEET_INVITE_MAX_AGE_S { return }
+        let callKind = meta["call"] as? String ?? ""
+        let call = callKind == CALL_VOICE || callKind == CALL_VIDEO ? callKind : ""
+        // The answer to a call I made (Calls.swift): their phone rings, they declined, or they're
+        // busy. It carries no key, so an older app drops it below.
+        if !call.isEmpty, let re = meta["re"] as? String, !re.isEmpty {
+            Calls.shared.reply(room: room, from: from, re: re)
+            return
+        }
         if (meta["ended"] as? Bool) == true {
             endedRooms.insert(room)
             active[room]?.ended = true
             var next = active
             next[room] = nil
             active = next
-            print("Meet: \(fromName)'s meeting \(room.prefix(10)) ended")
+            // a call still ringing here: the caller hung up first (missed)
+            if !call.isEmpty { Calls.shared.cancelled(room) }
+            // I'm in it, and the host's end on the node didn't reach me (it closed first): end it
+            // now. Only the host sends end notices; it counts only from whoever the node says hosts it.
+            if let s = MeetHost.shared.current, s.room == room, !s.isHost { s.endedByHost(from) }
+            print("Meet: \(fromName)'s \(call.isEmpty ? "meeting" : "call") \(room.prefix(10)) ended")
             return
         }
         let key = a["key"] as? String ?? ""
         if key.isEmpty || endedRooms.contains(room) { return }
+        // a call comes only from a contact (not a group's admin)
+        if !call.isEmpty && !me.friends.contains(where: { $0.identityPub == from }) { return }
         let inv = MeetInvite(room: room, key: key, from: from, fromName: fromName,
                              title: meta["title"] as? String ?? "",
                              started: (meta["started"] as? NSNumber)?.int64Value ?? ts, invitedAt: ts,
-                             group: group?.id ?? "")
-        print("Meet: invite from \(fromName) to meeting \(room.prefix(10))\(group != nil ? " (a group's)" : "")")
+                             group: call.isEmpty ? (group?.id ?? "") : "", call: call)
+        print("Meet: invite from \(fromName) to \(call.isEmpty ? "meeting" : "a \(call) call") \(room.prefix(10))\(group != nil ? " (a group's)" : "")")
         var next = active
         next[room] = inv
         active = next
+        if !call.isEmpty { Calls.shared.incoming(inv) }
         startChecking()
     }
 
@@ -317,15 +336,15 @@ final class MeetInvite: Identifiable, @unchecked Sendable {
     }
 
     /// Meetings I can join now, newest invite first.
-    var joinable: [MeetInvite] { active.values.filter { $0.fresh }.sorted { $0.invitedAt > $1.invitedAt } }
+    var joinable: [MeetInvite] { active.values.filter { $0.fresh && $0.call.isEmpty }.sorted { $0.invitedAt > $1.invitedAt } }
 
     /// The group's meeting I can join now (the newest), or nil.
     func ofGroup(_ groupId: String) -> MeetInvite? {
         groupId.isEmpty ? nil : joinable.first { $0.group == groupId }
     }
 
-    /// New invites to show as a card.
-    var ringing: [MeetInvite] { active.values.filter { $0.ringing }.sorted { $0.invitedAt > $1.invitedAt } }
+    /// New meeting invites to show as a card (a call rings full screen instead: Calls.swift).
+    var ringing: [MeetInvite] { active.values.filter { $0.ringing && $0.call.isEmpty }.sorted { $0.invitedAt > $1.invitedAt } }
 }
 
 /// Signed invites (with the meeting key) or end notices (empty key) to these friends.
@@ -344,6 +363,12 @@ private func sendMeetInvites(_ friends: [LiveFriend], room: String, key: String,
         // Every relay: the nearest copies to the others, but a meeting invite must not wait.
         for r in relays { _ = await httpPost("\(r)/inbox/\(tag)", body) }
     }
+}
+
+/// A call's answer back to whoever rang (Calls.swift): "ringing", "declined" or "busy". No key: old apps drop it.
+func sendCallReply(_ to: LiveFriend, room: String, call: String, re: String) async {
+    let m: [String: Any] = ["kind": "meet", "call": call, "re": re, "name": String(LiveMe.current.name.prefix(48))]
+    await sendMeetInvites([to], room: room, key: "", meta: mtString(m) ?? "{}")
 }
 
 // ───────────────────────────── the meeting ─────────────────────────────────────
@@ -412,14 +437,19 @@ enum MeetRtc {
         lock.withLock {
             if ready { return }
             RTCInitializeSSL()
-            // Call audio: the voice path (echo cancelling), out of the loudspeaker as in a video call.
-            let c = RTCAudioSessionConfiguration.webRTC()
-            c.category = AVAudioSession.Category.playAndRecord.rawValue
-            c.mode = AVAudioSession.Mode.videoChat.rawValue
-            c.categoryOptions = [.defaultToSpeaker, .allowBluetooth]
-            RTCAudioSessionConfiguration.setWebRTC(c)
             ready = true
         }
+    }
+
+    /// Call audio: the voice path (echo cancelling), out of the loudspeaker (a meeting, a video
+    /// call) or the earpiece (a voice call, Calls.swift). WebRTC applies this when its sound
+    /// starts; each meeting sets it (setUpMedia).
+    static func useSpeaker(_ speaker: Bool) {
+        let c = RTCAudioSessionConfiguration.webRTC()
+        c.category = AVAudioSession.Category.playAndRecord.rawValue
+        c.mode = (speaker ? AVAudioSession.Mode.videoChat : AVAudioSession.Mode.voiceChat).rawValue
+        c.categoryOptions = speaker ? [.defaultToSpeaker, .allowBluetooth] : [.allowBluetooth]
+        RTCAudioSessionConfiguration.setWebRTC(c)
     }
 }
 
@@ -429,7 +459,7 @@ enum MeetRtc {
     @Published private(set) var current: MeetSession?
 
     /// Start a meeting I host, and invite these friends. Nil while a live is on (one at a time).
-    func start(invitees: [LiveFriend], title: String, group: String = "") -> MeetSession? {
+    func start(invitees: [LiveFriend], title: String, group: String = "", call: String = "") -> MeetSession? {
         guard LiveHost.shared.current == nil, current == nil else { return nil }
         let me = LiveMe.current
         guard let m = mtParse(SealCore.meetNew(me.identitySeed)), (m["ok"] as? Bool) == true,
@@ -438,7 +468,8 @@ enum MeetRtc {
             print("Meet: no meeting")
             return nil
         }
-        let s = MeetSession(room: room, key: key, nonce: nonce, title: title, hostName: me.name, group: group)
+        let s = MeetSession(room: room, key: key, nonce: nonce, title: title, hostName: me.name, group: group,
+                            call: call, peer: call.isEmpty ? "" : invitees.first?.identityPub ?? "")
         current = s
         s.invite(invitees)
         return s
@@ -450,7 +481,7 @@ enum MeetRtc {
         guard LiveHost.shared.current == nil, current == nil else { return nil }
         MeetInvites.shared.dismiss(inv)
         let s = MeetSession(room: inv.room, key: inv.key, nonce: "", title: inv.title, hostName: inv.fromName,
-                            group: inv.group)
+                            group: inv.group, call: inv.call, peer: inv.from)
         current = s
         return s
     }
@@ -476,8 +507,32 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
     let hostName: String
     /// The group whose meeting this is (started from the group), or "": its tab shows MEETING.
     let group: String
+    /// A call (Calls.swift): CALL_VOICE or CALL_VIDEO, with one other person; "" for a meeting.
+    let call: String
+    /// A call: the other person (their identity).
+    let peer: String
     var isHost: Bool { !nonce.isEmpty }
+    var isCall: Bool { !call.isEmpty }
     let startedAt = Date()
+    /// A call: when the other person first came in, or nil while it rings.
+    @Published private(set) var connectedAt: Date?
+    /// A call I made: their phone is ringing (it said so).
+    @Published var ringingThere = false
+    /// The loudspeaker: on for a meeting or a video call; a voice call starts on the earpiece.
+    @Published private(set) var speakerOn: Bool
+    /// The same, for the meeting's queue: when they came in (nil while it rings).
+    var connectedSince: Date? { lock.withLock { connectedQ } }
+    private var connectedQ: Date?
+    /// A call I made that ends unanswered: why, for the call log ("no_answer", "declined", "busy").
+    var callOutcome: String? {
+        get { lock.withLock { outcomeQ } }
+        set { lock.withLock { outcomeQ = newValue } }
+    }
+    private var outcomeQ: String?
+    /// A call: since when the other person has been gone (on `q`).
+    private var aloneSince: Date?
+    /// Who the node last said hosts this meeting (their id), kept after they've gone.
+    private var lastHost = ""
 
     @Published private(set) var status: MeetStatus = .connecting
     @Published private(set) var people: [MeetPerson] = []
@@ -589,8 +644,12 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
     private var dcEvents: MeetChannelEvents?
     private let cryptorEvents = MeetCryptorEvents()
 
-    init(room: String, key: String, nonce: String, title: String, hostName: String, group: String = "") {
+    init(room: String, key: String, nonce: String, title: String, hostName: String, group: String = "",
+         call: String = "", peer: String = "") {
         self.group = group
+        self.call = call
+        self.peer = peer
+        speakerOn = call != CALL_VOICE
         self.room = room
         self.key = key
         self.nonce = nonce
@@ -640,6 +699,15 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
             return true
         }
         guard first else { return }
+        // A call I make rings for as long as their phone does (and the invite's trip), then gives up.
+        if isCall && isHost {
+            later(Int(CALL_RING_S) * 1000 + 5000) { [self] in
+                if connectedSince == nil && !isOver {
+                    callOutcome = "no_answer"
+                    hangUp("No answer")
+                }
+            }
+        }
         onWorker { [self] in
             setUpMedia(micOk: micOk, camOk: camOk)
             do {
@@ -653,6 +721,7 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
 
     private func setUpMedia(micOk: Bool, camOk: Bool) {
         MeetRtc.initialize()
+        MeetRtc.useSpeaker(call != CALL_VOICE)
         // The platform's audio device, as the plain factory makes it, with WebRTC's own audio
         // processing; its two custom hooks give a recording the meeting's sound (MeetRecord.swift).
         let apm = RTCDefaultAudioProcessingModule(config: nil, capturePostProcessingDelegate: micTap,
@@ -679,8 +748,9 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
         }
         micTap.setOpen(micOn)
         // The Simulator's test picture needs no camera permission (it has no camera to permit).
-        if camOk || MeetRtc.onSimulator { startCamera(f) }
-        if videoTrack == nil { camOn = false }
+        // a voice call: the camera is made ready but stays off (and dark) until Camera is tapped
+        if camOk || MeetRtc.onSimulator { startCamera(f, on: call != CALL_VOICE) }
+        if videoTrack == nil || call == CALL_VOICE { camOn = false }
         if isHost {
             // a screencast source: kept sharp (fewer pictures a second rather than a blurred page)
             let src = f.videoSource(forScreenCast: true)
@@ -693,7 +763,11 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
         let s = RTCAudioSession.sharedInstance()
         s.lockForConfiguration()
         do {
-            try s.setCategory(.playAndRecord, mode: .videoChat, options: [.defaultToSpeaker, .allowBluetooth])
+            if call == CALL_VOICE {
+                try s.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth])
+            } else {
+                try s.setCategory(.playAndRecord, mode: .videoChat, options: [.defaultToSpeaker, .allowBluetooth])
+            }
         } catch {
             print("Meet: audio session: \(error)")
         }
@@ -718,9 +792,10 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
         return best ?? all.first
     }
 
-    private func startCamera(_ f: RTCPeerConnectionFactory) {
+    /// `on` false: ready, but not capturing (a voice call), until `setCam`.
+    private func startCamera(_ f: RTCPeerConnectionFactory, on: Bool = true) {
         if MeetRtc.onSimulator {
-            startTestPicture(f)
+            startTestPicture(f, on: on)
             return
         }
         let devices = RTCCameraVideoCapturer.captureDevices()
@@ -729,24 +804,26 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
         let src = f.videoSource()
         src.adaptOutputFormat(toWidth: CAPTURE_W, height: CAPTURE_H, fps: Int32(CAPTURE_FPS))
         let cap = RTCCameraVideoCapturer(delegate: src)
-        cap.startCapture(with: dev, format: fmt, fps: CAPTURE_FPS)
+        if on { cap.startCapture(with: dev, format: fmt, fps: CAPTURE_FPS) }
         capturer = cap
         cameraDevice = dev
         videoSource = src
         let t = f.videoTrack(with: src, trackId: "camera")
+        t.isEnabled = on
         videoTrack = t
         let front = dev.position == .front
         ui { self.localVideo = t; self.frontCamera = front }
     }
 
     /// On the Simulator: a picture of its own in place of the camera, so testers can tell the videos apart.
-    private func startTestPicture(_ f: RTCPeerConnectionFactory) {
+    private func startTestPicture(_ f: RTCPeerConnectionFactory, on: Bool = true) {
         let src = f.videoSource()
         let tp = MeetTestPicture(source: src, denvionName: LiveMe.current.name)
-        tp.start()
+        if on { tp.start() }
         testPicture = tp
         videoSource = src
         let t = f.videoTrack(with: src, trackId: "camera")
+        t.isEnabled = on
         videoTrack = t
         // Not mirrored in my own corner: the words read the right way round.
         ui { self.localVideo = t; self.frontCamera = false }
@@ -1142,6 +1219,7 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
             }
             lock.withLock {
                 hostIdent = list.first(where: { $0.host })?.id ?? ""
+                if let h = list.first(where: { $0.host }) { lastHost = h.id }
                 let h = list.first(where: { $0.host && !$0.me })
                 if let h { deckHost = h.id }
                 deckShare = h?.share ?? ""
@@ -1150,6 +1228,7 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
                 self.people = list
                 if case .ended = self.status {} else { self.status = .inMeeting }
             }
+            if isCall { callRoster(list) }
             // someone new while I record: they're told too
             let ids = Set(list.map(\.id))
             if lock.withLock({ recActive }) && !ids.subtracting(rosterIds).isEmpty { sayRecording(true) }
@@ -1169,6 +1248,11 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
             }
         case "chat":
             guard !from.isEmpty, let o = openDict(v["c"] as? String ?? "") else { return }
+            // A call's other end hung up (["bye": 1] under the meeting key; old apps drop it).
+            if o["bye"] != nil {
+                if isCall && from != myId { end("Call ended") }
+                return
+            }
             // The host recording the meeting (MeetRecord.swift): ["rec": 1] / ["rec": 0], under the
             // meeting key like the mute below; it counts only from the host. Older apps drop it.
             if let rec = o["rec"] as? Int {
@@ -1225,7 +1309,7 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
         case "removed":
             end("\(by) removed you from the meeting")
         case "ended":
-            end("\(by) ended the meeting")
+            end(isCall ? "Call ended" : "\(by) ended the meeting")
         default:
             break
         }
@@ -1280,6 +1364,8 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
     func setCam(_ on: Bool) {
         onWorker { [self] in
             guard let t = videoTrack, on != camOn else { return }
+            // a voice call turned to video: off the earpiece, as the phone is now held away
+            if on && isCall { speakerNow(true) }
             if let tp = testPicture {
                 if on { tp.start() } else { tp.stop() }
                 t.isEnabled = on
@@ -1299,6 +1385,81 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
             camOn = on
             ui { self.cam = on }
             sendState()
+        }
+    }
+
+    /// The loudspeaker on or off (the earpiece).
+    func setSpeaker(_ on: Bool) {
+        onWorker { [self] in speakerNow(on) }
+    }
+
+    private func speakerNow(_ on: Bool) {
+        let s = RTCAudioSession.sharedInstance()
+        s.lockForConfiguration()
+        do {
+            try s.overrideOutputAudioPort(on ? .speaker : .none)
+        } catch {
+            print("Meet: speaker: \(error)")
+        }
+        s.unlockForConfiguration()
+        ui { self.speakerOn = on }
+    }
+
+    /// A call: hang up, for both ends. The other phone hears "bye" (and, if I rang, the node ends
+    /// the room and their ring stops). `reason` is what my screen says for a moment after.
+    func hangUp(_ reason: String? = "Call ended") {
+        onWorker { [self] in
+            if isOver { return }
+            if let c = sealDict(["bye": 1]) { send(["t": "chat", "c": c]) }
+            if isHost {
+                send(["t": "end"])
+                let all = lock.withLock { invited }
+                let (r, m) = (room, meta(ended: true))
+                Task.detached { await sendMeetInvites(all, room: r, key: "", meta: m) }
+            }
+            later(300) { [self] in end(reason) }
+        }
+    }
+
+    /// A call I made: they declined, or they're on another call (their phone said so).
+    func declined(_ re: String) {
+        guard isCall, isHost, connectedSince == nil else { return }
+        callOutcome = re == "busy" ? "busy" : "declined"
+        hangUp(re == "busy" ? "On another call" : "Declined")
+    }
+
+    /// The host's signed end notice came by the relays (MeetInvites): over, if `from` hosts it.
+    func endedByHost(_ from: String) {
+        onWorker { [self] in
+            let host = lock.withLock { lastHost }
+            guard !isOver, !from.isEmpty, from == host else { return }
+            end(isCall ? "Call ended" : "\(nameOf(from)) ended the meeting")
+        }
+    }
+
+    /// A call: the other person came in, or went (hung up without a word, or lost for good). On `q`.
+    private func callRoster(_ list: [MeetPerson]) {
+        if list.contains(where: { !$0.me }) {
+            aloneSince = nil
+            let first = lock.withLock { () -> Bool in
+                if connectedQ != nil { return false }
+                connectedQ = Date()
+                return true
+            }
+            if first {
+                let at = connectedSince
+                ui {
+                    self.connectedAt = at
+                    self.ringingThere = false
+                }
+                Task { @MainActor in Calls.shared.connected(self) }
+            }
+        } else if connectedSince != nil && aloneSince == nil {
+            let since = Date()
+            aloneSince = since
+            later(2500) { [self] in
+                if aloneSince == since && !isOver { hangUp("Call ended") }
+            }
         }
     }
 
@@ -1648,6 +1809,7 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
             "started": Int64(startedAt.timeIntervalSince1970),
         ]
         if ended { m["ended"] = true }
+        if isCall { m["call"] = call }
         // A group's meeting, as a hash of the group and this room (Live.swift liveGroupTag): the
         // invitees who are in the group see it on the group's tab; the group isn't named.
         if !group.isEmpty { m["g"] = liveGroupTag(group, room) }
@@ -1785,7 +1947,8 @@ final class MeetSession: ObservableObject, @unchecked Sendable {
             return true
         }
         guard first else { return }
-        print("Meet: meeting \(room.prefix(10)) over for me: \(reason ?? "left")")
+        print("Meet: \(isCall ? "call" : "meeting") \(room.prefix(10)) over for me: \(reason ?? "left")")
+        if isCall { Task { @MainActor in Calls.shared.ended(self) } }
         ui { self.status = .ended(reason) }
         // a recording ends with the meeting; the file then waits for Save / Share / Delete
         ui { self.stopRecordingNow(nil) }

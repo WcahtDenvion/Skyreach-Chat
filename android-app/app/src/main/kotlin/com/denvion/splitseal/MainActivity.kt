@@ -1417,6 +1417,7 @@ class MainActivity : ComponentActivity() {
         Server.configure(this, Store(this).serverHost()) // apply settings + start validator discovery
         LiveBans.load(this)
         ensureNotifChannel(this)
+        Calls.init(this)
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
             runCatching { requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1001) }
         }
@@ -1424,6 +1425,25 @@ class MainActivity : ComponentActivity() {
             JSONObject(SealCore.version()).let { "DSCP-${it.getInt("version")} · chain ${it.getLong("chain_id")}" }
         }.getOrDefault("DSCP-2")
         setContent { MaterialTheme(colorScheme = lightColorScheme(primary = Blue)) { App(proto) } }
+        // opened from an incoming call's notification (Answer, or the notification itself): Calls.kt
+        Calls.fromIntent(this, intent)
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        Calls.fromIntent(this, intent)
+    }
+
+    // While the app is on screen a ringing call shows full screen; when it isn't, a notification rings.
+    override fun onStart() {
+        super.onStart()
+        Calls.onAppVisible(true)
+    }
+
+    override fun onStop() {
+        Calls.onAppVisible(false)
+        super.onStop()
     }
 }
 
@@ -1533,8 +1553,17 @@ private fun App(proto: String) {
     val meeting by MeetHost.current.collectAsState()
     var meetFull by remember { mutableStateOf(true) }
     var meetSetup by remember { mutableStateOf(false) }
-    LaunchedEffect(meeting) { if (meeting != null) meetFull = true }
+    LaunchedEffect(meeting) {
+        if (meeting != null) {
+            meetFull = true
+            // a call answered from its notification: the live I was watching stops (one at a time)
+            if (meeting?.isCall == true) watchingLive = null
+        }
+    }
     val meetInvites by MeetInvites.active.collectAsState()
+    /** A call ringing on this phone (Calls.kt), and the call history for the Calls tab. */
+    val callRinging by Calls.ringing.collectAsState()
+    val callLog by CallLog.entries.collectAsState()
     // a new invite shows as a card for two minutes: look again now and then
     var ringTick by remember { mutableStateOf(0) }
     LaunchedEffect(Unit) {
@@ -1575,6 +1604,20 @@ private fun App(proto: String) {
             MeetHost.current.value != null -> meetFull = true
             LiveHost.current.value != null -> liveFull = true
             else -> { liveGroup = null; liveSetup = picked }
+        }
+    }
+    /** Ring a contact (Calls.kt): a voice call, or a video call. */
+    val startCall: (String, Boolean) -> Unit = { who, video ->
+        val friend = LiveMe.friends.firstOrNull { it.identityPub == who }
+        fun say(t: String) = android.widget.Toast.makeText(ctx, t, android.widget.Toast.LENGTH_SHORT).show()
+        when {
+            friend == null -> say("Save them as a contact to call them")
+            MeetHost.current.value != null -> { meetFull = true; say("You're already in a call or meeting") }
+            LiveHost.current.value != null -> { liveFull = true; say("End your live first") }
+            else -> {
+                watchingLive = null
+                if (Calls.start(ctx, friend, video) == null) say("The call couldn't start")
+            }
         }
     }
 
@@ -1950,7 +1993,11 @@ private fun App(proto: String) {
     // would otherwise redraw the whole screen beneath it.
     val liveCovers = (liveFull && (host != null || watch != null)) || (meetFull && meeting != null)
     Box(Modifier.fillMaxSize()) {
-        Box(Modifier.fillMaxSize().graphicsLayer { alpha = if (liveCovers) 0f else 1f }) {
+        Column(Modifier.fillMaxSize().graphicsLayer { alpha = if (liveCovers) 0f else 1f }) {
+            // A call going on while the app is used: a green bar across the top (Calls.kt). It pushes
+            // the screen down rather than covering any of it.
+            meeting?.let { m -> if (m.isCall && !meetFull) CallBar(m) { meetFull = true } }
+            Box(Modifier.fillMaxWidth().weight(1f)) {
             // every tab bar below shows the pinned group
             CompositionLocalProvider(LocalPinnedTab provides pinnedTab) {
             when {
@@ -2047,6 +2094,7 @@ private fun App(proto: String) {
                     },
                     onWatchLive = startWatching,
                     onOpenChat = { openChat = it },
+                    onCall = { video -> startCall(chat.identityPub, video) },
                 ) { openChat = null } }
                 showNew -> NewContactScreen(
                     scanned = scanned,
@@ -2156,7 +2204,12 @@ private fun App(proto: String) {
                     onSaveLists = { customLists = it; store.saveCustomLists(it) },
                     pinnedGroup = pinnedGroup,
                     onPin = { c, on -> pinGroup(c.group, on) },
+                    calls = callLog,
+                    onCall = { who, video -> startCall(who, video) },
+                    onDeleteCall = { CallLog.remove(ctx, it.id) },
+                    onClearCalls = { CallLog.clear(ctx) },
                 )
+            }
             }
             }
         }
@@ -2189,6 +2242,19 @@ private fun App(proto: String) {
             onDismiss = { MeetInvites.dismiss(ringing) },
             modifier = Modifier.align(Alignment.TopCenter).padding(top = 44.dp),
         )
+        // A call ringing here (Calls.kt): over everything
+        callRinging?.let { inv ->
+            IncomingCallScreen(
+                inv,
+                onAnswer = {
+                    watchingLive = null
+                    if (!Calls.answer(ctx, inv)) {
+                        android.widget.Toast.makeText(ctx, "The call couldn't be answered", android.widget.Toast.LENGTH_SHORT).show()
+                    }
+                },
+                onDecline = { Calls.decline(ctx, inv) },
+            )
+        }
     }
 }
 
@@ -2870,6 +2936,8 @@ private fun ConversationScreen(
     onWatchLive: (LiveInvite) -> Unit = {},
     /** Open another chat (Reply privately, Message <name>, Forward: Respond.kt). */
     onOpenChat: (Chat) -> Unit = {},
+    /** Ring this contact: a voice call (false) or a video call (true). Calls.kt */
+    onCall: (Boolean) -> Unit = {},
     onBack: () -> Unit,
 ) {
     SystemBars(Color.White, darkIcons = true)
@@ -4093,7 +4161,23 @@ private fun ConversationScreen(
                 Spacer(Modifier.width(6.dp))
                 GoLiveButton(onGoLive)
             }
-            if (!isGroup) HeaderCircle(Icons.Outlined.Call, "Call") {}
+            // Call: a small menu, Voice call or Video call (the header has room for one button)
+            if (!isGroup) Box {
+                var callMenu by remember { mutableStateOf(false) }
+                HeaderCircle(Icons.Outlined.Call, "Call") { callMenu = true }
+                DropdownMenu(expanded = callMenu, onDismissRequest = { callMenu = false }) {
+                    DropdownMenuItem(
+                        text = { Text("Voice call") },
+                        leadingIcon = { Icon(Icons.Outlined.Call, null) },
+                        onClick = { callMenu = false; onCall(false) },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Video call") },
+                        leadingIcon = { Icon(Icons.Outlined.Videocam, null) },
+                        onClick = { callMenu = false; onCall(true) },
+                    )
+                }
+            }
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(Hair))
         // they're live right now, and I'm invited

@@ -715,3 +715,85 @@ struct GroupInfoView: View {
         }
     }
 }
+
+// ─────────────────────────────── the Calls tab ─────────────────────────────────
+
+/// "Recent" / "Contacts" over the Calls tab's two lists.
+struct CallsHeading: View {
+    let text: String
+    var body: some View {
+        Text(text).font(.system(size: 15, weight: .semibold)).foregroundColor(.dvSub)
+            .padding(.horizontal, 16).padding(.top, 18).padding(.bottom, 6)
+    }
+}
+
+/// "Outgoing · 2:31", "Missed", "You declined", "No answer", …
+func callLogLine(_ e: CallEntry) -> String {
+    let talk = e.secs > 0 ? " · \(callClock(e.secs))" : ""
+    switch e.outcome {
+    case "answered": return (e.out ? "Outgoing" : "Incoming") + talk
+    case "missed": return "Missed"
+    case "declined": return e.out ? "Declined" : "You declined"
+    case "no_answer": return "No answer"
+    case "busy": return "Busy"
+    default: return e.out ? "Cancelled" : "Missed"
+    }
+}
+
+/// One call: who, in or out (missed in red), when; the round button rings them back the same way.
+struct CallRow: View {
+    let e: CallEntry
+    let onCall: () -> Void
+    var body: some View {
+        let bad = e.missed || (!e.out && e.outcome == "declined")
+        HStack(spacing: 0) {
+            Avatar(e.name, 48)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(e.name).font(.system(size: 17, weight: .semibold)).foregroundColor(e.missed ? dangerRed : .dvInk).lineLimit(1)
+                HStack(spacing: 5) {
+                    Image(systemName: e.out ? "arrow.up.right" : "arrow.down.left").font(.system(size: 12, weight: .bold))
+                        .foregroundColor(bad ? dangerRed : (e.outcome == "answered" ? .dvGreen : .dvSub))
+                    Text(callLogLine(e)).font(.system(size: 14)).foregroundColor(.dvSub).lineLimit(1)
+                }
+            }
+            .padding(.leading, 14)
+            Spacer(minLength: 8)
+            Text(chatTime(e.at)).font(.system(size: 13)).foregroundColor(.dvSub).lineLimit(1).fixedSize()
+            Button(action: onCall) {
+                Image(systemName: e.video ? "video" : "phone").font(.system(size: 20)).foregroundColor(.dvBlue)
+                    .frame(width: 42, height: 42)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(e.video ? "Video call \(e.name)" : "Call \(e.name)")
+            .padding(.leading, 6)
+        }
+        .padding(.leading, 16).padding(.trailing, 10).padding(.vertical, 10)
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onCall)
+    }
+}
+
+/// A contact to call: a voice call, or a video call.
+struct CallContactRow: View {
+    let name: String
+    let onVoice: () -> Void
+    let onVideo: () -> Void
+    var body: some View {
+        HStack(spacing: 0) {
+            Avatar(name, 44)
+            Text(name).font(.system(size: 16)).foregroundColor(.dvInk).lineLimit(1).padding(.leading, 14)
+            Spacer(minLength: 8)
+            Button(action: onVoice) {
+                Image(systemName: "phone").font(.system(size: 20)).foregroundColor(.dvBlue).frame(width: 42, height: 42)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Call \(name)")
+            Button(action: onVideo) {
+                Image(systemName: "video").font(.system(size: 20)).foregroundColor(.dvBlue).frame(width: 42, height: 42)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Video call \(name)")
+        }
+        .padding(.leading, 16).padding(.trailing, 10).padding(.vertical, 8)
+    }
+}

@@ -23,6 +23,11 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <!-- Meetings: the call's voice path (echo cancelling) and the loudspeaker. -->
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <!-- Calls (Calls.kt): the ring vibration; the screen going dark at the ear; ringing over the
+         lock screen (Android may limit full-screen ringing to phone apps: then it is a heads-up). -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 
     <application
@@ -53,6 +58,11 @@
             android:name=".MeetService"
             android:exported="false"
             android:foregroundServiceType="camera|microphone|mediaProjection" />
+
+        <!-- Decline on an incoming call's notification. Not exported: only the app's notification sends it. -->
+        <receiver
+            android:name=".CallActionReceiver"
+            android:exported="false" />
 
         <!-- Hands a DECRYPTED video to an external player. Scoped to files/media only, so
              seeds, transcripts and ciphertext chunks are never grantable. -->

@@ -180,6 +180,8 @@ internal class MeetInvite(
     val invitedAt: Long,
     /** The group whose meeting this is (an admin started it from the group), or "". */
     val group: String = "",
+    /** A call (Calls.kt): CALL_VOICE or CALL_VIDEO; "" for a meeting. */
+    val call: String = "",
 ) {
     @Volatile var ended = false
     /** "Not now", or I joined it: no card again for this invite (it stays in the row to join). */
@@ -196,7 +198,8 @@ internal class MeetInvite(
         get() = !ended && !empty && System.currentTimeMillis() / 1000 - invitedAt < MEET_INVITE_MAX_AGE_S
 
     val ringing: Boolean
-        get() = fresh && !dismissed && System.currentTimeMillis() / 1000 - invitedAt < MEET_RING_S
+        get() = fresh && !dismissed &&
+            System.currentTimeMillis() / 1000 - invitedAt < (if (call.isNotEmpty()) CALL_RING_S else MEET_RING_S)
 }
 
 /** One version of the invites, equal only to itself (invites change in place: see Live.kt LivesVersion). */
@@ -249,21 +252,38 @@ internal object MeetInvites {
         handled.add(id)
         val ts = a.optLong("ts")
         if (System.currentTimeMillis() / 1000 - ts > MEET_INVITE_MAX_AGE_S) return
+        val call = meta.optString("call").takeIf { it == CALL_VOICE || it == CALL_VIDEO }.orEmpty()
+        // The answer to a call I made (Calls.kt): their phone rings, they declined, or they're busy.
+        // It carries no key, so an older app drops it below.
+        val re = meta.optString("re")
+        if (call.isNotEmpty() && re.isNotEmpty()) {
+            Calls.reply(room, from, re)
+            return
+        }
         if (meta.optBoolean("ended")) {
             endedRooms.add(room)
             active.value[room]?.ended = true
             publish { it - room }
-            Log.i(TAG, "$fromName's meeting ${room.take(10)} ended")
+            // a call still ringing here: the caller hung up first (missed)
+            if (call.isNotEmpty()) Calls.cancelled(room)
+            // I'm in it, and the host's end on the node didn't reach me (it closed first): end it
+            // now. Only the host sends end notices; it counts only from whoever the node says hosts it.
+            MeetHost.current.value?.let { s -> if (s.room == room && !s.isHost) s.endedByHost(from) }
+            Log.i(TAG, "$fromName's ${if (call.isNotEmpty()) "call" else "meeting"} ${room.take(10)} ended")
             return
         }
         val key = a.optString("key")
         if (key.isEmpty() || room in endedRooms) return
+        // a call comes only from a contact (not a group's admin)
+        if (call.isNotEmpty() && LiveMe.friends.none { it.identityPub == from }) return
         val inv = MeetInvite(
             room, key, from, fromName, meta.optString("title"),
-            started = meta.optLong("started", ts), invitedAt = ts, group = group?.id ?: "",
+            started = meta.optLong("started", ts), invitedAt = ts, group = if (call.isNotEmpty()) "" else group?.id ?: "",
+            call = call,
         )
-        Log.i(TAG, "invite from $fromName to meeting ${room.take(10)}${if (group != null) " (a group's)" else ""}")
+        Log.i(TAG, "invite from $fromName to ${if (call.isNotEmpty()) "a $call call" else "meeting"} ${room.take(10)}${if (group != null) " (a group's)" else ""}")
         publish { it + (room to inv) }
+        if (call.isNotEmpty()) Calls.incoming(inv)
         startChecking()
     }
 
@@ -314,15 +334,15 @@ internal object MeetInvites {
 
     /** Meetings I can join now, newest invite first. */
     fun joinable(all: Map<String, MeetInvite> = active.value): List<MeetInvite> =
-        all.values.filter { it.fresh }.sortedByDescending { it.invitedAt }
+        all.values.filter { it.fresh && it.call.isEmpty() }.sortedByDescending { it.invitedAt }
 
     /** The group's meeting I can join now (the newest), or null. */
     fun ofGroup(groupId: String, all: Map<String, MeetInvite> = active.value): MeetInvite? =
         if (groupId.isEmpty()) null else joinable(all).firstOrNull { it.group == groupId }
 
-    /** New invites to show as a card. */
+    /** New meeting invites to show as a card (a call rings full screen instead: Calls.kt). */
     fun ringing(all: Map<String, MeetInvite> = active.value): List<MeetInvite> =
-        all.values.filter { it.ringing }.sortedByDescending { it.invitedAt }
+        all.values.filter { it.ringing && it.call.isEmpty() }.sortedByDescending { it.invitedAt }
 }
 
 /** Signed invites (with the meeting key) or end notices (empty key) to these friends. */
@@ -343,6 +363,12 @@ private fun sendMeetInvites(friends: List<LiveFriend>, room: String, key: String
         // Every relay: the nearest copies to the others, but a meeting invite must not wait.
         for (r in relays) httpPost("$r/inbox/$tag", item)
     }
+}
+
+/** A call's answer back to whoever rang (Calls.kt): "ringing", "declined" or "busy". No key: old apps drop it. */
+internal fun sendCallReply(to: LiveFriend, room: String, call: String, re: String) {
+    val meta = JSONObject().put("kind", "meet").put("call", call).put("re", re).put("name", LiveMe.name.take(48)).toString()
+    sendMeetInvites(listOf(to), room, "", meta)
 }
 
 // ───────────────────────────── the meeting ─────────────────────────────────────
@@ -410,14 +436,17 @@ internal object MeetHost {
     val current = MutableStateFlow<MeetSession?>(null)
 
     /** Start a meeting I host, and invite these friends. Null while a live is on (one at a time). */
-    fun start(ctx: Context, invitees: List<LiveFriend>, title: String, group: String = ""): MeetSession? {
+    fun start(ctx: Context, invitees: List<LiveFriend>, title: String, group: String = "", call: String = ""): MeetSession? {
         if (LiveHost.current.value != null || current.value != null) return null
         val m = JSONObject(SealCore.meetNew(LiveMe.identitySeed))
         if (!m.optBoolean("ok")) {
             Log.w(TAG, "no meeting: ${m.optString("reason")}")
             return null
         }
-        val s = MeetSession(ctx, m.getString("room"), m.getString("key"), m.getString("nonce"), title, LiveMe.name, group)
+        val s = MeetSession(
+            ctx, m.getString("room"), m.getString("key"), m.getString("nonce"), title, LiveMe.name, group,
+            call = call, peer = if (call.isNotEmpty()) invitees.firstOrNull()?.identityPub.orEmpty() else "",
+        )
         current.value = s
         Thread({ s.invite(invitees) }, "meet-invite").start()
         return s
@@ -429,7 +458,7 @@ internal object MeetHost {
         if (LiveHost.current.value != null || current.value != null) return null
         inv.dismissed = true
         MeetInvites.dismiss(inv)
-        val s = MeetSession(ctx, inv.room, inv.key, "", inv.title, inv.fromName, inv.group)
+        val s = MeetSession(ctx, inv.room, inv.key, "", inv.title, inv.fromName, inv.group, call = inv.call, peer = inv.from)
         current.value = s
         return s
     }
@@ -455,10 +484,27 @@ internal class MeetSession(
     val hostName: String,
     /** The group whose meeting this is (started from the group), or "": its tab shows MEETING. */
     val group: String = "",
+    /** A call (Calls.kt): CALL_VOICE or CALL_VIDEO, with one other person; "" for a meeting. */
+    val call: String = "",
+    /** A call: the other person (their identity). */
+    val peer: String = "",
 ) {
     private val app: Context = ctx.applicationContext
     val isHost: Boolean get() = nonce.isNotEmpty()
+    val isCall: Boolean get() = call.isNotEmpty()
     val startedAt: Long = System.currentTimeMillis()
+    /** A call: when the other person first came in (elapsedRealtime), or null while it rings. */
+    val connectedAt = MutableStateFlow<Long?>(null)
+    /** A call I made: their phone is ringing (it said so). */
+    val ringingThere = MutableStateFlow(false)
+    /** The loudspeaker: on for a meeting or a video call; a voice call starts on the earpiece. */
+    val speakerOn = MutableStateFlow(call != CALL_VOICE)
+    /** A call I made that ends unanswered: why, for the call log ("no_answer", "declined", "busy"). */
+    @Volatile var callOutcome: String? = null
+    /** A call: since when the other person has been gone (elapsedRealtime), or 0. */
+    @Volatile private var aloneSince = 0L
+    /** Who the node last said hosts this meeting (their id), kept after they've gone. */
+    @Volatile private var hostId = ""
 
     val status = MutableStateFlow<MeetStatus>(MeetStatus.Connecting)
     val people = MutableStateFlow<List<MeetPerson>>(emptyList())
@@ -565,6 +611,13 @@ internal class MeetSession(
         if (!begun.compareAndSet(false, true)) return
         // The service that keeps the meeting going outside the app: now, while the app is on screen.
         MeetService.start(app)
+        // A call I make rings for as long as their phone does (and the invite's trip), then gives up.
+        if (isCall && isHost) later(CALL_RING_S * 1000 + 5000) {
+            if (connectedAt.value == null && !over.get()) {
+                callOutcome = "no_answer"
+                hangUp("No answer")
+            }
+        }
         onWorker {
             try {
                 setUpMedia(micOk, camOk)
@@ -607,8 +660,9 @@ internal class MeetSession(
         } else {
             mic.value = false
         }
-        if (camOk) startCamera(f) else cam.value = false
-        if (videoTrack == null) cam.value = false
+        // a voice call: the camera is made ready but stays off (and dark) until Camera is tapped
+        if (camOk) startCamera(f, on = call != CALL_VOICE) else cam.value = false
+        if (videoTrack == null || call == CALL_VOICE) cam.value = false
         if (isHost) {
             // a screencast source: kept sharp (fewer pictures a second rather than a blurred page)
             val src = f.createVideoSource(true)
@@ -623,12 +677,13 @@ internal class MeetSession(
         speakerBefore = am.isSpeakerphoneOn
         am.mode = AudioManager.MODE_IN_COMMUNICATION
         @Suppress("DEPRECATION")
-        am.isSpeakerphoneOn = true
+        am.isSpeakerphoneOn = speakerOn.value
     }
 
-    private fun startCamera(f: PeerConnectionFactory) {
+    /** [on] false: ready, but not capturing (a voice call), until [setCam]. */
+    private fun startCamera(f: PeerConnectionFactory, on: Boolean = true) {
         if (MeetRtc.onEmulator) {
-            startTestPicture(f)
+            startTestPicture(f, on)
             return
         }
         val en = Camera2Enumerator(app)
@@ -639,23 +694,23 @@ internal class MeetSession(
         val helper = SurfaceTextureHelper.create("meet-camera", MeetRtc.egl.eglBaseContext)
         val src = f.createVideoSource(false)
         cap.initialize(helper, app, src.capturerObserver)
-        cap.startCapture(CAPTURE_W, CAPTURE_H, CAPTURE_FPS)
+        if (on) cap.startCapture(CAPTURE_W, CAPTURE_H, CAPTURE_FPS)
         capturer = cap
         textures = helper
         videoSource = src
-        videoTrack = f.createVideoTrack("camera", src).also { localVideo.value = it }
+        videoTrack = f.createVideoTrack("camera", src).also { it.setEnabled(on); localVideo.value = it }
     }
 
     /** On an emulator: a picture of its own in place of the camera, so testers can tell the videos apart. */
-    private fun startTestPicture(f: PeerConnectionFactory) {
+    private fun startTestPicture(f: PeerConnectionFactory, on: Boolean = true) {
         val cap = MeetTestPicture(LiveMe.name)
         val src = f.createVideoSource(false)
         cap.initialize(null, app, src.capturerObserver)
-        cap.startCapture(CAPTURE_W, CAPTURE_H, CAPTURE_FPS)
+        if (on) cap.startCapture(CAPTURE_W, CAPTURE_H, CAPTURE_FPS)
         frontCamera.value = false // not mirrored in my own corner: the words read the right way round
         capturer = cap
         videoSource = src
-        videoTrack = f.createVideoTrack("camera", src).also { localVideo.value = it }
+        videoTrack = f.createVideoTrack("camera", src).also { it.setEnabled(on); localVideo.value = it }
         Log.i(TAG, "emulator: sending a test picture in place of the camera")
     }
 
@@ -1050,7 +1105,9 @@ internal class MeetSession(
                 }
                 val before = people.value.map { it.id }.toSet()
                 people.value = list
+                list.firstOrNull { it.host }?.let { hostId = it.id }
                 if (status.value !is MeetStatus.Ended) status.value = MeetStatus.InMeeting
+                if (isCall) callRoster(list)
                 // someone new while I record: they're told too
                 if (recorder != null && list.any { it.id !in before }) sayRecording(true)
                 // whoever was recording has gone
@@ -1069,6 +1126,11 @@ internal class MeetSession(
             "chat" -> {
                 if (from.isEmpty()) return
                 val o = openJson(v.optString("c")) ?: return
+                // A call's other end hung up ({"bye": 1} under the meeting key; old apps drop it).
+                if (o.has("bye")) {
+                    if (isCall && from != myId) end("Call ended")
+                    return
+                }
                 // The host recording the meeting (MeetRecord.kt): {"rec": 1} / {"rec": 0}, under the
                 // meeting key like the mute below; it counts only from the host. Older apps drop it.
                 if (o.has("rec")) {
@@ -1118,7 +1180,7 @@ internal class MeetSession(
                 notice.value = "${v.optString("by").ifBlank { "The host" }} muted everyone"
             }
             "removed" -> end("${v.optString("by").ifBlank { "The host" }} removed you from the meeting")
-            "ended" -> end("${v.optString("by").ifBlank { "The host" }} ended the meeting")
+            "ended" -> end(if (isCall) "Call ended" else "${v.optString("by").ifBlank { "The host" }} ended the meeting")
         }
     }
 
@@ -1171,12 +1233,68 @@ internal class MeetSession(
         if (on) {
             runCatching { cap.startCapture(CAPTURE_W, CAPTURE_H, CAPTURE_FPS) }
             t.setEnabled(true)
+            // a voice call turned to video: off the earpiece, as the phone is now held away
+            if (isCall && !speakerOn.value) speakerNow(true)
         } else {
             t.setEnabled(false)
             runCatching { cap.stopCapture() } // the camera light goes off too
         }
         cam.value = on
         sendState()
+    }
+
+    /** The loudspeaker on or off (the earpiece). */
+    fun setSpeaker(on: Boolean) = onWorker { speakerNow(on) }
+
+    private fun speakerNow(on: Boolean) {
+        val am = app.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        @Suppress("DEPRECATION")
+        runCatching { am.isSpeakerphoneOn = on }
+        speakerOn.value = on
+    }
+
+    /**
+     * A call: hang up, for both ends. The other phone hears "bye" (and, if I rang, the node ends
+     * the room and their ring stops). [reason] is what my screen says for a moment after.
+     */
+    fun hangUp(reason: String? = "Call ended") = onWorker {
+        if (over.get()) return@onWorker
+        send(JSONObject().put("t", "chat").put("c", sealJson(JSONObject().put("bye", 1))))
+        if (isHost) {
+            send(JSONObject().put("t", "end"))
+            val all = invited.toList()
+            Thread({ sendMeetInvites(all, room, "", meta(ended = true)) }, "meet-ended").start()
+        }
+        later(300) { end(reason) }
+    }
+
+    /** The host's signed end notice came by the relays (MeetInvites): over, if [from] hosts it. */
+    fun endedByHost(from: String) = onWorker {
+        if (over.get() || from.isEmpty() || from != hostId) return@onWorker
+        end(if (isCall) "Call ended" else "${nameOf(from)} ended the meeting")
+    }
+
+    /** A call I made: they declined, or they're on another call (their phone said so). */
+    fun declined(re: String) {
+        if (!isCall || !isHost || connectedAt.value != null) return
+        callOutcome = if (re == "busy") "busy" else "declined"
+        hangUp(if (re == "busy") "On another call" else "Declined")
+    }
+
+    /** A call: the other person came in, or went (hung up without a word, or lost for good). */
+    private fun callRoster(list: List<MeetPerson>) {
+        if (list.any { !it.me }) {
+            aloneSince = 0L
+            if (connectedAt.value == null) {
+                connectedAt.value = SystemClock.elapsedRealtime()
+                ringingThere.value = false
+                Calls.connected(this)
+            }
+        } else if (connectedAt.value != null && aloneSince == 0L) {
+            val since = SystemClock.elapsedRealtime()
+            aloneSince = since
+            later(CALL_ALONE_MS) { if (aloneSince == since && !over.get()) hangUp("Call ended") }
+        }
     }
 
     fun flipCamera() {
@@ -1603,6 +1721,7 @@ internal class MeetSession(
             .put("started", startedAt / 1000).apply {
                 if (ended) put("ended", true)
                 if (group.isNotEmpty()) put("g", liveGroupTag(group, room))
+                if (isCall) put("call", call)
             }.toString()
 
     /** Host: out of this meeting, and they can't come back into it. */
@@ -1716,7 +1835,8 @@ internal class MeetSession(
     /** Over for me (left, removed, ended, or lost). The screen shows why, then closes it. */
     fun end(reason: String?) {
         if (!over.compareAndSet(false, true)) return
-        Log.i(TAG, "meeting ${room.take(10)} over for me: ${reason ?: "left"}")
+        Log.i(TAG, "${if (isCall) "call" else "meeting"} ${room.take(10)} over for me: ${reason ?: "left"}")
+        if (isCall) Calls.ended(this)
         status.value = MeetStatus.Ended(reason)
         MeetService.stop(app)
         // a recording ends with the meeting, before its videos close; the file then waits for Save / Share / Delete
@@ -1789,6 +1909,8 @@ internal class MeetSession(
         /** The long side of a shared screen. */
         const val SCREEN_SIDE = 1280
         const val MAX_ATTEMPTS = 8
+        /** A call: the other person gone this long (after the node's own grace) ends it. */
+        const val CALL_ALONE_MS = 2500L
         /** How often a recording is told who and what to show. */
         const val REC_SCENE_MS = 300L
     }
