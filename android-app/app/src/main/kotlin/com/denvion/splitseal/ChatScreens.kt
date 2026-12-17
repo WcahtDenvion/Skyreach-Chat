@@ -208,6 +208,8 @@ internal fun ChatListScreen(
     onCall: (String, Boolean) -> Unit = { _, _ -> },
     onDeleteCall: (CallEntry) -> Unit = {},
     onClearCalls: () -> Unit = {},
+    /** A new phone (no chats, no contacts): restore a backup (Backup.kt). */
+    onRestoreBackup: () -> Unit = {},
 ) {
     SystemBars(Color.White, darkIcons = true)
     var filter by remember { mutableStateOf(ListFilter.ALL) }
@@ -449,6 +451,8 @@ internal fun ChatListScreen(
                             tab != TAB_CHATS || q.isNotEmpty() -> null
                             custom != null -> "Add chats" to { editing = custom }
                             filter == ListFilter.GROUPS -> "New group" to onNewGroup
+                            // nothing here yet: maybe this is a new phone
+                            filter == ListFilter.ALL && chats.isEmpty() && contacts.isEmpty() -> "Restore from a backup" to onRestoreBackup
                             else -> null
                         },
                     )

@@ -1280,6 +1280,9 @@ struct ContentView: View {
     /// A call ringing here (Calls.swift), and whether the app is on screen.
     @ObservedObject private var calls = Calls.shared
     @Environment(\.scenePhase) private var scenePhase
+    /// Settings → Backup (Backup.swift); `backupRestoreFirst`: straight to picking a backup (a new phone).
+    @State private var showBackup = false
+    @State private var backupRestoreFirst = false
     /// Moves every 10 s, so an invite card goes away once it has rung long enough.
     @State private var ringTick = 0
     @State private var meetNote: String? = nil
@@ -1724,6 +1727,12 @@ struct ContentView: View {
                     }
                 } else if showLiveNow {
                     LiveNowView(onWatch: { startWatching($0) }, onClose: { showLiveNow = false })
+                } else if showBackup {
+                    BackupView(onBack: { showBackup = false; backupRestoreFirst = false }, busyElsewhere: {
+                        if let m = meetHost.current { return m.isCall ? "End the call first" : "Leave the meeting first" }
+                        if liveHost.current != nil { return "End your live first" }
+                        return nil
+                    }, startWithRestore: backupRestoreFirst)
                 } else if let picked = naming {
                     NameGroupView(myName: identity["name"] as? String ?? "", members: picked,
                                   onBack: { naming = nil; pickingFor = "new" },
@@ -1809,7 +1818,8 @@ struct ContentView: View {
                         }
                     )
                 } else if tab == TAB_SETTINGS {
-                    ProfileView(identity: identity, tab: tab, onTab: { tab = $0 }, onSaveName: { saveName($0) }, onPublish: { phone in
+                    ProfileView(identity: identity, tab: tab, onTab: { tab = $0 }, onSaveName: { saveName($0) },
+                                onBackup: { backupRestoreFirst = false; showBackup = true }, onPublish: { phone in
                         var id = identity
                         id["phone"] = phone
                         if let data = try? JSONSerialization.data(withJSONObject: id), let json = String(data: data, encoding: .utf8) {
@@ -1842,7 +1852,8 @@ struct ContentView: View {
                         onSaveLists: { customLists = $0; Store.saveCustomLists($0) },
                         pinnedGroup: pinnedGroup,
                         onPin: { c, on in pinGroup(c.group, on) },
-                        onCall: { who, video in startCall(who, video: video) }
+                        onCall: { who, video in startCall(who, video: video) },
+                        onRestoreBackup: { backupRestoreFirst = true; showBackup = true }
                     )
                 }
             }
@@ -2001,6 +2012,8 @@ struct ChatListView: View {
     var onPin: (Chat, Bool) -> Void = { _, _ in }
     /// Ring someone (their identity): a video call (true) or a voice call (Calls.swift).
     var onCall: (String, Bool) -> Void = { _, _ in }
+    /// A new phone (no chats, no contacts): restore a backup (Backup.swift).
+    var onRestoreBackup: () -> Void = {}
     @ObservedObject private var lives = LiveInvites.shared
     @ObservedObject private var callLog = CallLog.shared
     @State private var confirmClearCalls = false
@@ -2240,6 +2253,10 @@ struct ChatListView: View {
                                 }
                                 if tab == TAB_CHATS && filter == .groups && custom == nil && q.isEmpty {
                                     Button("New group", action: onNewGroup).buttonStyle(.borderedProminent).tint(.dvBlue).padding(.top, 8)
+                                }
+                                // nothing here yet: maybe this is a new phone
+                                if tab == TAB_CHATS && filter == .all && custom == nil && q.isEmpty && chats.isEmpty && contacts.isEmpty {
+                                    Button("Restore from a backup", action: onRestoreBackup).buttonStyle(.borderedProminent).tint(.dvBlue).padding(.top, 8)
                                 }
                             }
                             .frame(maxWidth: .infinity).padding(.horizontal, 40).padding(.vertical, 48)
@@ -2529,6 +2546,8 @@ struct ProfileView: View {
     let tab: Int
     let onTab: (Int) -> Void
     let onSaveName: (String) -> Void
+    /// Backup and a new phone (Backup.swift).
+    var onBackup: () -> Void = {}
     let onPublish: (String) -> Void
     @State private var myPhone: String = ""
     @State private var myName: String = ""
@@ -2568,6 +2587,23 @@ struct ProfileView: View {
                             }.disabled(myName.trimmingCharacters(in: .whitespaces).isEmpty || myName == name)
                         }
                         .onAppear { if myName.isEmpty { myName = name } }
+
+                        // Backup and a new phone (Backup.swift)
+                        Button(action: onBackup) {
+                            HStack(spacing: 12) {
+                                Image(systemName: "icloud.and.arrow.up").font(.system(size: 20)).foregroundColor(.dvBlue)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Backup and new phone").font(.system(size: 16, weight: .semibold)).foregroundColor(.dvInk)
+                                    Text(BackupModel.shared.last.map { "Last backup \(chatTime($0.0.timeIntervalSince1970))" } ?? "No backup yet")
+                                        .font(.system(size: 13)).foregroundColor(.dvSub).lineLimit(1)
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right").font(.system(size: 14, weight: .semibold)).foregroundColor(.dvSub)
+                            }
+                            .padding(.horizontal, 14).padding(.vertical, 13)
+                            .background(RoundedRectangle(cornerRadius: 14).fill(Color(hex: 0xF1F4F7)))
+                        }
+                        .buttonStyle(.plain)
 
                         VStack(spacing: 2) {
                             Text("WCAHT identity address").font(.system(size: 12)).foregroundColor(.dvSub)

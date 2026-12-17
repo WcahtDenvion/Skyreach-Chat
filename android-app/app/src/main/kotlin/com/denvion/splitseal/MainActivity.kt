@@ -68,6 +68,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.material.icons.outlined.*
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.outlined.Chat
 import androidx.compose.material.icons.automirrored.outlined.Forward
 import androidx.compose.material.icons.automirrored.outlined.Reply
@@ -1535,6 +1536,9 @@ private fun App(proto: String) {
     var watchingLive by remember { mutableStateOf<LiveInvite?>(null) }
     /** The "Live now" list of public lives is open. */
     var showLiveNow by remember { mutableStateOf(false) }
+    /** Settings → Backup (Backup.kt): make one, or restore one on a new phone. */
+    var showBackup by remember { mutableStateOf(false) }
+    var backupRestoreFirst by remember { mutableStateOf(false) }
     var showNewChat by remember { mutableStateOf(false) }
     /** Picking people: "new" for a new group, else the id of the group they join. */
     var pickingFor by remember { mutableStateOf<String?>(null) }
@@ -2028,6 +2032,18 @@ private fun App(proto: String) {
                     LiveHost.current.value = LiveSession(ctx, squad, title, mode, sharing = screen, group = liveGroup?.id ?: "")
                 }
                 showLiveNow -> LiveNowScreen(onWatch = startWatching, onClose = { showLiveNow = false })
+                showBackup -> BackupScreen(
+                    onBack = { showBackup = false; backupRestoreFirst = false },
+                    startWithRestore = backupRestoreFirst,
+                    busyElsewhere = {
+                        when {
+                            MeetHost.current.value?.isCall == true -> "End the call first"
+                            MeetHost.current.value != null -> "Leave the meeting first"
+                            LiveHost.current.value != null -> "End your live first"
+                            else -> null
+                        }
+                    },
+                )
                 naming != null -> {
                     val picked = naming.orEmpty()
                     NameGroupScreen(
@@ -2163,6 +2179,7 @@ private fun App(proto: String) {
                     identity, tab,
                     currentHost = Server.host,
                     onTab = { tab = it },
+                    onBackup = { backupRestoreFirst = false; showBackup = true },
                     onPublish = { publishPhone(it) },
                     onSaveName = { newName ->
                         val nm = newName.trim().ifBlank { "Me" }
@@ -2197,6 +2214,7 @@ private fun App(proto: String) {
                     onDeleteContact = { deleteContact(it) },
                     onFavourite = { c, on -> store.setFavourite(c.identityPub, on); listTick++ },
                     onReadAll = { chatRows.forEach { store.markThreadSeen(it.identityPub) }; listTick++ },
+                    onRestoreBackup = { backupRestoreFirst = true; showBackup = true },
                     onGoLive = { goLive(emptySet()) },
                     onWatchLive = startWatching,
                     onLiveNow = { showLiveNow = true },
@@ -2526,8 +2544,11 @@ private fun ProfileScreen(
     onPublish: (String) -> Unit,
     onSaveName: (String) -> Unit,
     onSaveHost: (String) -> Unit,
+    onBackup: () -> Unit = {},
 ) {
     SystemBars(Blue, darkIcons = false)
+    val ctxBackup = LocalContext.current
+    val lastBackup = remember { Backup.last(ctxBackup) }
     val name = identity.optString("name", "Me")
     val address = identity.optString("address")
     val card = identity.optString("card")
@@ -2584,6 +2605,25 @@ private fun ProfileScreen(
                         .padding(vertical = 14.dp),
                     contentAlignment = Alignment.Center,
                 ) { Text("Save name", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold) }
+
+                // Backup and a new phone (Backup.kt)
+                Spacer(Modifier.height(16.dp))
+                Row(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Color(0xFFF1F4F7))
+                        .clickable(onClick = onBackup).padding(horizontal = 14.dp, vertical = 13.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(Icons.Outlined.Backup, null, tint = Blue, modifier = Modifier.size(24.dp))
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("Backup and new phone", color = Ink, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            lastBackup?.let { "Last backup ${chatTime(it.first)}" } ?: "No backup yet",
+                            color = Sub, fontSize = 13.sp, maxLines = 1,
+                        )
+                    }
+                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = Sub, modifier = Modifier.size(22.dp))
+                }
 
                 Spacer(Modifier.height(18.dp))
                 Text("WCAHT identity address", fontSize = 12.sp, color = Sub)
