@@ -223,7 +223,7 @@ internal class LiveScreenCapture(
         projection.registerCallback(stopCallback, main)
         vd = runCatching {
             projection.createVirtualDisplay(
-                "Denvion live", s.width, s.height, dpi,
+                "Soonloop live", s.width, s.height, dpi,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, surface, null, main,
             )
         }.onFailure { Log.w(TAG, "screen capture failed: ${it.message}") }.getOrNull() ?: return false

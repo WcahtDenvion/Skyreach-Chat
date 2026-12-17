@@ -318,7 +318,7 @@ internal fun saveShown(ctx: Context, file: File, m: ShowMeta): String? = runCatc
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, m.name)
             put(MediaStore.MediaColumns.MIME_TYPE, mime)
-            put(MediaStore.MediaColumns.RELATIVE_PATH, "$dirName/Denvion")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, "$dirName/Soonloop")
             put(MediaStore.MediaColumns.IS_PENDING, 1)
         }
         val uri = ctx.contentResolver.insert(collection, values) ?: return "Couldn't save it"
@@ -326,7 +326,7 @@ internal fun saveShown(ctx: Context, file: File, m: ShowMeta): String? = runCatc
         ctx.contentResolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
     } else {
         @Suppress("DEPRECATION")
-        val dir = File(Environment.getExternalStoragePublicDirectory(dirName), "Denvion").apply { mkdirs() }
+        val dir = File(Environment.getExternalStoragePublicDirectory(dirName), "Soonloop").apply { mkdirs() }
         var out = File(dir, m.name)
         var i = 1
         while (out.exists()) out = File(dir, "${m.name.substringBeforeLast('.')} (${i++}).${m.name.substringAfterLast('.', "bin")}")

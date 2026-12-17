@@ -267,7 +267,7 @@ private func videoThumb(_ url: URL) async -> UIImage? {
 /// Save a shown photo or video to the Photos library (add-only access). Nil, or why it couldn't.
 func saveShownToPhotos(_ file: URL, _ m: ShowMeta) async -> String? {
     let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
-    guard status == .authorized || status == .limited else { return "Saving needs access to add to your photos (Settings → Denvion → Photos)" }
+    guard status == .authorized || status == .limited else { return "Saving needs access to add to your photos (Settings → Soonloop → Photos)" }
     do {
         try await PHPhotoLibrary.shared().performChanges {
             let req = PHAssetCreationRequest.forAsset()

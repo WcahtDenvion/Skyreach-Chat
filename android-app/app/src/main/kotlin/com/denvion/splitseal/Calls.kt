@@ -349,7 +349,7 @@ internal object Calls {
     fun ringNotification(ctx: Context): Notification = ringing.value?.let { incomingNotification(ctx, it) }
         ?: NotificationCompat.Builder(ctx, CALL_CHANNEL)
             .setSmallIcon(android.R.drawable.sym_call_incoming)
-            .setContentTitle("Denvion")
+            .setContentTitle("Soonloop")
             .setSilent(true)
             .build()
 

@@ -40,7 +40,7 @@ private let BAK_KEEP_KEYS: Set<String> = ["backup_last_at", "backup_last_bytes",
 struct BackupError: LocalizedError {
     let message: String
     var errorDescription: String? { message }
-    static let notBackup = BackupError(message: "This isn't a Skyreach backup file.")
+    static let notBackup = BackupError(message: "This isn't a Soonloop backup file.")
     static let damaged = BackupError(message: "This backup file is damaged. Nothing on this phone was changed.")
     static let cutShort = BackupError(message: "This backup file is incomplete (cut short). Nothing on this phone was changed.")
     static let wrongPassword = BackupError(message: "That password doesn't open this backup.")
@@ -95,7 +95,7 @@ enum BackupState: Equatable {
             f.dateFormat = "yyyy-MM-dd"
             return f.string(from: Date())
         }()
-        let out = FileManager.default.temporaryDirectory.appendingPathComponent("Skyreach backup \(day).skybak")
+        let out = FileManager.default.temporaryDirectory.appendingPathComponent("Soonloop backup \(day).skybak")
         Task.detached(priority: .userInitiated) {
             do {
                 let bytes = try BackupFile.write(to: out, password: password) { label, f in
@@ -423,7 +423,7 @@ enum BackupFile {
         let bytes = try src.read(len)
         guard let h = (try? JSONSerialization.jsonObject(with: bytes)) as? [String: Any] else { throw BackupError.notBackup }
         guard (h["v"] as? Int) == 1, (h["kdf"] as? String) == "pbkdf2-sha256" else {
-            throw BackupError(message: "This backup was made by a newer Skyreach. Update the app, then restore.")
+            throw BackupError(message: "This backup was made by a newer Soonloop. Update the app, then restore.")
         }
         let salt = Data(base64Encoded: h["salt"] as? String ?? "") ?? Data()
         let prefix = Data(base64Encoded: h["nonce"] as? String ?? "") ?? Data()
@@ -716,7 +716,7 @@ struct BackupView: View {
                             VStack(spacing: 10) {
                                 Text(w.0).font(.system(size: 15)).foregroundColor(.dvInk)
                                 if w.1 > 0 { ProgressView(value: w.1).tint(.dvBlue) } else { ProgressView().tint(.dvBlue) }
-                                Text("Keep Skyreach open until it finishes.").font(.system(size: 13)).foregroundColor(.dvSub)
+                                Text("Keep Soonloop open until it finishes.").font(.system(size: 13)).foregroundColor(.dvSub)
                             }
                             .padding(.top, 18)
                         } else {
@@ -742,7 +742,7 @@ struct BackupView: View {
                         }
                         VStack(spacing: 14) {
                             BackupNote(icon: "iphone", title: "Moving to a new phone",
-                                       text: "Back up here, install Skyreach on the new phone, then tap Restore there and pick this file. Use your ID on one phone at a time.")
+                                       text: "Back up here, install Soonloop on the new phone, then tap Restore there and pick this file. Use your ID on one phone at a time.")
                             BackupNote(icon: "lock", title: "Only your password opens it",
                                        text: "The password can't be reset or recovered. Without it nobody can open the backup, not even us.")
                         }
@@ -825,7 +825,7 @@ struct BackupView: View {
         } message: {
             if let info = opened?.0 {
                 if info.platform == "ios" {
-                    Text("\(info.name.isEmpty ? "Your ID" : info.name) · \(backupWhen(Date(timeIntervalSince1970: Double(info.made) / 1000)))\n\(info.chats) chats · \(info.contacts) contacts · \(info.files) files (\(backupSize(info.bytes)))\n\nEverything on this phone is replaced by the backup, including the ID it has now. Skyreach closes when it's done: open it again.")
+                    Text("\(info.name.isEmpty ? "Your ID" : info.name) · \(backupWhen(Date(timeIntervalSince1970: Double(info.made) / 1000)))\n\(info.chats) chats · \(info.contacts) contacts · \(info.files) files (\(backupSize(info.bytes)))\n\nEverything on this phone is replaced by the backup, including the ID it has now. Soonloop closes when it's done: open it again.")
                 } else {
                     Text(info.platform == "android" ? "It was made on an Android phone. An iPhone can't restore it yet." : "It was made on another kind of phone.")
                 }
@@ -946,10 +946,10 @@ private struct RestoredCover: View {
         VStack(spacing: 14) {
             Image(systemName: "checkmark.circle.fill").font(.system(size: 56)).foregroundColor(.dvGreen)
             Text("Restored").font(.system(size: 24, weight: .semibold)).foregroundColor(.dvInk)
-            Text("Skyreach closes now. Open it again to finish.").font(.system(size: 15)).foregroundColor(.dvSub)
+            Text("Soonloop closes now. Open it again to finish.").font(.system(size: 15)).foregroundColor(.dvSub)
                 .multilineTextAlignment(.center)
             Button(action: { exit(0) }) {
-                Text("Close Skyreach").font(.system(size: 16, weight: .semibold)).foregroundColor(.white)
+                Text("Close Soonloop").font(.system(size: 16, weight: .semibold)).foregroundColor(.white)
                     .padding(.horizontal, 32).padding(.vertical, 13).background(Capsule().fill(Color.dvBlue))
             }
             .padding(.top, 8)

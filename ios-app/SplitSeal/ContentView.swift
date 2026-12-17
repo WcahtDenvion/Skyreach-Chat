@@ -1593,7 +1593,7 @@ struct ContentView: View {
         let card = identity["card"] as? String ?? ""
         let myName = (identity["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Someone"
         Task.detached {
-            let shipStr = SealCore.sealShippable(seed, card, devicePub, "👋 \(myName) added you on Denvion", false)
+            let shipStr = SealCore.sealShippable(seed, card, devicePub, "👋 \(myName) added you on Soonloop", false)
             if let ship = (try? JSONSerialization.jsonObject(with: Data(shipStr.utf8))) as? [String: Any], (ship["ok"] as? Bool) == true {
                 await shipSeal(ship)
             }
@@ -2592,7 +2592,7 @@ struct ProfileView: View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Image(systemName: "shield.fill").foregroundColor(.white).font(.system(size: 20))
-                Text("My Denvion ID").font(.system(size: 20, weight: .bold)).foregroundColor(.white)
+                Text("My Soonloop ID").font(.system(size: 20, weight: .bold)).foregroundColor(.white)
                 Spacer()
             }
             .padding(16).frame(maxWidth: .infinity)

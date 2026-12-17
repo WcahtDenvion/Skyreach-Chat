@@ -125,8 +125,8 @@ class LiveService : Service() {
     }
 
     private fun noteText(s: LiveSession): String {
-        if (s.screenPaused.value) return if (s.screenShared.value) "Screen sharing stopped · open Denvion to share again"
-        else "Not sharing your screen yet · open Denvion to share it"
+        if (s.screenPaused.value) return if (s.screenShared.value) "Screen sharing stopped · open Soonloop to share again"
+        else "Not sharing your screen yet · open Soonloop to share it"
         val n = s.watching.value.size
         val watching = if (n == 0) "Nobody watching yet" else "$n watching"
         val last = s.chat.value.lastOrNull { !it.mine && SystemClock.elapsedRealtime() - it.at < 60_000 }
@@ -143,7 +143,7 @@ class LiveService : Service() {
         val public = NotificationCompat.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.presence_video_online)
             .setContentTitle("You're live")
-            .setContentText("Tap to open Denvion")
+            .setContentText("Tap to open Soonloop")
             .build()
         return NotificationCompat.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.presence_video_online)

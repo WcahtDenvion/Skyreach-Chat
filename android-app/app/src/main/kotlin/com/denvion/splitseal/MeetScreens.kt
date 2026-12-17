@@ -802,7 +802,7 @@ internal fun MeetRecordingPrompt() {
                     .also { if (it == null) MeetRecordings.saved(ctx.applicationContext, f) }
             }
             saving = false
-            toast(why ?: if (inGroup) "Saved to Movies › Denvion, and kept in the group's folder" else "Saved to Movies › Denvion")
+            toast(why ?: if (inGroup) "Saved to Movies › Soonloop, and kept in the group's folder" else "Saved to Movies › Soonloop")
         }
     }
     // before Android 10 saving into the phone's folders needs the storage permission
