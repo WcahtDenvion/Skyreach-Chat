@@ -85,7 +85,7 @@ internal fun chatTime(ts: Long): String {
 internal fun contactLine(c: Contact): String = when {
     c.phone.isNotBlank() -> c.phone
     c.address.isNotBlank() -> c.address.take(14) + "…"
-    else -> "Soonloop"
+    else -> "SoonLoop"
 }
 
 @Composable
@@ -856,7 +856,7 @@ internal fun NewChatScreen(
                 ActionRow(Icons.Filled.QrCodeScanner, "Scan a contact code", onClick = onScan)
             }
         }
-        item { SectionLabel("Contacts on Soonloop") }
+        item { SectionLabel("Contacts on SoonLoop") }
         if (shown.isEmpty()) item {
             Text(
                 if (q.isEmpty()) "No contacts yet. Add someone with New contact." else "No contact matches “$q”.",

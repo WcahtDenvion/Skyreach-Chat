@@ -42,7 +42,7 @@ func chatTime(_ ts: Double) -> String {
 func contactLine(_ c: Contact) -> String {
     if !c.phone.isEmpty { return c.phone }
     if !c.address.isEmpty { return String(c.address.prefix(14)) + "…" }
-    return "Soonloop"
+    return "SoonLoop"
 }
 
 /// One of my own lists on the chat list's top row, after Groups (mirror of CustomList in
@@ -361,7 +361,7 @@ struct NewChatView: View {
                     .card()
                     .padding(.top, 16)
                 }
-                SectionLabel("Contacts on Soonloop")
+                SectionLabel("Contacts on SoonLoop")
                 if groups.isEmpty {
                     Text(q.isEmpty ? "No contacts yet. Add someone with New contact." : "No contact matches “\(q)”.")
                         .font(.system(size: 15)).foregroundColor(.dvSub).padding(.horizontal, 32)

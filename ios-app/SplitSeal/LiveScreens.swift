@@ -364,7 +364,7 @@ struct LiveSetupView: View {
                     LiveModeRow("Everyone in “\(group.name)”", "Its \(choices.count) member\(choices.count == 1 ? "" : "s"), nobody else",
                                 "person.3.fill", mode == .pick) { mode = .pick }
                 }
-                LiveModeRow("Anyone on Soonloop", "Listed under Live now for anyone with the app", "globe", mode == .publicLive) { mode = .publicLive }
+                LiveModeRow("Anyone on SoonLoop", "Listed under Live now for anyone with the app", "globe", mode == .publicLive) { mode = .publicLive }
                 LiveModeRow("All my contacts", "Every contact (\(friends.count)) can watch, nobody else", "person.2.fill", mode == .contacts) { mode = .contacts }
                 if group == nil {
                     LiveModeRow("Choose who", "Only the friends you tick", "lock.fill", mode == .pick) { mode = .pick }
@@ -511,7 +511,7 @@ struct LiveNowView: View {
                 Spacer()
             }
             .padding(.horizontal, 16).padding(.vertical, 12)
-            Text("Public lives anyone on Soonloop can watch. Lives only for friends never show here.")
+            Text("Public lives anyone on SoonLoop can watch. Lives only for friends never show here.")
                 .font(.system(size: 12)).foregroundColor(.dvSub).padding(.horizontal, 20).padding(.bottom, 6)
             let list = lives.publicNow
             if list.isEmpty {
@@ -864,7 +864,7 @@ struct LiveHostView: View {
             Button("Cancel", role: .cancel) { removing = nil }
         } message: {
             Text(isPublic
-                ? "Kick out: their app closes this live and their messages stop; they can watch your next one. Ban: this live and every one after it, until you lift it (Go live → Banned). A public live isn't encrypted for one person: Soonloop keeps them out, but a modified one could still watch. Changed your mind? Tap their name at the bottom of your live to let them back in."
+                ? "Kick out: their app closes this live and their messages stop; they can watch your next one. Ban: this live and every one after it, until you lift it (Go live → Banned). A public live isn't encrypted for one person: SoonLoop keeps them out, but a modified one could still watch. Changed your mind? Tap their name at the bottom of your live to let them back in."
                 : "Kick out: locked out of this live right away (the key changes); they can watch your next one. Ban: this live and every one after it, until you lift it (Go live → Banned). Changed your mind? Tap their name at the bottom of your live to let them back in.")
         }
         // Tap someone I put out: let them back in (a ban is lifted too).

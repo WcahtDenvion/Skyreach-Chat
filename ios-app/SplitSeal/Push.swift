@@ -14,7 +14,7 @@ import WebRTC
 //
 // * A call: a VoIP push through Apple with only the call's room in it ──▶ the system's call screen
 //   rings at once (CallKit: iOS ends an app that gets a call's push and doesn't show a call) as
-//   "Soonloop" ──▶ the app reads its mailbox here (PushWake) ──▶ the caller's name and voice / video
+//   "SoonLoop" ──▶ the app reads its mailbox here (PushWake) ──▶ the caller's name and voice / video
 //   are filled in (Calls.incoming); no invite in time ──▶ the call goes.
 // * A message: an alert through Apple that says only "New message" (no name, no words: Apple
 //   never sees who wrote or what). Opening the app reads it. While the app is open those alerts
@@ -290,7 +290,7 @@ enum CallEnd { case missed, remote, declined, failed }
         return u
     }
 
-    /// A call's wake-up (PushReg): ring now as "Soonloop"; the name comes with the invite. Every
+    /// A call's wake-up (PushReg): ring now as "SoonLoop"; the name comes with the invite. Every
     /// wake-up is reported, even for a call already on screen (that one is refused as a repeat).
     func woken(_ room: String) {
         guard let provider else { return }
@@ -300,7 +300,7 @@ enum CallEnd { case missed, remote, declined, failed }
         let already = shown[key] != nil
         shown[key] = id
         if !already && here == nil { placeholders.insert(key) }
-        let u = here.map { update($0.fromName, video: $0.call == CALL_VIDEO) } ?? update("Soonloop", video: false)
+        let u = here.map { update($0.fromName, video: $0.call == CALL_VIDEO) } ?? update("SoonLoop", video: false)
         provider.reportNewIncomingCall(with: id, update: u) { err in
             Task { @MainActor in
                 guard let err else { return }

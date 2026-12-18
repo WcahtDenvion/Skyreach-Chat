@@ -771,7 +771,7 @@ with a slot/clock the receiver reads differently from the sender.
   hides the on-screen keyboard and shows only a small floating toolbar. **Click the emulator
   window and type on the host keyboard** — the soft keyboard appears on the first keystroke.
   `hw.keyboard=no` in the AVD config does NOT change this. `adb shell input text` always works.
-- **`adb shell run-as com.denvion.splitseal cat shared_prefs/denvion.xml`** is the fastest way to
+- **`adb shell run-as com.soonloop.app cat shared_prefs/denvion.xml`** is the fastest way to
   see a device's identity, contacts, threads and inbox — invaluable for two-device debugging.
   Contacts can be injected the same way (force-stop first) to pair devices without UI fiddling.
 - **Gateway shares are in-memory only.** Restarting a gateway drops the shares it held, so the

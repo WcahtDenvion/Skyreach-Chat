@@ -507,7 +507,7 @@ internal fun LiveSetupScreen(
                 ) { mode = LiveMode.PICK }
                 Spacer(Modifier.height(8.dp))
             }
-            ModeRow("Anyone on Soonloop", "Listed under Live now for anyone with the app", Icons.Filled.Public, mode == LiveMode.PUBLIC) { mode = LiveMode.PUBLIC }
+            ModeRow("Anyone on SoonLoop", "Listed under Live now for anyone with the app", Icons.Filled.Public, mode == LiveMode.PUBLIC) { mode = LiveMode.PUBLIC }
             Spacer(Modifier.height(8.dp))
             ModeRow("All my contacts", "Every contact (${open.size}) can watch, nobody else", Icons.Filled.Group, mode == LiveMode.CONTACTS) { mode = LiveMode.CONTACTS }
             if (group == null) {
@@ -623,7 +623,7 @@ internal fun LiveNowScreen(onWatch: (LiveInvite) -> Unit, onClose: () -> Unit) {
             Text("Live now", color = LiveInk, fontSize = 20.sp, fontWeight = FontWeight.Bold)
         }
         Text(
-            "Public lives anyone on Soonloop can watch. Lives only for friends never show here.",
+            "Public lives anyone on SoonLoop can watch. Lives only for friends never show here.",
             color = LiveSub, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
         )
         if (lives.isEmpty()) {
@@ -931,7 +931,7 @@ internal fun LiveHostScreen(
                     Text(
                         when {
                             !paused -> "Open the game or app you want to show. Everything you share goes out, " +
-                                "notifications too. Your live keeps going when you leave Soonloop."
+                                "notifications too. Your live keeps going when you leave SoonLoop."
                             shared -> "The app you shared closed, or Android stopped sharing. You're still live: " +
                                 "viewers see the last picture and hear you until you share again."
                             else -> "Android asks whether to share one app or the whole screen. " +
@@ -1211,7 +1211,7 @@ private fun KickOrBanDialog(f: LiveFriend, public: Boolean, onKick: () -> Unit, 
                 )
                 Text("Changed your mind? Tap their name at the bottom of your live to let them back in.", color = LiveSub, fontSize = 11.sp)
                 if (public) Text(
-                    "A public live isn't encrypted for one person: Soonloop keeps them out, but a modified one could still watch.",
+                    "A public live isn't encrypted for one person: SoonLoop keeps them out, but a modified one could still watch.",
                     color = LiveSub, fontSize = 11.sp,
                 )
             }

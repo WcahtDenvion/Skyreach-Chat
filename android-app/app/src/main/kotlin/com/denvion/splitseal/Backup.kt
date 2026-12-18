@@ -436,7 +436,7 @@ internal object Backup {
         if (len <= 0 || len > 4096) throw notBackup()
         val bytes = readN(inp, len)
         val h = runCatching { JSONObject(String(bytes, Charsets.UTF_8)) }.getOrNull() ?: throw notBackup()
-        if (h.optInt("v") != 1 || h.optString("kdf") != "pbkdf2-sha256") throw BackupError("This backup was made by a newer Soonloop. Update the app, then restore.")
+        if (h.optInt("v") != 1 || h.optString("kdf") != "pbkdf2-sha256") throw BackupError("This backup was made by a newer SoonLoop. Update the app, then restore.")
         val salt = unb64(h.optString("salt"))
         val prefix = unb64(h.optString("nonce"))
         val rounds = h.optInt("rounds")
@@ -581,7 +581,7 @@ internal object Backup {
         if (m?.optString("platform") == "ios") "This backup was made on an iPhone. An Android phone can't restore it yet."
         else "This backup is from another kind of phone. It can't be restored here yet."
 
-    private fun notBackup() = BackupError("This isn't a Soonloop backup file.")
+    private fun notBackup() = BackupError("This isn't a SoonLoop backup file.")
     private fun damaged() = BackupError("This backup file is damaged. Nothing on this phone was changed.")
     private fun cutShort() = BackupError("This backup file is incomplete (cut short). Nothing on this phone was changed.")
 
@@ -764,7 +764,7 @@ internal fun BackupScreen(onBack: () -> Unit, busyElsewhere: () -> String?, star
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)), color = Blue, trackColor = Hair)
                 }
                 Spacer(Modifier.height(8.dp))
-                Text("Keep Soonloop open until it finishes.", fontSize = 13.sp, color = Sub)
+                Text("Keep SoonLoop open until it finishes.", fontSize = 13.sp, color = Sub)
             } else {
                 (state as? BackupState.Done)?.let {
                     Text(it.message, fontSize = 15.sp, color = Green, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
@@ -795,7 +795,7 @@ internal fun BackupScreen(onBack: () -> Unit, busyElsewhere: () -> String?, star
                 }
             }
             Spacer(Modifier.height(26.dp))
-            Note(Icons.Outlined.PhoneAndroid, "Moving to a new phone", "Back up here, install Soonloop on the new phone, then tap Restore there and pick this file. Use your ID on one phone at a time.")
+            Note(Icons.Outlined.PhoneAndroid, "Moving to a new phone", "Back up here, install SoonLoop on the new phone, then tap Restore there and pick this file. Use your ID on one phone at a time.")
             Spacer(Modifier.height(14.dp))
             Note(Icons.Outlined.Lock, "Only your password opens it", "The password can't be reset or recovered. Without it nobody can open the backup, not even us.")
             Spacer(Modifier.height(40.dp))
@@ -808,7 +808,7 @@ internal fun BackupScreen(onBack: () -> Unit, busyElsewhere: () -> String?, star
             askNewPassword = false
             newPassword = pw
             val day = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
-            saveTo.launch("Soonloop backup $day.skybak")
+            saveTo.launch("SoonLoop backup $day.skybak")
         },
     )
     restoreFrom?.let { uri ->
@@ -838,7 +838,7 @@ internal fun BackupScreen(onBack: () -> Unit, busyElsewhere: () -> String?, star
                     } else {
                         "${info.name.ifBlank { "Your ID" }} · ${backupWhen(info.made)}\n" +
                             "${info.chats} chats · ${info.contacts} contacts · ${info.files} files (${backupSize(info.bytes)})\n\n" +
-                            "Everything on this phone is replaced by the backup, including the ID it has now. Soonloop starts again when it's done."
+                            "Everything on this phone is replaced by the backup, including the ID it has now. SoonLoop starts again when it's done."
                     },
                 )
             },

@@ -2163,7 +2163,7 @@ private fun App(proto: String) {
         scanLauncher.launch(
             ScanOptions().apply {
                 setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                setPrompt("Scan a Soonloop contact code")
+                setPrompt("Scan a SoonLoop contact code")
                 setBeepEnabled(false)
                 setOrientationLocked(false)
             }
@@ -2326,7 +2326,7 @@ private fun App(proto: String) {
         val myName = identity.optString("name", "Someone").ifBlank { "Someone" }
         scope.launch(Dispatchers.IO) {
             val ship = runCatching {
-                JSONObject(SealCore.sealShippable(seed, card, devicePub, "👋 $myName added you on Soonloop", false))
+                JSONObject(SealCore.sealShippable(seed, card, devicePub, "👋 $myName added you on SoonLoop", false))
             }.getOrNull()
             if (ship != null && ship.optBoolean("ok")) shipSeal(ship)
         }
@@ -2922,7 +2922,7 @@ private fun ProfileScreen(
         ) {
             Icon(Icons.Filled.Shield, null, tint = Color.White, modifier = Modifier.size(24.dp))
             Spacer(Modifier.width(8.dp))
-            Text("My Soonloop ID", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            Text("My SoonLoop ID", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
         }
         Box(Modifier.weight(1f)) {
             Column(
@@ -3009,7 +3009,7 @@ private fun ProfileScreen(
                     Modifier.clip(RoundedCornerShape(10.dp)).background(Blue)
                         .clickable {
                             val clip = ctxCopy.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
-                            clip?.setPrimaryClip(android.content.ClipData.newPlainText("Soonloop code", card))
+                            clip?.setPrimaryClip(android.content.ClipData.newPlainText("SoonLoop code", card))
                             android.widget.Toast.makeText(ctxCopy, "Code copied — paste it on the other device", android.widget.Toast.LENGTH_SHORT).show()
                         }
                         .padding(horizontal = 18.dp, vertical = 10.dp),

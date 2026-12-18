@@ -32,7 +32,7 @@
 //!   WCAHT_PUSH_FCM_KEY      path to the Firebase service account JSON
 //!   WCAHT_PUSH_APNS_KEY     path to the Apple push key (AuthKey_XXXX.p8)
 //!   WCAHT_PUSH_APNS_KEY_ID  its key id;  WCAHT_PUSH_APNS_TEAM  the Apple team id
-//!   WCAHT_PUSH_APNS_TOPIC   the app's bundle id (default com.denvion.splitseal)
+//!   WCAHT_PUSH_APNS_TOPIC   the app's bundle id (default com.soonloop.app)
 //!   WCAHT_PUSH_FCM_URL / WCAHT_PUSH_FCM_TOKEN_URL / WCAHT_PUSH_APNS_URL   (tests only)
 
 use std::collections::HashMap;
@@ -412,7 +412,7 @@ impl Senders {
                     key,
                     key_id,
                     team,
-                    topic: env("WCAHT_PUSH_APNS_TOPIC").unwrap_or_else(|| "com.denvion.splitseal".into()),
+                    topic: env("WCAHT_PUSH_APNS_TOPIC").unwrap_or_else(|| "com.soonloop.app".into()),
                     url: env("WCAHT_PUSH_APNS_URL"),
                     jwt: Mutex::new(None),
                 }),
@@ -881,7 +881,7 @@ mod tests {
             key,
             key_id: "KEY123".into(),
             team: "TEAM456".into(),
-            topic: "com.denvion.splitseal".into(),
+            topic: "com.soonloop.app".into(),
             url: Some("http://127.0.0.1:39781".into()),
             jwt: Mutex::new(None),
         };
@@ -894,7 +894,7 @@ mod tests {
         assert_eq!(got.len(), 2);
         let (path, h, body) = &got[0];
         assert_eq!(path, "/3/device/voiptok");
-        assert_eq!(h["apns-topic"], "com.denvion.splitseal.voip");
+        assert_eq!(h["apns-topic"], "com.soonloop.app.voip");
         assert_eq!(h["apns-push-type"], "voip");
         assert_eq!(serde_json::from_str::<Value>(body).unwrap(), json!({ "r": room }));
         // the provider token is a valid ES256 JWT from this key
@@ -906,7 +906,7 @@ mod tests {
             .expect("ES256 signature");
         let (path, h, body) = &got[1];
         assert_eq!(path, "/3/device/alerttok");
-        assert_eq!(h["apns-topic"], "com.denvion.splitseal");
+        assert_eq!(h["apns-topic"], "com.soonloop.app");
         assert_eq!(h["apns-push-type"], "alert");
         assert_eq!(h["apns-collapse-id"], "m");
         let v: Value = serde_json::from_str(body).unwrap();

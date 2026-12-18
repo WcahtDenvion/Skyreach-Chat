@@ -36,7 +36,7 @@
 
     <application
         android:allowBackup="false"
-        android:label="Soonloop"
+        android:label="SoonLoop"
         android:supportsRtl="true"
         android:usesCleartextTraffic="true"
         android:theme="@style/Theme.SplitSeal">

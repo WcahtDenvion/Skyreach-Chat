@@ -265,9 +265,9 @@ internal fun saveMeetFile(ctx: Context, path: String, f: MeetFile): String? =
 
 /** Where [saveMeetFile] puts it, in words. */
 internal fun savedWhere(f: MeetFile): String = when {
-    f.isImage -> "Pictures › Soonloop"
-    f.isVideo -> "Movies › Soonloop"
-    else -> "Downloads › Soonloop"
+    f.isImage -> "Pictures › SoonLoop"
+    f.isVideo -> "Movies › SoonLoop"
+    else -> "Downloads › SoonLoop"
 }
 
 /** Hand a meeting file to another app (the phone's share sheet: messages, mail, Drive…). */

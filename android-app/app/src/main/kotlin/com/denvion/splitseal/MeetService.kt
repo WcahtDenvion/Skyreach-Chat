@@ -121,7 +121,7 @@ class MeetService : Service() {
         val public = NotificationCompat.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.presence_video_online)
             .setContentTitle(if (s.isCall) "On a call" else "In a meeting")
-            .setContentText("Tap to open Soonloop")
+            .setContentText("Tap to open SoonLoop")
             .build()
         // a call: "Voice call · Maya" (the lock screen still shows only "On a call")
         val title = when {

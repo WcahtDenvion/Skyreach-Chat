@@ -4,7 +4,7 @@ plugins {
 }
 
 // Push (Push.kt): Firebase's settings come from app/google-services.json (Firebase console ▸
-// project settings ▸ the Android app com.denvion.splitseal). Not in git. Without it the app
+// project settings ▸ the Android app com.soonloop.app). Not in git. Without it the app
 // builds and runs as before, with no wake-ups while it's closed. Read here instead of with
 // Google's Gradle plugin: only these values are needed.
 val firebase: Map<String, String> = file("google-services.json").takeIf { it.exists() }?.let { f ->
@@ -13,7 +13,7 @@ val firebase: Map<String, String> = file("google-services.json").takeIf { it.exi
     val project = j["project_info"] as Map<String, Any?>
     val client = (j["client"] as List<Map<String, Any?>>).first {
         val info = (it["client_info"] as Map<String, Any?>)["android_client_info"] as Map<String, Any?>
-        info["package_name"] == "com.denvion.splitseal"
+        info["package_name"] == "com.soonloop.app"
     }
     val key = ((client["api_key"] as List<Map<String, Any?>>).first())["current_key"] as String
     mapOf(
@@ -30,7 +30,9 @@ android {
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "com.denvion.splitseal"
+        // The app ID phones, Firebase and the stores know it by (owner 2026-12-18; was com.denvion.splitseal).
+        // The code keeps its package com.denvion.splitseal (namespace above): the core's JNI names use it.
+        applicationId = "com.soonloop.app"
         minSdk = 24
         targetSdk = 34
         versionCode = 1
