@@ -1770,7 +1770,8 @@ internal object Mailbox {
                     BURN_VIEW_ONCE -> "👁 View-once message"
                     else -> "💥 Disappearing message"
                 }
-                if (r.group == null) notifyMessage(ctx, senderName, text, sealId)
+                // titled with the name I saved them under (as WhatsApp does), else the name they gave themselves
+                if (r.group == null) notifyMessage(ctx, knownName(store, sender, senderName), text, sealId)
                 else notifyMessage(ctx, r.group.name, if (r.sys) text else "${r.fromName}: $text", sealId)
             }
 

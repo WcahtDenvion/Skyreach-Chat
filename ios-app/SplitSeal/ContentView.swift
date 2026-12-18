@@ -1712,7 +1712,8 @@ struct ContentView: View {
                             if let g = rt.group {
                                 notifyMessage(g.name, rt.sys ? shown : "\(rt.fromName): \(shown)", sealId: sealId)
                             } else {
-                                notifyMessage(senderName, shown, sealId: sealId)
+                                // titled with the name I saved them under (as WhatsApp does), else the name they gave themselves
+                                notifyMessage(knownName(sender, senderName), shown, sealId: sealId)
                             }
                         }
                     }
