@@ -376,6 +376,15 @@ private class Store(ctx: Context) {
         p.edit().putString("contacts", a.toString()).apply()
         return true
     }
+    /** The name I saved someone under, changed (match by identity_pub when present, else by the old name). */
+    fun renameContact(identityPub: String, oldName: String, name: String) {
+        val a = contacts()
+        for (i in 0 until a.length()) {
+            val o = a.getJSONObject(i)
+            if (if (identityPub.isNotBlank()) o.optString("identity_pub") == identityPub else o.optString("name") == oldName) o.put("name", name)
+        }
+        p.edit().putString("contacts", a.toString()).apply()
+    }
     /** Remove a saved contact (match by identity_pub when present, else by name). */
     fun removeContact(identityPub: String, name: String) {
         val a = contacts(); val out = JSONArray()
@@ -2574,6 +2583,11 @@ private fun App(proto: String) {
                     onNewGroup = { pickingFor = "new" },
                     onDeleteChat = { deleteChat(it) },
                     onDeleteContact = { deleteContact(it) },
+                    onRenameContact = { c, name ->
+                        store.renameContact(c.identityPub, c.name, name)
+                        contacts = loadContacts(store)
+                        listTick++
+                    },
                     onFavourite = { c, on -> store.setFavourite(c.identityPub, on); listTick++ },
                     onReadAll = { chatRows.forEach { store.markThreadSeen(it.identityPub) }; listTick++ },
                     onRestoreBackup = { backupRestoreFirst = true; showBackup = true },
@@ -3114,8 +3128,15 @@ private fun NewContactScreen(
     val bg = Color(0xFFF2F3F5)
     SystemBars(bg, darkIcons = true)
     val ctx = LocalContext.current
-    var first by remember(scanned) { mutableStateOf(scanned?.optString("name") ?: "") }
+    var first by remember { mutableStateOf(scanned?.optString("name") ?: "") }
     var last by remember { mutableStateOf("") }
+    // A code pasted or scanned fills in the name they gave themselves only while I haven't typed one.
+    // It used to replace First name every time: names typed first, then the code pasted, saved as
+    // "Me phone" (their own name "Me" + my last name) (owner 2026-12-18).
+    LaunchedEffect(scanned) {
+        val theirs = scanned?.optString("name").orEmpty()
+        if (theirs.isNotBlank() && first.isBlank() && last.isBlank()) first = theirs
+    }
     var phone by remember { mutableStateOf("") }
     var sync by remember { mutableStateOf(true) }
     var country by remember { mutableStateOf(COUNTRIES[0]) }

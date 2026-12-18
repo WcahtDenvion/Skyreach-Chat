@@ -192,6 +192,8 @@ internal fun ChatListScreen(
     onNewGroup: () -> Unit,
     onDeleteChat: (Chat) -> Unit,
     onDeleteContact: (Chat) -> Unit,
+    /** The name I saved a person under, changed (press and hold them: Edit name). */
+    onRenameContact: (Chat, String) -> Unit = { _, _ -> },
     onFavourite: (Chat, Boolean) -> Unit,
     onReadAll: () -> Unit,
     onGoLive: () -> Unit,
@@ -234,6 +236,8 @@ internal fun ChatListScreen(
     var menu by remember { mutableStateOf(false) }
     var pressed by remember { mutableStateOf<Chat?>(null) }
     var confirm by remember { mutableStateOf<Chat?>(null) }
+    /** A person whose saved name is being changed. */
+    var renaming by remember { mutableStateOf<Chat?>(null) }
     /** A call in the history, pressed and held: remove it. */
     var pressedCall by remember { mutableStateOf<CallEntry?>(null) }
     var confirmClear by remember { mutableStateOf(false) }
@@ -533,6 +537,10 @@ internal fun ChatListScreen(
                             onPin(c, !pinned); pressed = null
                         }
                     }
+                    // A saved person (not a group): the name I keep them under, changed any time.
+                    if (c.isContact && c.group.isBlank()) {
+                        MenuLine("Edit name", Icons.Filled.Edit, Ink) { renaming = c; pressed = null }
+                    }
                     MenuLine(
                         when {
                             c.group.isNotBlank() -> "Leave and delete group"
@@ -545,6 +553,24 @@ internal fun ChatListScreen(
             },
             confirmButton = {},
             dismissButton = { TextButton(onClick = { pressed = null }) { Text("Cancel", color = Sub) } },
+        )
+    }
+    renaming?.let { c ->
+        var text by remember(c) { mutableStateOf(c.name) }
+        AlertDialog(
+            onDismissRequest = { renaming = null },
+            title = { Text("Edit name") },
+            text = {
+                OutlinedTextField(value = text, onValueChange = { if (it.length <= 60) text = it }, singleLine = true)
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val n = text.trim()
+                    if (n.isNotBlank() && n != c.name) onRenameContact(c, n)
+                    renaming = null
+                }) { Text("Save", color = Blue, fontWeight = FontWeight.SemiBold) }
+            },
+            dismissButton = { TextButton(onClick = { renaming = null }) { Text("Cancel", color = Sub) } },
         )
     }
     confirm?.let { c ->

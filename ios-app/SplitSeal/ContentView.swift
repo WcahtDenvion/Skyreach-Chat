@@ -209,6 +209,17 @@ enum Store {
         }
         return true
     }
+    /// The name I saved someone under, changed (match by identity_pub when present, else by the old name).
+    static func renameContact(identityPub: String, oldName: String, name: String) {
+        var a = contacts()
+        for i in a.indices {
+            let match = !identityPub.isEmpty ? (a[i]["identity_pub"] as? String) == identityPub : (a[i]["name"] as? String) == oldName
+            if match { a[i]["name"] = name }
+        }
+        if let out = try? JSONSerialization.data(withJSONObject: a), let s = String(data: out, encoding: .utf8) {
+            d.set(s, forKey: "contacts")
+        }
+    }
     /// Remove a saved contact (match by identity_pub when present, else by name).
     static func removeContact(identityPub: String, name: String) {
         var a = contacts()
@@ -1423,6 +1434,14 @@ struct ContentView: View {
     }
 
     /// Contacts tab: the person and the conversation go.
+    /// The name I keep a person under, changed (press and hold them: Edit name).
+    private func renameContact(_ c: Chat, _ name: String) {
+        guard c.isContact else { return }
+        Store.renameContact(identityPub: c.identityPub, oldName: c.name, name: name)
+        contacts = loadContacts()
+        listTick += 1
+    }
+
     private func deleteContact(_ c: Chat) {
         if c.isContact {
             Store.removeContact(identityPub: c.identityPub, name: c.name)
@@ -1869,6 +1888,7 @@ struct ContentView: View {
                         onNewGroup: { pickingFor = "new" },
                         onDeleteChat: { deleteChat($0) },
                         onDeleteContact: { deleteContact($0) },
+                        onRenameContact: { c, name in renameContact(c, name) },
                         onFavourite: { c, on in Store.setFavourite(c.identityPub, on); listTick += 1 },
                         onReadAll: { for r in rows { Store.markThreadSeen(r.identityPub) }; listTick += 1 },
                         onGoLive: { goLive([]) },
@@ -2032,6 +2052,8 @@ struct ChatListView: View {
     let onNewGroup: () -> Void
     let onDeleteChat: (Chat) -> Void
     let onDeleteContact: (Chat) -> Void
+    /// The name I saved a person under, changed (press and hold them: Edit name).
+    var onRenameContact: (Chat, String) -> Void = { _, _ in }
     let onFavourite: (Chat, Bool) -> Void
     let onReadAll: () -> Void
     var onGoLive: () -> Void = {}
@@ -2062,6 +2084,9 @@ struct ChatListView: View {
     @State private var revealNew = false
     @State private var query = ""
     @State private var confirm: Chat? = nil
+    /// A person whose saved name is being changed, and the name typed so far.
+    @State private var renaming: Chat? = nil
+    @State private var newName = ""
 
     private func listChip(_ label: String, _ on: Bool) -> some View {
         Text(label)
@@ -2264,6 +2289,12 @@ struct ChatListView: View {
                                             Label(pinned ? "Unpin from bottom bar" : "Pin to bottom bar", systemImage: pinned ? "pin.slash" : "pin")
                                         }
                                     }
+                                    // A saved person (not a group): the name I keep them under, changed any time.
+                                    if c.isContact && c.group.isEmpty {
+                                        Button(action: { newName = c.name; renaming = c }) {
+                                            Label("Edit name", systemImage: "pencil")
+                                        }
+                                    }
                                     Button(role: .destructive) { confirm = c } label: {
                                         Label(!c.group.isEmpty ? "Leave and delete group" : (tab != TAB_CHATS && c.isContact ? "Delete contact" : "Delete chat"),
                                               systemImage: "trash")
@@ -2307,6 +2338,15 @@ struct ChatListView: View {
         .background(Color.white)
         // Search belongs to the tab it was typed in, and a new tab starts without the keyboard.
         .onChange(of: tab) { _, _ in query = ""; hideKeyboard() }
+        .alert("Edit name", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
+            TextField("Name", text: $newName)
+            Button("Save") {
+                let n = String(newName.trimmingCharacters(in: .whitespaces).prefix(60))
+                if let c = renaming, !n.isEmpty, n != c.name { onRenameContact(c, n) }
+                renaming = nil
+            }
+            Button("Cancel", role: .cancel) { renaming = nil }
+        }
         .alert("Clear call log?", isPresented: $confirmClearCalls) {
             Button("Clear", role: .destructive) { callLog.clear() }
             Button("Cancel", role: .cancel) {}
