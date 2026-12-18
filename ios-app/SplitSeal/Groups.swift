@@ -1,5 +1,7 @@
 import Foundation
 import Security
+import CryptoKit
+import UIKit
 
 /*
  Group chats (mirrors Android Groups.kt).
@@ -24,9 +26,27 @@ import Security
 
  An app without groups shows such a message as raw text, so everyone in a group needs this
  version.
+
+ The group's picture (owner 2026-12-19): every message names it, "ph" (a short hash of the picture;
+ "" = none), and the changes ("new", "upd") carry the picture itself too, "p" (a small JPEG,
+ base64), so a member added later gets it with the "added you". Its admins change it, as they
+ rename. A phone keeps it in Documents/group-photos/<id>.jpg (backups take Documents already). A
+ build from before this ignores both keys, and an admin's change from such a build (no "ph")
+ leaves the picture as it was.
 */
 
 let GROUP_MAX_MEMBERS = 50
+/// The most a group picture may be: it rides inside each copy of a change.
+let GROUP_PHOTO_MAX_BYTES = 64 * 1024
+
+/// A group picture's name on the wire: the first 8 bytes of its SHA-256, hex.
+func groupPhotoHash(_ d: Data) -> String {
+    SHA256.hash(data: d).prefix(8).map { String(format: "%02x", $0) }.joined()
+}
+
+private func isPhotoHash(_ h: String) -> Bool {
+    h.count == 16 && h.allSatisfy { ("0"..."9").contains($0) || ("a"..."f").contains($0) }
+}
 
 private let groupStart: Unicode.Scalar = "\u{02}"
 private let groupEnd: Unicode.Scalar = "\u{03}"
@@ -49,6 +69,8 @@ struct ChatGroup: Equatable, Identifiable {
     var gone: Bool = false
     /// Members made admins too (never the owner): they can add, remove and rename as well.
     var admins: [String] = []
+    /// Its picture's hash (`groupPhotoHash`); "" = none.
+    var photo: String = ""
 
     /// Its transcript key in the message store (a person's key is their identity pub).
     var key: String { "g:\(id)" }
@@ -63,7 +85,7 @@ struct ChatGroup: Equatable, Identifiable {
 
     func toDict() -> [String: Any] {
         ["id": id, "name": name, "admin": admin, "version": NSNumber(value: version), "gone": gone,
-         "members": membersArray(members), "admins": admins]
+         "members": membersArray(members), "admins": admins, "photo": photo]
     }
 
     static func from(_ d: [String: Any]) -> ChatGroup? {
@@ -73,7 +95,8 @@ struct ChatGroup: Equatable, Identifiable {
         return ChatGroup(id: id, name: d["name"] as? String ?? "Group", admin: owner,
                          version: (d["version"] as? NSNumber)?.int64Value ?? 0, members: members,
                          gone: (d["gone"] as? Bool) ?? false,
-                         admins: adminsFrom(d["admins"], members, owner))
+                         admins: adminsFrom(d["admins"], members, owner),
+                         photo: (d["photo"] as? String).flatMap { isPhotoHash($0) ? $0 : nil } ?? "")
     }
 }
 
@@ -134,14 +157,23 @@ enum GroupEnvelope {
         let group: ChatGroup
         let event: String
         let body: String
+        /// The sender named the group's picture ("ph"), so `group.photo` is theirs to give; a build
+        /// from before group pictures does not.
+        var photoSaid: Bool = false
+        /// The picture itself, only when it is the one named.
+        var photoBytes: Data? = nil
     }
 
     private static let events: Set<String> = ["msg", "new", "upd", "left"]
 
-    static func wrap(_ g: ChatGroup, _ event: String, _ body: String) -> String {
+    /// `photo`: the picture's bytes, sent along with a change ("new", "upd").
+    static func wrap(_ g: ChatGroup, _ event: String, _ body: String, photo: Data? = nil) -> String {
         var head: [String: Any] = ["g": g.id, "n": g.name, "a": g.admin, "v": NSNumber(value: g.version),
-                                   "m": membersArray(g.members), "e": event]
+                                   "m": membersArray(g.members), "e": event, "ph": g.photo]
         if !g.admins.isEmpty { head["x"] = g.admins }
+        if let photo, !g.photo.isEmpty, event == "new" || event == "upd", photo.count <= GROUP_PHOTO_MAX_BYTES {
+            head["p"] = photo.base64EncodedString()
+        }
         guard let data = try? JSONSerialization.data(withJSONObject: head),
               let json = String(data: data, encoding: .utf8) else { return body }
         return String(Character(groupStart)) + json + String(Character(groupEnd)) + body
@@ -160,10 +192,18 @@ enum GroupEnvelope {
         guard isGroupId(id), events.contains(event), let members = membersFrom(head["m"]) else { return nil }
         let name = cleanGroupText(head["n"] as? String ?? "", 80)
         let owner = head["a"] as? String ?? ""
+        let photoSaid = head["ph"] != nil
+        let photo = (head["ph"] as? String).flatMap { isPhotoHash($0) ? $0 : nil } ?? ""
+        // the picture itself: kept only if it is the one named
+        var bytes: Data? = nil
+        if !photo.isEmpty, let p = head["p"] as? String, p.count <= GROUP_PHOTO_MAX_BYTES * 4 / 3 + 8,
+           let d = Data(base64Encoded: p), d.count <= GROUP_PHOTO_MAX_BYTES, groupPhotoHash(d) == photo {
+            bytes = d
+        }
         let g = ChatGroup(id: id, name: name.isEmpty ? "Group" : name, admin: owner,
                           version: (head["v"] as? NSNumber)?.int64Value ?? 0, members: members,
-                          admins: adminsFrom(head["x"], members, owner))
-        return Parsed(group: g, event: event, body: String(bodyView))
+                          admins: adminsFrom(head["x"], members, owner), photo: photo)
+        return Parsed(group: g, event: event, body: String(bodyView), photoSaid: photoSaid, photoBytes: bytes)
     }
 }
 
@@ -187,6 +227,38 @@ enum GroupStore {
     static func remove(_ id: String) {
         if let g = get(id) { d.set(NSNumber(value: g.version), forKey: "group_deleted_\(id)") }
         write(all().filter { $0.id != id })
+    }
+
+    /// Where group pictures are kept: in Documents, so a backup takes them along.
+    static var photoDir: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("group-photos")
+    }
+    static func photoURL(_ id: String) -> URL { photoDir.appendingPathComponent("\(id).jpg") }
+    /// The group's picture on this phone, if it has it.
+    static func photoBytes(_ g: ChatGroup) -> Data? {
+        g.photo.isEmpty ? nil : try? Data(contentsOf: photoURL(g.id))
+    }
+    /// Keep `bytes` as `id`'s picture (nil = none).
+    static func writePhoto(_ id: String, _ bytes: Data?) {
+        let url = photoURL(id)
+        if let bytes {
+            try? FileManager.default.createDirectory(at: photoDir, withIntermediateDirectories: true)
+            try? bytes.write(to: url, options: .atomic)
+        } else {
+            try? FileManager.default.removeItem(at: url)
+        }
+        GroupPhotoCache.shared.changed()
+    }
+    /// The picture file after `g` changed (it was `before`): `bytes` when they are the one `g` names;
+    /// none when `g` has none; and an old one is not shown as the new one while the new one is on its way.
+    static func syncPhoto(_ g: ChatGroup, before: String?, bytes: Data?) {
+        if g.photo.isEmpty { if before != "" { writePhoto(g.id, nil) }; return }
+        let current = try? Data(contentsOf: photoURL(g.id))
+        if let bytes {
+            if before != g.photo || current.map({ groupPhotoHash($0) != g.photo }) ?? true { writePhoto(g.id, bytes) }
+            return
+        }
+        if before != g.photo, let current, groupPhotoHash(current) != g.photo { writePhoto(g.id, nil) }
     }
 
     /// The version a deleted group had, or -1 if it was never deleted here.
@@ -242,6 +314,8 @@ func applyGroupEnvelope(_ env: GroupEnvelope.Parsed, sender: String, senderName:
             g.members = sent.members
             g.admins = sent.admins
             g.gone = !sent.has(me)
+            // a build from before group pictures says nothing of it: the picture stays
+            if env.photoSaid { g.photo = sent.photo }
         } else if !known.has(sender) {
             // Not in my list. Someone the admin added a moment ago (a newer list than mine, same
             // admin) is let through; anyone else, e.g. a removed member, is not.
@@ -259,6 +333,7 @@ func applyGroupEnvelope(_ env: GroupEnvelope.Parsed, sender: String, senderName:
     // Out of the group (left, or removed earlier): nothing more is shown, until the admin adds me
     // again. Being removed by THIS message is still shown, once.
     if g.gone && (known == nil || known?.gone == true) { return nil }
+    GroupStore.syncPhoto(g, before: known?.photo, bytes: env.photoBytes)
     GroupStore.save(g)
     let name = senderName.isEmpty ? "Someone" : senderName
     let line: String
@@ -291,8 +366,8 @@ private func inChunks<T>(_ a: [T], _ n: Int) -> [[T]] {
 func groupSendText(_ g: ChatGroup, me: String, seed: String, card: String, event: String, body: String,
                    fast: Bool = false, revealAt: Int64 = 0, destroyAt: Int64 = 0, slot: Int64 = 0,
                    keyFor: (GroupMember) -> String = { $0.devicePub },
-                   extra: [GroupMember] = []) async -> [String] {
-    let text = GroupEnvelope.wrap(g, event, body)
+                   extra: [GroupMember] = [], photo: Data? = nil) async -> [String] {
+    let text = GroupEnvelope.wrap(g, event, body, photo: photo)
     var picked = Set<String>()
     let to = (groupRecipients(g, me) + extra).filter { $0.identityPub != me && picked.insert($0.identityPub).inserted }
     let keys = to.map { keyFor($0) }
@@ -365,4 +440,53 @@ func groupSendMedia(_ g: ChatGroup, me: String, seed: String, card: String,
     if let preview { try? FileManager.default.removeItem(at: preview) }
     print("Groups: group \(g.id.prefix(8)) \(kind): \(ids.count)/\(sends.count) sent")
     return (src, ids, mime)
+}
+
+/// Decoded group pictures, by group, and a counter that goes up when one is written or taken off,
+/// so every group picture on screen draws again.
+final class GroupPhotoCache: ObservableObject {
+    static let shared = GroupPhotoCache()
+    @Published private(set) var stamp = 0
+    private var images: [String: (Date, UIImage)] = [:]
+    private let lock = NSLock()
+
+    func changed() {
+        lock.lock(); images.removeAll(); lock.unlock()
+        if Thread.isMainThread { stamp += 1 } else { DispatchQueue.main.async { self.stamp += 1 } }
+    }
+
+    func image(_ groupId: String) -> UIImage? {
+        guard !groupId.isEmpty else { return nil }
+        let url = GroupStore.photoURL(groupId)
+        guard let when = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date else { return nil }
+        lock.lock(); defer { lock.unlock() }
+        if let hit = images[groupId], hit.0 == when { return hit.1 }
+        guard let img = UIImage(contentsOfFile: url.path) else { return nil }
+        images[groupId] = (when, img)
+        return img
+    }
+}
+
+/// A picked photo made into a group picture: upright, cut square from its middle, 320 px, JPEG,
+/// small enough to ride inside the group's messages. nil = not a picture this phone can read.
+func groupPhotoFrom(_ data: Data) -> Data? {
+    guard let img = UIImage(data: data), img.size.width > 0, img.size.height > 0 else { return nil }
+    let side = min(img.size.width, img.size.height)
+    let target: CGFloat = 320
+    let scale = target / side
+    let fmt = UIGraphicsImageRendererFormat()
+    fmt.scale = 1
+    // draw(in:) honours the photo's orientation, so the result is upright
+    let square = UIGraphicsImageRenderer(size: CGSize(width: target, height: target), format: fmt).image { _ in
+        let w = img.size.width * scale, h = img.size.height * scale
+        img.draw(in: CGRect(x: (target - w) / 2, y: (target - h) / 2, width: w, height: h))
+    }
+    var q: CGFloat = 0.85
+    var out = square.jpegData(compressionQuality: q)
+    while let o = out, o.count > 40 * 1024, q >= 0.35 {
+        q -= 0.1
+        out = square.jpegData(compressionQuality: q)
+    }
+    guard let o = out, o.count <= GROUP_PHOTO_MAX_BYTES else { return nil }
+    return o
 }

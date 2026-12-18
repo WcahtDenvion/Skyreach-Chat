@@ -1208,7 +1208,14 @@ internal suspend fun shipSeal(ship: JSONObject, leafQueued: Boolean = false): Bo
     val batcherOk = batcher.await()
     val relayOk = relays.awaitAll().any { it }
     val depositedShares = deposits.awaitAll().count { it }
-    relayOk && batcherOk && depositedShares >= threshold
+    val ok = relayOk && batcherOk && depositedShares >= threshold
+    if (!ok) {
+        android.util.Log.w(
+            "SealSend",
+            "not sent ${sealId.take(12)}: relay=$relayOk batcher=$batcherOk shares=$depositedShares/$threshold (${item.length} bytes)",
+        )
+    }
+    ok
 }
 
 /** Hand this message's signed leaf to the batchers so it gets committed under a SEAL_ROOT.
@@ -2258,13 +2265,14 @@ private fun App(proto: String) {
     fun groupNote(g: Group, line: String) {
         store.addThreadMsg(g.key, "sys-${System.nanoTime()}", line, false, sys = true)
     }
-    /** Tell everyone in [g] (and [extra]) about a change. */
+    /** Tell everyone in [g] (and [extra]) about a change. A change carries the group's picture along. */
     fun groupShout(g: Group, event: String, body: String, extra: List<GroupMember> = emptyList()) {
         val seed = identity.optString("identity_seed")
         val card = identity.optString("card")
         scope.launch {
             val ids = withContext(Dispatchers.IO) {
-                groupSendText(g, myIdentityPub, seed, card, event, body, keyFor = ::groupKeyFor, extra = extra)
+                val photo = if (event == "new" || event == "upd") groupStore.photoBytes(g) else null
+                groupSendText(g, myIdentityPub, seed, card, event, body, keyFor = ::groupKeyFor, extra = extra, photo = photo)
             }
             val wanted = (groupRecipients(g, myIdentityPub) + extra).isNotEmpty()
             if (wanted && ids.isEmpty()) {
@@ -2272,11 +2280,15 @@ private fun App(proto: String) {
             }
         }
     }
-    fun createGroup(name: String, picked: List<Contact>) {
+    fun createGroup(name: String, picked: List<Contact>, photo: ByteArray? = null) {
         val me = GroupMember(identity.optString("name").ifBlank { "Me" }, myIdentityPub, identity.optString("device_pub"))
         val members = listOf(me) + picked.filter { it.identityPub != myIdentityPub }
             .distinctBy { it.identityPub }.map { GroupMember(it.name, it.identityPub, it.devicePub) }
-        val g = Group(newGroupId(), cleanGroupText(name, 60).ifBlank { "Group" }, myIdentityPub, nextGroupVersion(0), members)
+        val g = Group(
+            newGroupId(), cleanGroupText(name, 60).ifBlank { "Group" }, myIdentityPub, nextGroupVersion(0), members,
+            photo = photo?.let(::groupPhotoHash).orEmpty(),
+        )
+        if (photo != null) runCatching { groupStore.writePhoto(g.id, photo) }
         groupStore.save(g)
         groupNote(g, "You created the group “${g.name}”")
         groupShout(g, "new", "")
@@ -2321,6 +2333,17 @@ private fun App(proto: String) {
         groupStore.save(next)
         groupNote(next, "You named the group “${next.name}”")
         groupShout(next, "upd", "named the group “${next.name}”")
+        listTick++
+    }
+    /** An admin's new picture for [g], or none ([bytes] null): everyone in it gets it. */
+    fun setGroupPhoto(g: Group, bytes: ByteArray?) {
+        val hash = bytes?.let(::groupPhotoHash).orEmpty()
+        if (hash == g.photo) return
+        val next = g.copy(photo = hash, version = nextGroupVersion(g.version))
+        runCatching { groupStore.writePhoto(g.id, bytes) }
+        groupStore.save(next)
+        groupNote(next, if (bytes != null) "You changed the group picture" else "You removed the group picture")
+        groupShout(next, "upd", if (bytes != null) "changed the group picture" else "removed the group picture")
         listTick++
     }
     fun leaveGroup(g: Group) {
@@ -2475,7 +2498,7 @@ private fun App(proto: String) {
                     NameGroupScreen(
                         identity.optString("name"), picked,
                         onBack = { naming = null; pickingFor = "new" },
-                        onCreate = { name -> naming = null; createGroup(name, picked) },
+                        onCreate = { name, photo -> naming = null; createGroup(name, picked, photo) },
                     )
                 }
                 pickingFor != null -> {
@@ -2517,6 +2540,7 @@ private fun App(proto: String) {
                             onSetAdmin = { m, on -> setAdmin(g, m, on) },
                             pinned = pinnedGroup == g.id,
                             onPin = { on -> pinGroup(g.id, on) },
+                            onSetPhoto = { b -> setGroupPhoto(g, b) },
                         )
                     }
                 }
@@ -2853,14 +2877,14 @@ private fun RowScope.PinnedNavItem(p: PinnedTab) {
             if (meeting) {
                 MeetingTile()
             } else if (live == null) {
-                Box(Modifier.size(29.dp), contentAlignment = Alignment.Center) { GroupAvatar(p.name, 29.dp) }
+                Box(Modifier.size(29.dp), contentAlignment = Alignment.Center) { GroupAvatar(p.name, 29.dp, p.groupId) }
             } else {
                 Box(Modifier.size(29.dp).border(1.5.dp, LiveRing, CircleShape).padding(2.5.dp).clip(CircleShape)) {
                     Crossfade(pic, animationSpec = tween(450), label = "pinned live") { b ->
                         if (b != null) {
                             Image(b, "${p.name} live", contentScale = androidx.compose.ui.layout.ContentScale.Crop, modifier = Modifier.fillMaxSize())
                         } else {
-                            GroupAvatar(p.name, 24.dp)
+                            GroupAvatar(p.name, 24.dp, p.groupId)
                         }
                     }
                 }
@@ -4827,7 +4851,7 @@ private fun ConversationScreen(
                     Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).clickable(onClick = onGroupInfo),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    GroupAvatar(g?.name ?: chat.name, 44.dp)
+                    GroupAvatar(g?.name ?: chat.name, 44.dp, chat.group)
                     Spacer(Modifier.width(10.dp))
                     Column(Modifier.weight(1f)) {
                         Text(

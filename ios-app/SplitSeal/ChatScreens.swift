@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import PhotosUI
 
 /*
  The "New chat" sheet and the group screens: picking members, naming the group, group info
@@ -142,7 +143,7 @@ struct EditListView: View {
                     ForEach(shown) { p in
                         let on = keys.contains(p.id)
                         HStack(spacing: 14) {
-                            if p.group { GroupAvatar(p.name, 46) } else { Avatar(p.name, 46) }
+                            if p.group { GroupAvatar(p.name, 46, groupId: p.id.hasPrefix("g:") ? String(p.id.dropFirst(2)) : "") } else { Avatar(p.name, 46) }
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(p.name).font(.system(size: 17)).foregroundColor(.dvInk).lineLimit(1)
                                 if !p.sub.isEmpty { Text(p.sub).font(.system(size: 13)).foregroundColor(.dvSub).lineLimit(1) }
@@ -184,14 +185,41 @@ struct EditListView: View {
     }
 }
 
+/// A group's picture (`groupId`'s, or `picked` while one is being chosen), else its icon.
 struct GroupAvatar: View {
     let name: String
     let size: CGFloat
-    init(_ name: String, _ size: CGFloat) { self.name = name; self.size = size }
-    var body: some View {
-        Circle().fill(avatarColor(name).opacity(0.16)).frame(width: size, height: size)
-            .overlay(Image(systemName: "person.3.fill").font(.system(size: size * 0.32)).foregroundColor(avatarColor(name)))
+    let groupId: String
+    let picked: UIImage?
+    @ObservedObject private var photos = GroupPhotoCache.shared
+    init(_ name: String, _ size: CGFloat, groupId: String = "", picked: UIImage? = nil) {
+        self.name = name; self.size = size; self.groupId = groupId; self.picked = picked
     }
+    var body: some View {
+        let _ = photos.stamp // a picture written: draw again
+        if let img = picked ?? photos.image(groupId) {
+            Image(uiImage: img).resizable().scaledToFill().frame(width: size, height: size).clipShape(Circle())
+        } else {
+            Circle().fill(avatarColor(name).opacity(0.16)).frame(width: size, height: size)
+                .overlay(Image(systemName: "person.3.fill").font(.system(size: size * 0.32)).foregroundColor(avatarColor(name)))
+        }
+    }
+}
+
+/// The small camera on a group's picture that can be changed.
+private struct CameraBadge: View {
+    let size: CGFloat
+    var body: some View {
+        Image(systemName: "camera.fill").font(.system(size: size * 0.15, weight: .semibold)).foregroundColor(.white)
+            .frame(width: size * 0.34, height: size * 0.34).background(Color.dvBlue).clipShape(Circle())
+            .overlay(Circle().stroke(Color.white, lineWidth: 2))
+    }
+}
+
+/// A picked photo, made into a group picture (Groups.swift), or nil when it can't be used.
+private func loadGroupPhoto(_ item: PhotosPickerItem) async -> Data? {
+    guard let data = try? await item.loadTransferable(type: Data.self) else { return nil }
+    return groupPhotoFrom(data)
 }
 
 struct SearchField: View {
@@ -489,16 +517,21 @@ struct PickMembersView: View {
     }
 }
 
-/// Second step of a new group: its name.
+/// Second step of a new group: its name, and a picture if they like (tap the circle).
 struct NameGroupView: View {
     let myName: String
     let members: [Contact]
     let onBack: () -> Void
-    let onCreate: (String) -> Void
+    /// the name, and the picture (Groups.swift groupPhotoFrom) or nil
+    let onCreate: (String, Data?) -> Void
     @State private var name = ""
+    @State private var photo: Data? = nil
+    @State private var picking = false
+    @State private var pickedItem: PhotosPickerItem? = nil
+    @State private var cantUse = false
     @FocusState private var focused: Bool
 
-    init(myName: String, members: [Contact], onBack: @escaping () -> Void, onCreate: @escaping (String) -> Void) {
+    init(myName: String, members: [Contact], onBack: @escaping () -> Void, onCreate: @escaping (String, Data?) -> Void) {
         self.myName = myName; self.members = members; self.onBack = onBack; self.onCreate = onCreate
     }
 
@@ -511,14 +544,19 @@ struct NameGroupView: View {
                     Spacer()
                     Text("New group").font(.system(size: 17, weight: .semibold)).foregroundColor(.dvInk)
                     Spacer()
-                    Button(action: { onCreate(name.trimmingCharacters(in: .whitespaces)) }) {
+                    Button(action: { onCreate(name.trimmingCharacters(in: .whitespaces), photo) }) {
                         Text("Create").font(.system(size: 17, weight: .semibold)).foregroundColor(ok ? .dvBlue : .dvSub)
                     }
                     .disabled(!ok)
                 }
                 .padding(.horizontal, 16).padding(.vertical, 10)
                 HStack(spacing: 14) {
-                    GroupAvatar(name.isEmpty ? "Group" : name, 60)
+                    Button(action: { picking = true }) {
+                        GroupAvatar(name.isEmpty ? "Group" : name, 60, picked: photo.flatMap { UIImage(data: $0) })
+                            .overlay(alignment: .bottomTrailing) { CameraBadge(size: 60).offset(x: 2, y: 2) }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Add group picture")
                     TextField("Group name", text: $name)
                         .font(.system(size: 18)).foregroundColor(.dvInk)
                         .focused($focused)
@@ -544,6 +582,15 @@ struct NameGroupView: View {
         }
         .background(sheetBg.ignoresSafeArea())
         .onAppear { focused = true }
+        .photosPicker(isPresented: $picking, selection: $pickedItem, matching: .images)
+        .onChange(of: pickedItem) { _, item in
+            guard let item else { return }
+            Task {
+                if let b = await loadGroupPhoto(item) { photo = b } else { cantUse = true }
+                pickedItem = nil
+            }
+        }
+        .alert("That picture can't be used", isPresented: $cantUse) { Button("OK", role: .cancel) {} }
     }
 }
 
@@ -564,6 +611,12 @@ struct GroupInfoView: View {
     /// This group is the one on the tab bar; pinning it there (true) or taking it off.
     let pinned: Bool
     let onPin: ((Bool) -> Void)?
+    /// An admin's new picture for the group (Groups.swift groupPhotoFrom), or nil to take it off.
+    let onSetPhoto: (Data?) -> Void
+    @State private var photoMenu = false
+    @State private var picking = false
+    @State private var pickedItem: PhotosPickerItem? = nil
+    @State private var cantUse = false
     @State private var renaming = false
     @State private var newName = ""
     @State private var removing: GroupMember? = nil
@@ -575,11 +628,11 @@ struct GroupInfoView: View {
          onAddMembers: @escaping () -> Void, onRemove: @escaping (GroupMember) -> Void,
          onRename: @escaping (String) -> Void, onLeave: @escaping () -> Void, onDelete: @escaping () -> Void,
          onGoLive: @escaping () -> Void, onSetAdmin: @escaping (GroupMember, Bool) -> Void = { _, _ in },
-         pinned: Bool = false, onPin: ((Bool) -> Void)? = nil) {
+         pinned: Bool = false, onPin: ((Bool) -> Void)? = nil, onSetPhoto: @escaping (Data?) -> Void = { _ in }) {
         self.group = group; self.me = me; self.nameOf = nameOf; self.onBack = onBack
         self.onAddMembers = onAddMembers; self.onRemove = onRemove; self.onRename = onRename
         self.onLeave = onLeave; self.onDelete = onDelete; self.onGoLive = onGoLive; self.onSetAdmin = onSetAdmin
-        self.pinned = pinned; self.onPin = onPin
+        self.pinned = pinned; self.onPin = onPin; self.onSetPhoto = onSetPhoto
     }
 
     private var admin: Bool { group.isAdmin(me) && !group.gone }
@@ -612,7 +665,18 @@ struct GroupInfoView: View {
                     Spacer()
                 }
                 .padding(.horizontal, 14).padding(.vertical, 10)
-                GroupAvatar(group.name, 100).padding(.top, 6)
+                // Its admins add or change the picture (owner 2026-12-19); everyone sees it.
+                if admin {
+                    Button(action: { if group.photo.isEmpty { picking = true } else { photoMenu = true } }) {
+                        GroupAvatar(group.name, 100, groupId: group.id)
+                            .overlay(alignment: .bottomTrailing) { CameraBadge(size: 100).offset(x: 2, y: 2) }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(group.photo.isEmpty ? "Add group picture" : "Change group picture")
+                    .padding(.top, 6)
+                } else {
+                    GroupAvatar(group.name, 100, groupId: group.id).padding(.top, 6)
+                }
                 HStack(spacing: 8) {
                     Text(group.name).font(.system(size: 24, weight: .bold)).foregroundColor(.dvInk)
                         .multilineTextAlignment(.center).lineLimit(2)
@@ -673,6 +737,23 @@ struct GroupInfoView: View {
             .padding(.bottom, 40)
         }
         .background(sheetBg.ignoresSafeArea())
+        .confirmationDialog("Group picture", isPresented: $photoMenu, titleVisibility: .visible) {
+            Button("Choose a new picture") {
+                // one sheet at a time: the picker comes once this menu has gone
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { picking = true }
+            }
+            Button("Remove picture", role: .destructive) { onSetPhoto(nil) }
+            Button("Cancel", role: .cancel) {}
+        }
+        .photosPicker(isPresented: $picking, selection: $pickedItem, matching: .images)
+        .onChange(of: pickedItem) { _, item in
+            guard let item else { return }
+            Task {
+                if let b = await loadGroupPhoto(item) { onSetPhoto(b) } else { cantUse = true }
+                pickedItem = nil
+            }
+        }
+        .alert("That picture can't be used", isPresented: $cantUse) { Button("OK", role: .cancel) {} }
         .alert("Group name", isPresented: $renaming) {
             TextField("Group name", text: $newName)
             Button("Save") {

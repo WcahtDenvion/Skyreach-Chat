@@ -35,9 +35,27 @@ import java.io.File
  *
  * An app without groups shows such a message as raw text, so everyone in a group needs this
  * version.
+ *
+ * The group's picture (owner 2026-12-19): every message names it, "ph" (a short hash of the
+ * picture; "" = none), and the changes ("new", "upd") carry the picture itself too, "p" (a small
+ * JPEG, base64), so a member added later gets it with the "added you". Its admins change it, as
+ * they rename. A phone keeps it in files/media/group-photos/<id>.jpg (backups take the media
+ * folder already). A build from before this ignores both keys, and an admin's change from such
+ * a build (no "ph") leaves the picture as it was.
  */
 
 internal const val GROUP_MAX_MEMBERS = 50
+/** The most a group picture may be: it rides inside each copy of a change. */
+internal const val GROUP_PHOTO_MAX_BYTES = 64 * 1024
+
+/** Goes up whenever a group picture is written or taken off here: every group picture on screen draws again. */
+internal val groupPhotoStamp = androidx.compose.runtime.mutableIntStateOf(0)
+
+/** A group picture's name on the wire: the first 8 bytes of its SHA-256, hex. */
+internal fun groupPhotoHash(b: ByteArray): String =
+    java.security.MessageDigest.getInstance("SHA-256").digest(b).take(8).joinToString("") { "%02x".format(it) }
+
+private fun isPhotoHash(h: String) = h.length == 16 && h.all { it in '0'..'9' || it in 'a'..'f' }
 
 private const val TAG = "Groups"
 private const val START = '\u0002'
@@ -56,6 +74,8 @@ internal data class Group(
     val gone: Boolean = false,
     /** Members made admins too (never the owner): they can add, remove and rename as well. */
     val admins: List<String> = emptyList(),
+    /** Its picture's hash ([groupPhotoHash]); "" = none. */
+    val photo: String = "",
 ) {
     /** Its transcript key in the message store (a person's key is their identity pub). */
     val key: String get() = "g:$id"
@@ -69,7 +89,7 @@ internal data class Group(
 
     fun toJson(): JSONObject = JSONObject()
         .put("id", id).put("name", name).put("admin", admin).put("version", version).put("gone", gone)
-        .put("members", membersJson(members)).put("admins", JSONArray(admins))
+        .put("members", membersJson(members)).put("admins", JSONArray(admins)).put("photo", photo)
 
     companion object {
         fun fromJson(o: JSONObject): Group? {
@@ -80,6 +100,7 @@ internal data class Group(
             return Group(
                 id, o.optString("name"), owner, o.optLong("version"), members, o.optBoolean("gone"),
                 adminsFrom(o.optJSONArray("admins"), members, owner),
+                o.optString("photo").takeIf(::isPhotoHash).orEmpty(),
             )
         }
     }
@@ -130,15 +151,27 @@ internal fun newGroupId(): String {
 internal fun nextGroupVersion(old: Long) = maxOf(System.currentTimeMillis(), old + 1)
 
 internal object GroupEnvelope {
-    data class Parsed(val group: Group, val event: String, val body: String)
+    /**
+     * [photoSaid]: the sender named the group's picture ("ph"), so [group]'s photo is theirs to
+     * give; a build from before group pictures does not. [photoBytes]: the picture itself, only
+     * when it is the one named.
+     */
+    data class Parsed(
+        val group: Group, val event: String, val body: String,
+        val photoSaid: Boolean = false, val photoBytes: ByteArray? = null,
+    )
 
     private val EVENTS = setOf("msg", "new", "upd", "left")
 
-    fun wrap(g: Group, event: String, body: String): String {
+    /** [photo]: the picture's bytes, sent along with a change ("new", "upd"). */
+    fun wrap(g: Group, event: String, body: String, photo: ByteArray? = null): String {
         val head = JSONObject()
             .put("g", g.id).put("n", g.name).put("a", g.admin).put("v", g.version)
-            .put("m", membersJson(g.members)).put("e", event)
+            .put("m", membersJson(g.members)).put("e", event).put("ph", g.photo)
         if (g.admins.isNotEmpty()) head.put("x", JSONArray(g.admins))
+        if (photo != null && g.photo.isNotBlank() && (event == "new" || event == "upd") && photo.size <= GROUP_PHOTO_MAX_BYTES) {
+            head.put("p", android.util.Base64.encodeToString(photo, android.util.Base64.NO_WRAP))
+        }
         return "$START$head$END$body"
     }
 
@@ -152,17 +185,59 @@ internal object GroupEnvelope {
         if (!isGroupId(id) || event !in EVENTS) return null
         val members = membersFrom(head.optJSONArray("m")) ?: return null
         val owner = head.optString("a")
+        val photoSaid = head.has("ph")
+        val photo = head.optString("ph").takeIf(::isPhotoHash).orEmpty()
+        // the picture itself: kept only if it is the one named
+        val bytes = head.optString("p").takeIf { it.isNotEmpty() && photo.isNotEmpty() && it.length <= GROUP_PHOTO_MAX_BYTES * 4 / 3 + 8 }
+            ?.let { runCatching { android.util.Base64.decode(it, android.util.Base64.DEFAULT) }.getOrNull() }
+            ?.takeIf { it.size <= GROUP_PHOTO_MAX_BYTES && groupPhotoHash(it) == photo }
         val g = Group(
             id, cleanGroupText(head.optString("n"), 80).ifBlank { "Group" },
             owner, head.optLong("v"), members,
             admins = adminsFrom(head.optJSONArray("x"), members, owner),
+            photo = photo,
         )
-        return Parsed(g, event, text.substring(end + 1))
+        return Parsed(g, event, text.substring(end + 1), photoSaid, bytes)
     }
 }
 
 internal class GroupStore(ctx: Context) {
     private val p = ctx.getSharedPreferences("denvion_groups", Context.MODE_PRIVATE)
+    private val photos = groupPhotoDir(ctx)
+
+    /** The group's picture on this phone, if it has it. */
+    fun photoFile(id: String): File? = File(photos, "$id.jpg").takeIf { it.isFile }
+    fun photoBytes(g: Group): ByteArray? =
+        if (g.photo.isBlank()) null else photoFile(g.id)?.let { runCatching { it.readBytes() }.getOrNull() }
+
+    /** Keep [bytes] as [id]'s picture (null = none). */
+    fun writePhoto(id: String, bytes: ByteArray?) {
+        val f = File(photos, "$id.jpg")
+        if (bytes == null) {
+            if (f.delete()) groupPhotoStamp.intValue++
+            return
+        }
+        photos.mkdirs()
+        val tmp = File(photos, "$id.jpg.tmp")
+        tmp.writeBytes(bytes)
+        if (!tmp.renameTo(f)) { f.delete(); tmp.renameTo(f) }
+        groupPhotoStamp.intValue++
+    }
+
+    /**
+     * The picture file after [g] changed (it was [before]): [bytes] when they are the one [g]
+     * names; none when [g] has none; and an old one is not shown as the new one while the new
+     * one is still on its way.
+     */
+    fun syncPhoto(g: Group, before: String?, bytes: ByteArray?) {
+        if (g.photo.isBlank()) { if (before != "") writePhoto(g.id, null); return }
+        if (bytes != null) {
+            val f = photoFile(g.id)
+            if (f == null || before != g.photo || groupPhotoHash(f.readBytes()) != g.photo) writePhoto(g.id, bytes)
+            return
+        }
+        if (before != g.photo) photoFile(g.id)?.let { if (groupPhotoHash(it.readBytes()) != g.photo) writePhoto(g.id, null) }
+    }
 
     fun all(): List<Group> {
         val a = p.getString("groups", null)?.let { runCatching { JSONArray(it) }.getOrNull() } ?: return emptyList()
@@ -247,6 +322,8 @@ private fun applyLocked(
             g = known.copy(
                 name = sent.name, admin = sent.admin, version = sent.version, members = sent.members,
                 admins = sent.admins, gone = !sent.has(me),
+                // a build from before group pictures says nothing of it: the picture stays
+                photo = if (env.photoSaid) sent.photo else known.photo,
             )
         } else if (!known.has(sender)) {
             // Not in my list. Someone the admin added a moment ago (a newer list than mine,
@@ -260,6 +337,7 @@ private fun applyLocked(
     // Out of the group (left, or removed earlier): nothing more is shown, until the admin adds
     // me again. Being removed by THIS message is still shown, once.
     if (g.gone && (known == null || known.gone)) return null
+    runCatching { store.syncPhoto(g, known?.photo, env.photoBytes) }
     store.save(g)
     val name = senderName.ifBlank { "Someone" }
     val line = when (env.event) {
@@ -290,8 +368,10 @@ internal suspend fun groupSendText(
     fast: Boolean = false, revealAt: Long = 0, destroyAt: Long = 0, slot: Long = 0,
     keyFor: (GroupMember) -> String = { it.devicePub },
     extra: List<GroupMember> = emptyList(),
+    /** The group's picture, sent along with a change. */
+    photo: ByteArray? = null,
 ): List<String> = coroutineScope {
-    val text = GroupEnvelope.wrap(g, event, body)
+    val text = GroupEnvelope.wrap(g, event, body, photo)
     val gate = Semaphore(4)
     val to = (groupRecipients(g, me) + extra).distinctBy { it.identityPub }.filter { it.identityPub != me }
     val ids = to.map { m ->
@@ -352,3 +432,48 @@ internal suspend fun groupSendMedia(
     Log.i(TAG, "group ${g.id.take(8)} $kind: ${ids.size}/${sends.size} sent")
     src to ids
 }
+
+/** Where group pictures are kept: inside the media folder, so a backup takes them along. */
+internal fun groupPhotoDir(ctx: Context) = File(File(ctx.filesDir, "media"), "group-photos")
+
+/**
+ * A picked photo made into a group picture: upright, cut square from its middle, 320 px, JPEG,
+ * small enough to ride inside the group's messages. null = not a picture this phone can read.
+ */
+internal fun groupPhotoFrom(ctx: Context, uri: android.net.Uri): ByteArray? = runCatching {
+    val cr = ctx.contentResolver
+    val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    cr.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it, null, bounds) }
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+    var sample = 1
+    while (minOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= 640) sample *= 2
+    val decoded = cr.openInputStream(uri)?.use {
+        android.graphics.BitmapFactory.decodeStream(it, null, android.graphics.BitmapFactory.Options().apply { inSampleSize = sample })
+    } ?: return@runCatching null
+    val deg = runCatching {
+        cr.openInputStream(uri)?.use {
+            when (android.media.ExifInterface(it).getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, 1)) {
+                android.media.ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+                android.media.ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+                android.media.ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+                else -> 0f
+            }
+        } ?: 0f
+    }.getOrDefault(0f)
+    val side = minOf(decoded.width, decoded.height)
+    val m = android.graphics.Matrix().apply {
+        val f = 320f / side
+        postScale(f, f)
+        if (deg != 0f) postRotate(deg)
+    }
+    val square = android.graphics.Bitmap.createBitmap(
+        decoded, (decoded.width - side) / 2, (decoded.height - side) / 2, side, side, m, true,
+    )
+    var q = 85
+    var out: ByteArray
+    do {
+        out = java.io.ByteArrayOutputStream().also { square.compress(android.graphics.Bitmap.CompressFormat.JPEG, q, it) }.toByteArray()
+        q -= 10
+    } while (out.size > 40 * 1024 && q >= 35)
+    out.takeIf { it.size <= GROUP_PHOTO_MAX_BYTES }
+}.getOrNull()

@@ -1525,18 +1525,32 @@ struct ContentView: View {
     private func groupNote(_ g: ChatGroup, _ line: String) {
         Store.addThreadMsg(g.key, "sys-\(UUID().uuidString)", line, false, sys: true)
     }
-    /// Tell everyone in `g` (and `extra`) about a change.
+    /// Tell everyone in `g` (and `extra`) about a change. A change carries the group's picture along.
     private func groupShout(_ g: ChatGroup, _ event: String, _ body: String, extra: [GroupMember] = []) {
         let me = myIdentityPub
         let seed = identity["identity_seed"] as? String ?? ""
         let card = identity["card"] as? String ?? ""
         let keys = Dictionary((groupRecipients(g, me) + extra).map { ($0.identityPub, groupKeyFor($0)) }, uniquingKeysWith: { a, _ in a })
+        let photo = event == "new" || event == "upd" ? GroupStore.photoBytes(g) : nil
         Task {
             _ = await groupSendText(g, me: me, seed: seed, card: card, event: event, body: body,
-                                    keyFor: { keys[$0.identityPub] ?? $0.devicePub }, extra: extra)
+                                    keyFor: { keys[$0.identityPub] ?? $0.devicePub }, extra: extra, photo: photo)
         }
     }
-    private func createGroup(_ name: String, _ picked: [Contact]) {
+    /// An admin's new picture for `g`, or none (`bytes` nil): everyone in it gets it.
+    private func setGroupPhoto(_ g: ChatGroup, _ bytes: Data?) {
+        let hash = bytes.map { groupPhotoHash($0) } ?? ""
+        guard hash != g.photo else { return }
+        var next = g
+        next.photo = hash
+        next.version = nextGroupVersion(g.version)
+        GroupStore.writePhoto(g.id, bytes)
+        GroupStore.save(next)
+        groupNote(next, bytes != nil ? "You changed the group picture" : "You removed the group picture")
+        groupShout(next, "upd", bytes != nil ? "changed the group picture" : "removed the group picture")
+        listTick += 1
+    }
+    private func createGroup(_ name: String, _ picked: [Contact], photo: Data? = nil) {
         let me = GroupMember(name: (identity["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Me",
                              identityPub: myIdentityPub, devicePub: identity["device_pub"] as? String ?? "")
         var seen = Set<String>([myIdentityPub])
@@ -1544,7 +1558,9 @@ struct ContentView: View {
             .map { GroupMember(name: $0.name, identityPub: $0.identityPub, devicePub: $0.devicePub) }
         let clean = cleanGroupText(name, 60)
         let g = ChatGroup(id: newGroupId(), name: clean.isEmpty ? "Group" : clean, admin: myIdentityPub,
-                          version: nextGroupVersion(0), members: [me] + others)
+                          version: nextGroupVersion(0), members: [me] + others,
+                          photo: photo.map { groupPhotoHash($0) } ?? "")
+        if let photo { GroupStore.writePhoto(g.id, photo) }
         GroupStore.save(g)
         groupNote(g, "You created the group “\(g.name)”")
         groupShout(g, "new", "")
@@ -1848,7 +1864,7 @@ struct ContentView: View {
                 } else if let picked = naming {
                     NameGroupView(myName: identity["name"] as? String ?? "", members: picked,
                                   onBack: { naming = nil; pickingFor = "new" },
-                                  onCreate: { name in naming = nil; createGroup(name, picked) })
+                                  onCreate: { name, photo in naming = nil; createGroup(name, picked, photo: photo) })
                 } else if let target = pickingFor {
                     let g = target == "new" ? nil : GroupStore.get(target)
                     PickMembersView(
@@ -1883,7 +1899,8 @@ struct ContentView: View {
                         },
                         onSetAdmin: { m, on in setAdmin(g, m, on) },
                         pinned: pinnedGroup == g.id,
-                        onPin: { on in pinGroup(g.id, on) }
+                        onPin: { on in pinGroup(g.id, on) },
+                        onSetPhoto: { setGroupPhoto(g, $0) }
                     )
                 } else if let e = editingContact {
                     // Edit contact (owner 2026-12-18): above an open chat, since a chat's name opens it.
@@ -2460,7 +2477,7 @@ private struct ChatListRow: View {
     var body: some View {
         HStack(alignment: .top, spacing: 14) {
             if !c.group.isEmpty {
-                GroupAvatar(c.name, 56)
+                GroupAvatar(c.name, 56, groupId: c.group)
             } else if let live {
                 // tapping the ringed picture watches; the rest of the row still opens the chat
                 Button(action: { onWatchLive(live) }) { LiveAvatar(name: c.name, size: 56, live: true, tag: false) }
@@ -2575,7 +2592,7 @@ private struct PinnedNavItem: View {
                         if let pic {
                             Image(uiImage: pic).resizable().scaledToFill()
                         } else {
-                            GroupAvatar(p.name, 24)
+                            GroupAvatar(p.name, 24, groupId: p.groupId)
                         }
                     }
                     .frame(width: 24, height: 24).clipShape(Circle())
@@ -2589,7 +2606,7 @@ private struct PinnedNavItem: View {
                         .padding(1).background(Color.white).clipShape(RoundedRectangle(cornerRadius: 4))
                         .offset(y: 5)
                 } else {
-                    GroupAvatar(p.name, 29)
+                    GroupAvatar(p.name, 29, groupId: p.groupId)
                 }
             }
             .frame(height: 30)
@@ -3242,7 +3259,7 @@ struct ConversationView: View {
                     // A group: its name, how many are in it and who; tap for group info.
                     Button(action: onGroupInfo) {
                         HStack(spacing: 10) {
-                            GroupAvatar(group?.name ?? chat.name, 44)
+                            GroupAvatar(group?.name ?? chat.name, 44, groupId: chat.group)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(group?.name ?? chat.name).font(.system(size: 17, weight: .bold)).foregroundColor(.dvInk).lineLimit(1)
                                 groupSubline

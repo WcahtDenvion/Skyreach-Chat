@@ -2,6 +2,10 @@ package com.denvion.splitseal
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -34,6 +38,10 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.TextStyle
@@ -88,8 +96,30 @@ internal fun contactLine(c: Contact): String = when {
     else -> "SoonLoop"
 }
 
+/** Decoded group pictures, by file and when it was written: a list of chats draws them often. */
+private val groupPhotoCache = android.util.LruCache<String, ImageBitmap>(48)
+
+/** The group's picture on this phone (Groups.kt), or null. */
+internal fun groupPhotoBitmap(ctx: android.content.Context, groupId: String): ImageBitmap? {
+    val f = java.io.File(groupPhotoDir(ctx), "$groupId.jpg")
+    if (groupId.isBlank() || !f.isFile) return null
+    val key = "$groupId@${f.lastModified()}@${f.length()}"
+    groupPhotoCache.get(key)?.let { return it }
+    val b = runCatching { android.graphics.BitmapFactory.decodeFile(f.path)?.asImageBitmap() }.getOrNull() ?: return null
+    groupPhotoCache.put(key, b)
+    return b
+}
+
+/** A group's picture ([groupId]'s, or [picked] while one is being chosen), else its icon. */
 @Composable
-internal fun GroupAvatar(name: String, size: Dp) {
+internal fun GroupAvatar(name: String, size: Dp, groupId: String = "", picked: ImageBitmap? = null) {
+    val ctx = LocalContext.current
+    @Suppress("UNUSED_VARIABLE") val stamp = groupPhotoStamp.intValue // a picture written: draw again
+    val photo = picked ?: groupPhotoBitmap(ctx, groupId)
+    if (photo != null) {
+        Image(photo, name, contentScale = ContentScale.Crop, modifier = Modifier.size(size).clip(CircleShape))
+        return
+    }
     Box(
         Modifier.size(size).background(avatarColor(name).copy(alpha = 0.16f), CircleShape),
         contentAlignment = Alignment.Center,
@@ -629,7 +659,7 @@ private fun ChatListRow(
         verticalAlignment = Alignment.Top,
     ) {
         when {
-            c.group.isNotBlank() -> GroupAvatar(c.name, 56.dp)
+            c.group.isNotBlank() -> GroupAvatar(c.name, 56.dp, c.group)
             // tapping the ringed picture watches; the rest of the row still opens the chat
             live != null -> Box(Modifier.clip(CircleShape).clickable { onWatchLive(live) }) {
                 LiveAvatar(c.name, 56.dp, live = true, tag = false)
@@ -1069,7 +1099,7 @@ private fun EditListScreen(
                         .padding(horizontal = 16.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (p.group) GroupAvatar(p.name, 46.dp) else Avatar(p.name, 46.dp)
+                    if (p.group) GroupAvatar(p.name, 46.dp, p.key.removePrefix("g:")) else Avatar(p.name, 46.dp)
                     Spacer(Modifier.width(14.dp))
                     Column(Modifier.weight(1f)) {
                         Text(p.name, color = Ink, fontSize = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -1104,17 +1134,28 @@ private fun EditListScreen(
     )
 }
 
-/** Second step of a new group: its name. */
+/** Second step of a new group: its name, and a picture if they like (tap the circle). */
 @Composable
 internal fun NameGroupScreen(
     myName: String,
     members: List<Contact>,
     onBack: () -> Unit,
-    onCreate: (String) -> Unit,
+    /** the name, and the picture (Groups.kt groupPhotoFrom) or null */
+    onCreate: (String, ByteArray?) -> Unit,
 ) {
     SystemBars(SheetBg, darkIcons = true)
     BackHandler(onBack = onBack)
+    val ctx = LocalContext.current
     var name by remember { mutableStateOf("") }
+    var photo by remember { mutableStateOf<ByteArray?>(null) }
+    val shown = remember(photo) { photo?.let { b -> android.graphics.BitmapFactory.decodeByteArray(b, 0, b.size)?.asImageBitmap() } }
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) {
+            val b = groupPhotoFrom(ctx, uri)
+            if (b != null) photo = b
+            else android.widget.Toast.makeText(ctx, "That picture can't be used", android.widget.Toast.LENGTH_SHORT).show()
+        }
+    }
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
     val ok = name.isNotBlank()
@@ -1126,7 +1167,7 @@ internal fun NameGroupScreen(
                     "New group", color = Ink, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
                     textAlign = TextAlign.Center, modifier = Modifier.weight(1f),
                 )
-                TextButton(onClick = { onCreate(name.trim()) }, enabled = ok) {
+                TextButton(onClick = { onCreate(name.trim(), photo) }, enabled = ok) {
                     Text("Create", color = if (ok) Blue else Sub, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
@@ -1135,7 +1176,9 @@ internal fun NameGroupScreen(
             Spacer(Modifier.height(8.dp))
             InfoCard {
                 Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    GroupAvatar(name.ifBlank { "Group" }, 60.dp)
+                    PhotoCircle(60.dp, "Add group picture", onClick = {
+                        runCatching { pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
+                    }) { GroupAvatar(name.ifBlank { "Group" }, 60.dp, picked = shown) }
                     Spacer(Modifier.width(14.dp))
                     Box(Modifier.weight(1f)) {
                         if (name.isEmpty()) Text("Group name", color = Sub, fontSize = 18.sp)
@@ -1167,6 +1210,19 @@ internal fun NameGroupScreen(
                 color = Sub, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 32.dp, vertical = 14.dp),
             )
         }
+    }
+}
+
+/** A group's picture to tap, with a small camera on it: choose or change the picture. */
+@Composable
+private fun PhotoCircle(size: Dp, label: String, onClick: () -> Unit, avatar: @Composable () -> Unit) {
+    Box(Modifier.size(size)) {
+        Box(Modifier.fillMaxSize().clip(CircleShape).clickable(onClickLabel = label, onClick = onClick)) { avatar() }
+        Box(
+            Modifier.align(Alignment.BottomEnd).size(size * 0.34f).clip(CircleShape).background(Color.White).padding(2.dp)
+                .clip(CircleShape).background(Blue).clickable(onClick = onClick),
+            contentAlignment = Alignment.Center,
+        ) { Icon(Icons.Filled.PhotoCamera, label, tint = Color.White, modifier = Modifier.size(size * 0.18f)) }
     }
 }
 
@@ -1204,10 +1260,22 @@ internal fun GroupInfoScreen(
     /** This group is the one on the tab bar; pinning it there (true) or taking it off. */
     pinned: Boolean = false,
     onPin: ((Boolean) -> Unit)? = null,
+    /** An admin's new picture for the group (Groups.kt groupPhotoFrom), or null to take it off. */
+    onSetPhoto: (ByteArray?) -> Unit = {},
 ) {
     SystemBars(SheetBg, darkIcons = true)
     BackHandler(onBack = onBack)
+    val ctx = LocalContext.current
     val admin = group.isAdmin(me) && !group.gone
+    var photoMenu by remember { mutableStateOf(false) }
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) {
+            val b = groupPhotoFrom(ctx, uri)
+            if (b != null) onSetPhoto(b)
+            else android.widget.Toast.makeText(ctx, "That picture can't be used", android.widget.Toast.LENGTH_SHORT).show()
+        }
+    }
+    fun choosePhoto() = runCatching { pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
     var renaming by remember { mutableStateOf<String?>(null) }
     var removing by remember { mutableStateOf<GroupMember?>(null) }
     // a member tapped by an admin: make admin / dismiss, or remove
@@ -1225,7 +1293,14 @@ internal fun GroupInfoScreen(
         }
         item {
             Column(Modifier.fillMaxWidth().padding(vertical = 10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                GroupAvatar(group.name, 100.dp)
+                // Its admins add or change the picture (owner 2026-12-19); everyone sees it.
+                if (admin) {
+                    PhotoCircle(100.dp, if (group.photo.isBlank()) "Add group picture" else "Change group picture", onClick = {
+                        if (group.photo.isBlank()) choosePhoto() else photoMenu = true
+                    }) { GroupAvatar(group.name, 100.dp, group.id) }
+                } else {
+                    GroupAvatar(group.name, 100.dp, group.id)
+                }
                 Spacer(Modifier.height(12.dp))
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 24.dp)) {
                     Text(
@@ -1306,6 +1381,20 @@ internal fun GroupInfoScreen(
         }
     }
 
+    if (photoMenu) {
+        AlertDialog(
+            onDismissRequest = { photoMenu = false },
+            title = { Text("Group picture") },
+            text = {
+                Column {
+                    MenuLine("Choose a new picture", Icons.Filled.PhotoLibrary, Ink) { photoMenu = false; choosePhoto() }
+                    MenuLine("Remove picture", Icons.Filled.Delete, Danger) { photoMenu = false; onSetPhoto(null) }
+                }
+            },
+            confirmButton = {},
+            dismissButton = { TextButton(onClick = { photoMenu = false }) { Text("Cancel", color = Sub) } },
+        )
+    }
     renaming?.let { current ->
         var text by remember(current) { mutableStateOf(current) }
         AlertDialog(
