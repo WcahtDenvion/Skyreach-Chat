@@ -767,6 +767,34 @@ mod tests {
         }
     }
 
+    /// By hand only, against Apple itself: is the Apple key (with its key id and team) accepted?
+    /// Sends to a made-up phone code, so Apple must answer "BadDeviceToken" once it has accepted
+    /// the key; a key problem shows as InvalidProviderToken / TopicDisallowed etc. instead.
+    ///   WCAHT_PUSH_APNS_KEY=<AuthKey_X.p8> WCAHT_PUSH_APNS_KEY_ID=<id> WCAHT_PUSH_APNS_TEAM=<team>
+    ///   cargo test -p wcaht-seal-sdk --lib real_apple_key_check -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn real_apple_key_check() {
+        let senders = Senders::from_env();
+        let (Some(apns), Some(http)) = (&senders.apns, &senders.http) else { panic!("no usable Apple key in the env") };
+        let fake = "0".repeat(64);
+        let mut ok = true;
+        for env in ["dev", "prod"] {
+            for wake in [Wake::Message, Wake::Call("00".repeat(16))] {
+                let what = format!("{} {}", if env == "dev" { "sandbox" } else { "production" }, if wake == Wake::Message { "message" } else { "call (voip)" });
+                match apns.send(http, &fake, env, &wake) {
+                    Err(Sent::Dead) => println!("{what}: Apple accepted the key (the made-up phone was refused, as it should be)"),
+                    Ok(()) => println!("{what}: sent?! (a made-up phone code should not work)"),
+                    Err(Sent::Failed(e)) => {
+                        ok = false;
+                        println!("{what}: NOT accepted: {e}");
+                    }
+                }
+            }
+        }
+        assert!(ok, "Apple refused the key for at least one kind of push");
+    }
+
     #[test]
     fn a_phone_registers_only_with_its_own_device_key() {
         let dir = temp_dir("reg");
