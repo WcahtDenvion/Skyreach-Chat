@@ -209,16 +209,22 @@ enum Store {
         }
         return true
     }
-    /// The name I saved someone under, changed (match by identity_pub when present, else by the old name).
-    static func renameContact(identityPub: String, oldName: String, name: String) {
-        var a = contacts()
-        for i in a.indices {
-            let match = !identityPub.isEmpty ? (a[i]["identity_pub"] as? String) == identityPub : (a[i]["name"] as? String) == oldName
-            if match { a[i]["name"] = name }
+    /// Edit contact: the saved person (matched by identity_pub when present, else by the old name)
+    /// becomes `c`, in the same place in the list. If `c` carries a new code that is someone already
+    /// saved, that other entry goes: this edit wins. Nothing matched: `c` is added.
+    static func replaceContact(oldIdentityPub: String, oldName: String, _ c: [String: Any]) {
+        let newId = c["identity_pub"] as? String ?? ""
+        var out: [[String: Any]] = []
+        var done = false
+        for o in contacts() {
+            let match = !oldIdentityPub.isEmpty ? (o["identity_pub"] as? String) == oldIdentityPub : (o["name"] as? String) == oldName
+            if match && !done { out.append(c); done = true; continue }
+            if match { continue }
+            if !newId.isEmpty, (o["identity_pub"] as? String) == newId { continue }
+            out.append(o)
         }
-        if let out = try? JSONSerialization.data(withJSONObject: a), let s = String(data: out, encoding: .utf8) {
-            d.set(s, forKey: "contacts")
-        }
+        if !done { out.append(c) }
+        saveContacts(out)
     }
     /// Remove a saved contact (match by identity_pub when present, else by name).
     static func removeContact(identityPub: String, name: String) {
@@ -471,7 +477,11 @@ func loadOrCreateIdentity() -> [String: Any] {
 func tryParseCard(_ code: String) -> [String: Any]? {
     let cleaned = code.components(separatedBy: .whitespacesAndNewlines).joined()
     guard !cleaned.isEmpty else { return nil }
-    let candidates = cleaned.hasPrefix("denvion:") ? [cleaned] : [cleaned, "denvion:" + cleaned]
+    var candidates = cleaned.hasPrefix("denvion:") ? [cleaned] : [cleaned, "denvion:" + cleaned]
+    // A shared message ("Add Tom on SoonLoop with this code: denvion:…"): just the code in it.
+    if let r = code.range(of: "denvion:[1-9A-HJ-NP-Za-km-z]+", options: .regularExpression) {
+        candidates.insert(String(code[r]), at: 0)
+    }
     for cand in candidates {
         let res = SealCore.parseCard(cand)
         if let d = (try? JSONSerialization.jsonObject(with: Data(res.utf8))) as? [String: Any], (d["ok"] as? Bool) == true {
@@ -598,6 +608,37 @@ func buildChatRows(_ contacts: [Contact], _ groups: [ChatGroup]) -> [Chat] {
                          unread: unread, identityPub: g.key, group: g.id, ts: ts, fav: favs.contains(g.key)))
     }
     return rows.sorted { $0.ts > $1.ts }
+}
+
+/// A saved person's contact code, made again from their keys and the name I keep them under (the
+/// same bytes as seal-core's ContactCard: version 1, chain 7789, identity key, device key, name;
+/// base58). So the QR on Edit contact always matches what is typed above it.
+func contactCode(identityPub: String, devicePub: String, name: String) -> String {
+    func hex(_ s: String) -> [UInt8]? {
+        guard s.count == 64 else { return nil }
+        var out: [UInt8] = []; var i = s.startIndex
+        while i < s.endIndex {
+            let j = s.index(i, offsetBy: 2)
+            guard let b = UInt8(s[i..<j], radix: 16) else { return nil }
+            out.append(b); i = j
+        }
+        return out
+    }
+    guard let idp = hex(identityPub), let dvp = hex(devicePub) else { return "" }
+    var bytes: [UInt8] = [1]
+    var chain: UInt64 = 7789
+    for _ in 0..<8 { bytes.append(UInt8(chain & 0xff)); chain >>= 8 }
+    bytes += idp + dvp + Array(name.utf8)
+    let alphabet = Array("123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz")
+    var digits: [UInt8] = [] // base58, least significant first
+    for b in bytes {
+        var carry = Int(b)
+        for k in digits.indices { carry += Int(digits[k]) << 8; digits[k] = UInt8(carry % 58); carry /= 58 }
+        while carry > 0 { digits.append(UInt8(carry % 58)); carry /= 58 }
+    }
+    var out = String(repeating: "1", count: bytes.prefix { $0 == 0 }.count)
+    for d in digits.reversed() { out.append(alphabet[Int(d)]) }
+    return "denvion:" + out
 }
 
 func qrImage(_ text: String) -> Image? {
@@ -1283,6 +1324,8 @@ struct ContentView: View {
     @State private var showNew = false
     @State private var showScanner = false
     @State private var scanned: [String: Any]? = nil
+    /// Edit contact: the saved person (their stored entry) shown on the contact screen to change.
+    @State private var editingContact: [String: Any]? = nil
     @State private var codeError = false
     @State private var seenGlobal = Set<String>()
     // ── Squad live (Live.swift) ──
@@ -1434,12 +1477,16 @@ struct ContentView: View {
     }
 
     /// Contacts tab: the person and the conversation go.
-    /// The name I keep a person under, changed (press and hold them: Edit name).
-    private func renameContact(_ c: Chat, _ name: String) {
-        guard c.isContact else { return }
-        Store.renameContact(identityPub: c.identityPub, oldName: c.name, name: name)
-        contacts = loadContacts()
-        listTick += 1
+    /// Open a saved person on the contact screen (press and hold them, or tap their name in the chat).
+    private func editContact(identityPub: String, name: String) {
+        guard let o = Store.contacts().first(where: {
+            !identityPub.isEmpty ? ($0["identity_pub"] as? String) == identityPub : ($0["name"] as? String) == name
+        }) else { return }
+        let dp = o["device_pub"] as? String ?? "", idp = o["identity_pub"] as? String ?? ""
+        scanned = (!dp.isEmpty && !idp.isEmpty)
+            ? ["name": o["name"] as? String ?? "", "address": o["address"] as? String ?? "", "device_pub": dp, "identity_pub": idp]
+            : nil
+        editingContact = o
     }
 
     private func deleteContact(_ c: Chat) {
@@ -1583,14 +1630,33 @@ struct ContentView: View {
                          })
     }
 
-    private func saveContact(_ first: String, _ last: String, _ phone: String) {
+    private func saveContact(_ first: String, _ last: String, _ phone: String, _ dial: String) {
         let nm = [first, last].filter { !$0.isEmpty }.joined(separator: " ")
         let name = nm.isEmpty ? (scanned?["name"] as? String ?? "Contact") : nm
-        var c: [String: Any] = ["name": name, "phone": phone]
+        // first / last / dial kept as typed, so Edit contact shows them as they were
+        var c: [String: Any] = ["name": name, "phone": phone, "first": first, "last": last, "dial": dial]
         if let s = scanned {
             c["address"] = s["address"] ?? ""
             c["device_pub"] = s["device_pub"] ?? ""
             c["identity_pub"] = s["identity_pub"] ?? ""
+        }
+        if let old = editingContact {
+            // Edit contact: in place of what was saved. A new code that is someone else (a new
+            // SoonLoop ID) gets my hello; an open chat with them shows the new name.
+            let oldId = old["identity_pub"] as? String ?? ""
+            Store.replaceContact(oldIdentityPub: oldId, oldName: old["name"] as? String ?? "", c)
+            contacts = loadContacts()
+            let newId = c["identity_pub"] as? String ?? ""
+            if !newId.isEmpty, newId != oldId, let dp = c["device_pub"] as? String, !dp.isEmpty { sendHello(to: dp) }
+            if let oc = openChat, oc.identityPub == oldId {
+                if newId == oldId || newId.isEmpty {
+                    openChat = Chat(name: name, last: oc.last, time: oc.time, unread: oc.unread, devicePub: oc.devicePub,
+                                    identityPub: oc.identityPub, isContact: oc.isContact, group: oc.group, ts: oc.ts, fav: oc.fav)
+                } else { openChat = nil }
+            }
+            editingContact = nil; scanned = nil
+            listTick += 1
+            return
         }
         if let data = try? JSONSerialization.data(withJSONObject: c), let json = String(data: data, encoding: .utf8) {
             Store.addContact(json)
@@ -1819,6 +1885,19 @@ struct ContentView: View {
                         pinned: pinnedGroup == g.id,
                         onPin: { on in pinGroup(g.id, on) }
                     )
+                } else if let e = editingContact {
+                    // Edit contact (owner 2026-12-18): above an open chat, since a chat's name opens it.
+                    NewContactView(
+                        editing: e,
+                        scanned: scanned,
+                        onScan: { showScanner = true },
+                        onLookup: { phone in Task { if let card = await directoryLookup(phone) { scanned = card } } },
+                        onPasteCode: { c in
+                            if let d = tryParseCard(c) { scanned = d } else { codeError = true }
+                        },
+                        onCancel: { editingContact = nil; scanned = nil },
+                        onSave: saveContact
+                    )
                 } else if let c = openChat {
                     ConversationView(
                         chat: c,
@@ -1835,6 +1914,7 @@ struct ContentView: View {
                         myIdentityPub: myIdentityPub,
                         keyFor: { groupKeyFor($0) },
                         onGroupInfo: { groupInfo = c.group },
+                        onContactInfo: { editContact(identityPub: c.identityPub, name: c.name) },
                         onOpenChat: { openChat = $0 },
                         onCall: { video in startCall(c.identityPub, video: video) }
                     )
@@ -1888,7 +1968,7 @@ struct ContentView: View {
                         onNewGroup: { pickingFor = "new" },
                         onDeleteChat: { deleteChat($0) },
                         onDeleteContact: { deleteContact($0) },
-                        onRenameContact: { c, name in renameContact(c, name) },
+                        onEditContact: { c in editContact(identityPub: c.identityPub, name: c.name) },
                         onFavourite: { c, on in Store.setFavourite(c.identityPub, on); listTick += 1 },
                         onReadAll: { for r in rows { Store.markThreadSeen(r.identityPub) }; listTick += 1 },
                         onGoLive: { goLive([]) },
@@ -2052,8 +2132,8 @@ struct ChatListView: View {
     let onNewGroup: () -> Void
     let onDeleteChat: (Chat) -> Void
     let onDeleteContact: (Chat) -> Void
-    /// The name I saved a person under, changed (press and hold them: Edit name).
-    var onRenameContact: (Chat, String) -> Void = { _, _ in }
+    /// A saved person on the contact screen, to change (press and hold them: Edit contact).
+    var onEditContact: (Chat) -> Void = { _ in }
     let onFavourite: (Chat, Bool) -> Void
     let onReadAll: () -> Void
     var onGoLive: () -> Void = {}
@@ -2084,9 +2164,6 @@ struct ChatListView: View {
     @State private var revealNew = false
     @State private var query = ""
     @State private var confirm: Chat? = nil
-    /// A person whose saved name is being changed, and the name typed so far.
-    @State private var renaming: Chat? = nil
-    @State private var newName = ""
 
     private func listChip(_ label: String, _ on: Bool) -> some View {
         Text(label)
@@ -2289,10 +2366,10 @@ struct ChatListView: View {
                                             Label(pinned ? "Unpin from bottom bar" : "Pin to bottom bar", systemImage: pinned ? "pin.slash" : "pin")
                                         }
                                     }
-                                    // A saved person (not a group): the name I keep them under, changed any time.
+                                    // A saved person (not a group): their contact screen, to change their name, number or code.
                                     if c.isContact && c.group.isEmpty {
-                                        Button(action: { newName = c.name; renaming = c }) {
-                                            Label("Edit name", systemImage: "pencil")
+                                        Button(action: { onEditContact(c) }) {
+                                            Label("Edit contact", systemImage: "pencil")
                                         }
                                     }
                                     Button(role: .destructive) { confirm = c } label: {
@@ -2338,15 +2415,6 @@ struct ChatListView: View {
         .background(Color.white)
         // Search belongs to the tab it was typed in, and a new tab starts without the keyboard.
         .onChange(of: tab) { _, _ in query = ""; hideKeyboard() }
-        .alert("Edit name", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
-            TextField("Name", text: $newName)
-            Button("Save") {
-                let n = String(newName.trimmingCharacters(in: .whitespaces).prefix(60))
-                if let c = renaming, !n.isEmpty, n != c.name { onRenameContact(c, n) }
-                renaming = nil
-            }
-            Button("Cancel", role: .cancel) { renaming = nil }
-        }
         .alert("Clear call log?", isPresented: $confirmClearCalls) {
             Button("Clear", role: .destructive) { callLog.clear() }
             Button("Cancel", role: .cancel) {}
@@ -2746,13 +2814,19 @@ struct ProfileView: View {
     }
 }
 
+/// New contact, and Edit contact (owner 2026-12-18): the same screen, filled in with the saved
+/// person when `editing` is set, so a name, number or a whole new code (scan or paste) can change.
+/// Their QR code and code follow what is typed, with Copy and Share.
 struct NewContactView: View {
+    /// The saved person being changed; nil = a new contact.
+    var editing: [String: Any]? = nil
     let scanned: [String: Any]?
     let onScan: () -> Void
     let onLookup: (String) -> Void
     let onPasteCode: (String) -> Void
     let onCancel: () -> Void
-    let onSave: (String, String, String) -> Void
+    /// first, last, phone, country dial code
+    let onSave: (String, String, String, String) -> Void
     @State private var first = ""
     @State private var last = ""
     @State private var phone = ""
@@ -2760,11 +2834,87 @@ struct NewContactView: View {
     @State private var country = iosCountries[0]
     @State private var showSync = false
     @State private var codeInput = ""
+    @State private var loaded = false
+    @State private var copied = false
 
     private var codeReady: Bool { !codeInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    private var typedName: String {
+        [first, last].map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.joined(separator: " ")
+    }
+    /// Their code with the name as typed here, so it always matches the screen.
+    private var theirCode: String {
+        guard let s = scanned else { return "" }
+        let n = typedName.isEmpty ? (s["name"] as? String ?? "") : typedName
+        return contactCode(identityPub: s["identity_pub"] as? String ?? "", devicePub: s["device_pub"] as? String ?? "", name: n)
+    }
 
     private func doSave() {
-        onSave(first.trimmingCharacters(in: .whitespaces), last.trimmingCharacters(in: .whitespaces), phone.trimmingCharacters(in: .whitespaces))
+        onSave(first.trimmingCharacters(in: .whitespaces), last.trimmingCharacters(in: .whitespaces),
+               phone.trimmingCharacters(in: .whitespaces), country.dial)
+    }
+
+    /// Fill in the saved person once, when Edit contact opens.
+    private func fillFromEditing() {
+        guard !loaded else { return }
+        loaded = true
+        guard let e = editing else { return }
+        let f = e["first"] as? String, l = e["last"] as? String
+        if f != nil || l != nil {
+            first = f ?? ""; last = l ?? ""
+        } else {
+            let parts = (e["name"] as? String ?? "").split(separator: " ", maxSplits: 1).map(String.init)
+            first = parts.first ?? ""; last = parts.count > 1 ? parts[1] : ""
+        }
+        phone = e["phone"] as? String ?? ""
+        if let d = e["dial"] as? String, let c = iosCountries.first(where: { $0.dial == d }) { country = c }
+        sync = false
+    }
+
+    /// The person's link: their address, their QR code and code (with the name typed above), Copy and Share.
+    @ViewBuilder private func linkedCard(_ s: [String: Any]) -> some View {
+        VStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Image(systemName: "checkmark.circle.fill").foregroundColor(.dvGreen)
+                    Text("Linked to WCAHT address").font(.system(size: 14, weight: .semibold)).foregroundColor(.dvInk)
+                }
+                Text(s["address"] as? String ?? "").font(.system(size: 12)).foregroundColor(.dvBlue)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            let code = theirCode
+            if !code.isEmpty {
+                if let qr = qrImage(code) {
+                    qr.interpolation(.none).resizable().frame(width: 200, height: 200)
+                        .padding(14).background(Color.white).clipShape(RoundedRectangle(cornerRadius: 14))
+                }
+                Text(code).font(.system(size: 11)).foregroundColor(.dvInk)
+                    .multilineTextAlignment(.center).textSelection(.enabled)
+                HStack(spacing: 10) {
+                    Button(action: {
+                        UIPasteboard.general.string = code
+                        copied = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
+                    }) {
+                        Label(copied ? "Copied" : "Copy code", systemImage: copied ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 15, weight: .semibold)).foregroundColor(.dvBlue)
+                            .frame(maxWidth: .infinity).padding(.vertical, 12)
+                            .background(Color.white)
+                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.dvBlue))
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                    }
+                    let who = typedName.isEmpty ? (s["name"] as? String ?? "this person") : typedName
+                    ShareLink(item: "Add \(who) on SoonLoop with this code:\n\(code)") {
+                        Label("Share", systemImage: "square.and.arrow.up")
+                            .font(.system(size: 15, weight: .semibold)).foregroundColor(.dvBlue)
+                            .frame(maxWidth: .infinity).padding(.vertical, 12)
+                            .background(Color.white)
+                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.dvBlue))
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                    }
+                }
+            }
+        }
+        .padding(16).background(Color(hex: 0xE9F7EE)).clipShape(RoundedRectangle(cornerRadius: 14))
     }
 
     var body: some View {
@@ -2776,7 +2926,7 @@ struct NewContactView: View {
                         .frame(width: 36, height: 36).background(Color.white).clipShape(Circle())
                 }
                 Spacer()
-                Text("New Contact").font(.system(size: 17, weight: .semibold)).foregroundColor(.dvInk)
+                Text(editing == nil ? "New Contact" : "Edit Contact").font(.system(size: 17, weight: .semibold)).foregroundColor(.dvInk)
                 Spacer()
                 Button(action: {
                     guard canSave else { return }
@@ -2827,10 +2977,13 @@ struct NewContactView: View {
                     }
                     .padding(16).background(Color.white).clipShape(RoundedRectangle(cornerRadius: 14))
 
+                    // Edit contact: who they are now, before the ways to change it.
+                    if editing != nil, let s = scanned { linkedCard(s) }
+
                     Button(action: onScan) {
                         HStack {
                             Image(systemName: "qrcode")
-                            Text("Add via QR Code")
+                            Text(editing == nil ? "Add via QR Code" : "Scan a new QR code")
                             Spacer()
                         }.foregroundColor(.dvBlue).padding(16)
                     }
@@ -2845,7 +2998,7 @@ struct NewContactView: View {
                     // which surfaced here as "Not a contact code" for a perfectly good code.
                     // PasteButton is granted access without any prompt.
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("Or add by contact code").font(.system(size: 13)).foregroundColor(.dvSub)
+                        Text(editing == nil ? "Or add by contact code" : "Or paste a new contact code").font(.system(size: 13)).foregroundColor(.dvSub)
                         Text("On the other phone: Settings ▸ Copy my code. Paste or type it here.")
                             .font(.system(size: 11)).foregroundColor(.dvSub)
 
@@ -2888,24 +3041,15 @@ struct NewContactView: View {
                         .background(Color.white).clipShape(RoundedRectangle(cornerRadius: 14))
                     }
 
-                    if let s = scanned {
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Image(systemName: "checkmark.circle.fill").foregroundColor(.dvGreen)
-                                Text("Linked to WCAHT address").font(.system(size: 14, weight: .semibold)).foregroundColor(.dvInk)
-                            }
-                            Text(s["address"] as? String ?? "").font(.system(size: 12)).foregroundColor(.dvBlue)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(16).background(Color(hex: 0xE9F7EE)).clipShape(RoundedRectangle(cornerRadius: 14))
-                    }
+                    if editing == nil, let s = scanned { linkedCard(s) }
                 }
                 .padding(16)
             }
         }
         .background(Color(hex: 0xF2F3F5).ignoresSafeArea())
+        .onAppear { fillFromEditing() }
         .onChange(of: (scanned?["address"] as? String) ?? "") { addr in
-            if !addr.isEmpty, first.isEmpty, let n = scanned?["name"] as? String { first = n }
+            if !addr.isEmpty, first.isEmpty, last.isEmpty, let n = scanned?["name"] as? String { first = n }
         }
         .sheet(isPresented: $showSync, onDismiss: { doSave() }) {
             AddToContactsSheet(
@@ -2981,6 +3125,8 @@ struct ConversationView: View {
     var myIdentityPub: String = ""
     var keyFor: (GroupMember) -> String = { $0.devicePub }
     var onGroupInfo: () -> Void = {}
+    /// A saved person's chat: tap their name for their contact (Edit contact).
+    var onContactInfo: () -> Void = {}
     /// Open another chat (Reply privately, Message <name>, Forward: Respond.swift).
     var onOpenChat: (Chat) -> Void = { _ in }
     /// Ring this contact: a video call (true) or a voice call (Calls.swift).
@@ -3107,22 +3253,30 @@ struct ConversationView: View {
                     }
                     .buttonStyle(.plain)
                 } else {
-                    Avatar(chat.name, 44)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(chat.name).font(.system(size: 17, weight: .bold)).foregroundColor(.dvInk).lineLimit(1)
-                        // Send-before-Send, receiving end: their video is already landing here.
-                        Group {
-                            if let coming = prefetchState.incoming[chat.identityPub] {
-                                Text("Sending you something · \(mbLabel(coming)) here")
-                            } else if peerTyping {
-                                Text("typing…")
-                            } else {
-                                Text("Online")
+                    // A saved person: tap their name or picture for their contact (Edit contact, owner 2026-12-18).
+                    Button(action: onContactInfo) {
+                        HStack(spacing: 10) {
+                            Avatar(chat.name, 44)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(chat.name).font(.system(size: 17, weight: .bold)).foregroundColor(.dvInk).lineLimit(1)
+                                // Send-before-Send, receiving end: their video is already landing here.
+                                Group {
+                                    if let coming = prefetchState.incoming[chat.identityPub] {
+                                        Text("Sending you something · \(mbLabel(coming)) here")
+                                    } else if peerTyping {
+                                        Text("typing…")
+                                    } else {
+                                        Text("Online")
+                                    }
+                                }
+                                .font(.system(size: 13, weight: .semibold)).foregroundColor(.dvGreen).lineLimit(1)
                             }
+                            Spacer(minLength: 0)
                         }
-                        .font(.system(size: 13, weight: .semibold)).foregroundColor(.dvGreen).lineLimit(1)
+                        .contentShape(Rectangle())
                     }
-                    Spacer(minLength: 0)
+                    .buttonStyle(.plain)
+                    .disabled(!(real && chat.isContact))
                 }
                 // The chat's folder: every photo, video and file in it (ChatFiles.swift). It opens in
                 // the keyboard's place under the message box, as the + panel does.

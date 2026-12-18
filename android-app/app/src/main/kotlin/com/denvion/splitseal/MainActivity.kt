@@ -376,14 +376,24 @@ private class Store(ctx: Context) {
         p.edit().putString("contacts", a.toString()).apply()
         return true
     }
-    /** The name I saved someone under, changed (match by identity_pub when present, else by the old name). */
-    fun renameContact(identityPub: String, oldName: String, name: String) {
+    /** A saved person changed on Edit contact: put in place of the old entry (matched by its identity_pub when it had
+     *  one, else by its old name), where it was in the list. A new code that is someone already saved: one entry. */
+    fun replaceContact(oldIdentityPub: String, oldName: String, c: JSONObject) {
         val a = contacts()
+        val newId = c.optString("identity_pub")
+        val out = JSONArray()
+        var placed = false
         for (i in 0 until a.length()) {
             val o = a.getJSONObject(i)
-            if (if (identityPub.isNotBlank()) o.optString("identity_pub") == identityPub else o.optString("name") == oldName) o.put("name", name)
+            val old = if (oldIdentityPub.isNotBlank()) o.optString("identity_pub") == oldIdentityPub else o.optString("name") == oldName
+            when {
+                old && !placed -> { out.put(c); placed = true }
+                newId.isNotBlank() && o.optString("identity_pub") == newId -> {} // the same person saved again: this edit wins
+                else -> out.put(o)
+            }
         }
-        p.edit().putString("contacts", a.toString()).apply()
+        if (!placed) out.put(c)
+        p.edit().putString("contacts", out.toString()).apply()
     }
     /** Remove a saved contact (match by identity_pub when present, else by name). */
     fun removeContact(identityPub: String, name: String) {
@@ -731,7 +741,10 @@ private fun loadOrCreateIdentity(store: Store): JSONObject {
 private fun tryParseCard(code: String): JSONObject? {
     val cleaned = code.trim().replace(Regex("\\s"), "")
     if (cleaned.isEmpty()) return null
-    val candidates = if (cleaned.startsWith("denvion:")) listOf(cleaned) else listOf(cleaned, "denvion:$cleaned")
+    // A whole shared message pasted ("Add … on SoonLoop with this code: denvion:…"): the code in it first.
+    val inText = Regex("denvion:[1-9A-HJ-NP-Za-km-z]+").find(code)?.value
+    val candidates = listOfNotNull(inText) +
+        (if (cleaned.startsWith("denvion:")) listOf(cleaned) else listOf(cleaned, "denvion:$cleaned"))
     for (cand in candidates) {
         val r = runCatching { JSONObject(SealCore.parseCard(cand)) }.getOrNull() ?: continue
         if (r.optBoolean("ok")) return r
@@ -1068,6 +1081,33 @@ private fun directoryPublish(phone: String, cardCode: String): Boolean {
         if (code == 200) ok = true
     }
     return ok
+}
+
+/** A saved person's contact code, rebuilt from their two public keys and a name: the same "denvion:…" their
+ *  own phone shows (seal-core ContactCard::encode = base58 of version 1 | chain id 7789 LE | identity_pub |
+ *  device_pub | name; nothing in it is signed). "" without both keys. */
+internal fun contactCode(identityPubHex: String, devicePubHex: String, name: String): String {
+    if (identityPubHex.length != 64 || devicePubHex.length != 64) return ""
+    fun hex(s: String) = ByteArray(s.length / 2) { s.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+    val b = java.io.ByteArrayOutputStream()
+    b.write(1)
+    var chain = 7789L
+    repeat(8) { b.write((chain and 0xff).toInt()); chain = chain shr 8 }
+    b.write(hex(identityPubHex))
+    b.write(hex(devicePubHex))
+    b.write(name.toByteArray(Charsets.UTF_8))
+    val bytes = b.toByteArray()
+    val alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+    val base = java.math.BigInteger.valueOf(58)
+    var n = java.math.BigInteger(1, bytes)
+    val out = StringBuilder()
+    while (n.signum() > 0) {
+        val qr = n.divideAndRemainder(base)
+        out.append(alphabet[qr[1].toInt()])
+        n = qr[0]
+    }
+    for (x in bytes) if (x.toInt() == 0) out.append('1') else break
+    return "denvion:" + out.reverse()
 }
 
 private fun qrBitmap(text: String, size: Int = 480): androidx.compose.ui.graphics.ImageBitmap {
@@ -2165,6 +2205,8 @@ private fun App(proto: String) {
     var tab by remember { mutableStateOf(TAB_CHATS) }
     var showNew by remember { mutableStateOf(false) }
     var scanned by remember { mutableStateOf<JSONObject?>(null) }
+    /** Edit contact: the saved person (a copy of their entry) shown on the contact screen to change. */
+    var editingContact by remember { mutableStateOf<JSONObject?>(null) }
 
     val scanLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
         result.contents?.let { code ->
@@ -2185,6 +2227,19 @@ private fun App(proto: String) {
     }
 
     /** Contacts tab: the person and the conversation go. */
+    /** Open a saved person on the contact screen (press and hold them, or tap their name in the chat). */
+    fun editContact(identityPub: String, name: String) {
+        val a = store.contacts()
+        val o = (0 until a.length()).map { a.getJSONObject(it) }
+            .firstOrNull { if (identityPub.isNotBlank()) it.optString("identity_pub") == identityPub else it.optString("name") == name }
+            ?: return
+        editingContact = JSONObject(o.toString())
+        scanned = if (o.optString("device_pub").isNotBlank() && o.optString("identity_pub").isNotBlank()) {
+            JSONObject().put("name", o.optString("name")).put("address", o.optString("address"))
+                .put("device_pub", o.optString("device_pub")).put("identity_pub", o.optString("identity_pub"))
+        } else null
+    }
+
     fun deleteContact(c: Chat) {
         if (c.isContact) {
             store.removeContact(c.identityPub, c.name)
@@ -2465,25 +2520,9 @@ private fun App(proto: String) {
                         )
                     }
                 }
-                chat != null -> key(chat.identityPub) { ConversationScreen(
-                    chat,
-                    myDeviceSeed = identity.optString("device_seed"),
-                    myDevicePub = identity.optString("device_pub"),
-                    myIdentitySeed = identity.optString("identity_seed"),
-                    myCard = identity.optString("card"),
-                    store = store,
-                    groups = groupStore,
-                    keyFor = ::groupKeyFor,
-                    onGroupInfo = { groupInfo = chat.group },
-                    onGoLive = {
-                        if (chat.group.isBlank()) goLive(setOf(chat.identityPub))
-                        else groupStore.get(chat.group)?.let { goLiveGroup(it) }
-                    },
-                    onWatchLive = startWatching,
-                    onOpenChat = { openChat = it },
-                    onCall = { video -> startCall(chat.identityPub, video) },
-                ) { openChat = null } }
-                showNew -> NewContactScreen(
+                // New contact, or Edit contact (owner 2026-12-18): above an open chat, since a chat's name opens it.
+                showNew || editingContact != null -> NewContactScreen(
+                    editing = editingContact,
                     scanned = scanned,
                     onScan = { launchScan() },
                     onLookup = { phone ->
@@ -2510,28 +2549,66 @@ private fun App(proto: String) {
                             ).show()
                         }
                     },
-                    onCancel = { showNew = false; scanned = null },
-                    onSave = { first, last, phone ->
+                    onCancel = { showNew = false; editingContact = null; scanned = null },
+                    onSave = { first, last, phone, dial ->
                         val nm = listOf(first, last).filter { it.isNotBlank() }.joinToString(" ")
                             .ifBlank { scanned?.optString("name") ?: "Contact" }
-                        val c = JSONObject().put("name", nm).put("phone", phone)
+                        // first / last / dial kept as typed, so Edit contact shows them as they were
+                        val c = JSONObject().put("name", nm).put("phone", phone).put("first", first).put("last", last).put("dial", dial)
                         scanned?.let {
                             c.put("address", it.optString("address"))
                                 .put("device_pub", it.optString("device_pub"))
                                 .put("identity_pub", it.optString("identity_pub"))
                         }
-                        store.addContact(c)
-                        contacts = loadContacts(store)
-                        scanned?.optString("device_pub")?.let { if (it.isNotBlank()) sendHello(it) }
-                        // Straight into the chat with them, as "New contact" does elsewhere.
-                        val dp = scanned?.optString("device_pub").orEmpty()
-                        val idp = scanned?.optString("identity_pub").orEmpty()
-                        if (dp.isNotBlank() && idp.isNotBlank()) {
-                            openChat = Chat(nm, "", "", devicePub = dp, identityPub = idp, isContact = true)
+                        val old = editingContact
+                        if (old != null) {
+                            // Edit contact: in place of what was saved. A new code that is someone else (a
+                            // new SoonLoop ID) gets my hello; an open chat with them shows the new name.
+                            val oldId = old.optString("identity_pub")
+                            store.replaceContact(oldId, old.optString("name"), c)
+                            contacts = loadContacts(store)
+                            val newId = c.optString("identity_pub")
+                            if (newId.isNotBlank() && newId != oldId) c.optString("device_pub").let { if (it.isNotBlank()) sendHello(it) }
+                            openChat?.let { oc ->
+                                if (oc.identityPub == oldId) {
+                                    openChat = if (newId == oldId || newId.isBlank()) oc.copy(name = nm) else null
+                                }
+                            }
+                            editingContact = null; scanned = null
+                            listTick++
+                        } else {
+                            store.addContact(c)
+                            contacts = loadContacts(store)
+                            scanned?.optString("device_pub")?.let { if (it.isNotBlank()) sendHello(it) }
+                            // Straight into the chat with them, as "New contact" does elsewhere.
+                            val dp = scanned?.optString("device_pub").orEmpty()
+                            val idp = scanned?.optString("identity_pub").orEmpty()
+                            if (dp.isNotBlank() && idp.isNotBlank()) {
+                                openChat = Chat(nm, "", "", devicePub = dp, identityPub = idp, isContact = true)
+                            }
+                            showNew = false; scanned = null
                         }
-                        showNew = false; scanned = null
                     },
                 )
+                chat != null -> key(chat.identityPub) { ConversationScreen(
+                    chat,
+                    myDeviceSeed = identity.optString("device_seed"),
+                    myDevicePub = identity.optString("device_pub"),
+                    myIdentitySeed = identity.optString("identity_seed"),
+                    myCard = identity.optString("card"),
+                    store = store,
+                    groups = groupStore,
+                    keyFor = ::groupKeyFor,
+                    onGroupInfo = { groupInfo = chat.group },
+                    onContactInfo = { editContact(chat.identityPub, chat.name) },
+                    onGoLive = {
+                        if (chat.group.isBlank()) goLive(setOf(chat.identityPub))
+                        else groupStore.get(chat.group)?.let { goLiveGroup(it) }
+                    },
+                    onWatchLive = startWatching,
+                    onOpenChat = { openChat = it },
+                    onCall = { video -> startCall(chat.identityPub, video) },
+                ) { openChat = null } }
                 showNewChat -> NewChatScreen(
                     contacts = contacts,
                     onClose = { showNewChat = false },
@@ -2583,11 +2660,7 @@ private fun App(proto: String) {
                     onNewGroup = { pickingFor = "new" },
                     onDeleteChat = { deleteChat(it) },
                     onDeleteContact = { deleteContact(it) },
-                    onRenameContact = { c, name ->
-                        store.renameContact(c.identityPub, c.name, name)
-                        contacts = loadContacts(store)
-                        listTick++
-                    },
+                    onEditContact = { c -> editContact(c.identityPub, c.name) },
                     onFavourite = { c, on -> store.setFavourite(c.identityPub, on); listTick++ },
                     onReadAll = { chatRows.forEach { store.markThreadSeen(it.identityPub) }; listTick++ },
                     onRestoreBackup = { backupRestoreFirst = true; showBackup = true },
@@ -3123,13 +3196,35 @@ private fun NewContactScreen(
     onLookup: (String) -> Unit,
     onPasteCode: (String) -> Unit,
     onCancel: () -> Unit,
-    onSave: (String, String, String) -> Unit,
+    /** First name, last name, phone number, and the phone number's country code (dial). */
+    onSave: (String, String, String, String) -> Unit,
+    /** Edit contact (owner 2026-12-18): the saved person shown here to change, else a new contact. */
+    editing: JSONObject? = null,
 ) {
     val bg = Color(0xFFF2F3F5)
     SystemBars(bg, darkIcons = true)
     val ctx = LocalContext.current
-    var first by remember { mutableStateOf(scanned?.optString("name") ?: "") }
-    var last by remember { mutableStateOf("") }
+    // Editing: what was saved (first and last as typed then; someone saved before those were kept:
+    // their name split at the first space).
+    val savedName = editing?.optString("name").orEmpty()
+    var first by remember {
+        mutableStateOf(
+            when {
+                editing == null -> scanned?.optString("name") ?: ""
+                editing.has("first") -> editing.optString("first")
+                else -> savedName.substringBefore(' ')
+            },
+        )
+    }
+    var last by remember {
+        mutableStateOf(
+            when {
+                editing == null -> ""
+                editing.has("last") -> editing.optString("last")
+                else -> if (' ' in savedName) savedName.substringAfter(' ') else ""
+            },
+        )
+    }
     // A code pasted or scanned fills in the name they gave themselves only while I haven't typed one.
     // It used to replace First name every time: names typed first, then the code pasted, saved as
     // "Me phone" (their own name "Me" + my last name) (owner 2026-12-18).
@@ -3137,12 +3232,21 @@ private fun NewContactScreen(
         val theirs = scanned?.optString("name").orEmpty()
         if (theirs.isNotBlank() && first.isBlank() && last.isBlank()) first = theirs
     }
-    var phone by remember { mutableStateOf("") }
-    var sync by remember { mutableStateOf(true) }
-    var country by remember { mutableStateOf(COUNTRIES[0]) }
+    var phone by remember { mutableStateOf(editing?.optString("phone").orEmpty()) }
+    // Editing: they're on the phone's contacts already if they were synced then; don't add them twice.
+    var sync by remember { mutableStateOf(editing == null) }
+    var country by remember {
+        mutableStateOf(editing?.optString("dial")?.let { d -> COUNTRIES.firstOrNull { it.dial == d } } ?: COUNTRIES[0])
+    }
     var countryMenu by remember { mutableStateOf(false) }
     var code by remember { mutableStateOf("") } // the denvion: contact code, typed or pasted
     val canSave = first.isNotBlank() || scanned != null
+    // Their code as it stands: the linked keys (a new code pasted or scanned shows at once) and the
+    // name typed here, which the code carries. Its QR, Copy and Share follow every change.
+    val typedName = listOf(first, last).map { it.trim() }.filter { it.isNotBlank() }.joinToString(" ")
+    val theirCode = scanned?.let {
+        contactCode(it.optString("identity_pub"), it.optString("device_pub"), typedName.ifBlank { it.optString("name") })
+    }.orEmpty()
 
     fun syncToPhone() {
         if (!sync) return
@@ -3158,6 +3262,66 @@ private fun NewContactScreen(
         }
     }
 
+    /** Who this is: their WCAHT address, their code as a QR (it changes with a new code or name), Copy and Share. */
+    @Composable
+    fun LinkedCard() {
+        val s = scanned ?: return
+        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Color(0xFFE9F7EE)).padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Filled.CheckCircle, null, tint = Green, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Linked to WCAHT address", color = Ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            }
+            Spacer(Modifier.height(4.dp))
+            Text(s.optString("address"), color = Blue, fontSize = 12.sp)
+            if (theirCode.isNotBlank()) {
+                Spacer(Modifier.height(14.dp))
+                val qr = remember(theirCode) { qrBitmap(theirCode) }
+                Box(
+                    Modifier.align(Alignment.CenterHorizontally).size(200.dp).clip(RoundedCornerShape(12.dp))
+                        .background(Color.White).padding(10.dp),
+                ) { Image(qr, "Their QR code", Modifier.fillMaxSize()) }
+                Spacer(Modifier.height(10.dp))
+                Text(theirCode, color = Ink, fontSize = 11.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
+                Spacer(Modifier.height(12.dp))
+                val who = typedName.ifBlank { s.optString("name") }
+                Row(Modifier.fillMaxWidth()) {
+                    listOf(
+                        Triple("Copy code", Icons.Filled.ContentCopy) {
+                            val clip = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                            clip?.setPrimaryClip(android.content.ClipData.newPlainText("SoonLoop code", theirCode))
+                            android.widget.Toast.makeText(ctx, "Code copied", android.widget.Toast.LENGTH_SHORT).show()
+                        },
+                        Triple("Share", Icons.Filled.Share) {
+                            val text = "Add $who on SoonLoop with this code:\n$theirCode"
+                            runCatching {
+                                ctx.startActivity(
+                                    android.content.Intent.createChooser(
+                                        android.content.Intent(android.content.Intent.ACTION_SEND).setType("text/plain")
+                                            .putExtra(android.content.Intent.EXTRA_TEXT, text),
+                                        null,
+                                    ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+                                )
+                            }
+                        },
+                    ).forEachIndexed { i, (label, icon, act) ->
+                        if (i > 0) Spacer(Modifier.width(10.dp))
+                        Row(
+                            Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).background(Color.White)
+                                .border(1.dp, Blue, RoundedCornerShape(12.dp)).clickable { act() }.padding(vertical = 12.dp),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(icon, null, tint = Blue, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(label, color = Blue, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     Column(Modifier.fillMaxSize().background(bg)) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             Box(
@@ -3165,11 +3329,11 @@ private fun NewContactScreen(
                 contentAlignment = Alignment.Center,
             ) { Icon(Icons.Filled.Close, "Cancel", tint = Ink, modifier = Modifier.size(20.dp)) }
             Spacer(Modifier.weight(1f))
-            Text("New Contact", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = Ink)
+            Text(if (editing != null) "Edit Contact" else "New Contact", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = Ink)
             Spacer(Modifier.weight(1f))
             Box(
                 Modifier.size(36.dp).clip(CircleShape).background(if (canSave) Blue else Color(0xFFCBD3DA))
-                    .clickable(enabled = canSave) { syncToPhone(); onSave(first.trim(), last.trim(), phone.trim()) },
+                    .clickable(enabled = canSave) { syncToPhone(); onSave(first.trim(), last.trim(), phone.trim(), country.dial) },
                 contentAlignment = Alignment.Center,
             ) { Icon(Icons.Filled.Check, "Save", tint = Color.White, modifier = Modifier.size(20.dp)) }
         }
@@ -3211,13 +3375,19 @@ private fun NewContactScreen(
             }
             Spacer(Modifier.height(18.dp))
 
+            // Editing: who they are comes first; below it, how to give them a new code.
+            if (editing != null && scanned != null) {
+                LinkedCard()
+                Spacer(Modifier.height(18.dp))
+            }
+
             Row(
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Color.White).clickable(onClick = onScan).padding(16.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(Icons.Filled.QrCode2, null, tint = Blue)
                 Spacer(Modifier.width(12.dp))
-                Text("Add via QR Code", color = Blue, fontSize = 16.sp)
+                Text(if (editing != null) "Scan a new QR code" else "Add via QR Code", color = Blue, fontSize = 16.sp)
             }
 
             // Add by the denvion: contact code. The field is EDITABLE so a code can be typed or
@@ -3225,7 +3395,7 @@ private fun NewContactScreen(
             // clipboard button alone gave no way to recover from a truncated copy.
             Spacer(Modifier.height(18.dp))
             Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Color.White).padding(16.dp)) {
-                Text("Or add by contact code", color = Sub, fontSize = 13.sp)
+                Text(if (editing != null) "Or paste a new contact code" else "Or add by contact code", color = Sub, fontSize = 13.sp)
                 Spacer(Modifier.height(4.dp))
                 Text("On the other phone: Settings ▸ Copy my code. Paste or type it here.", color = Sub, fontSize = 11.sp)
                 Spacer(Modifier.height(10.dp))
@@ -3284,17 +3454,9 @@ private fun NewContactScreen(
                 }
             }
 
-            if (scanned != null) {
+            if (scanned != null && editing == null) {
                 Spacer(Modifier.height(16.dp))
-                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Color(0xFFE9F7EE)).padding(16.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Filled.CheckCircle, null, tint = Green, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("Linked to WCAHT address", color = Ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                    Spacer(Modifier.height(4.dp))
-                    Text(scanned.optString("address"), color = Blue, fontSize = 12.sp)
-                }
+                LinkedCard()
             }
         }
     }
@@ -3355,6 +3517,8 @@ private fun ConversationScreen(
     /** The device key a group member's copy is sealed to. */
     keyFor: (GroupMember) -> String = { it.devicePub },
     onGroupInfo: () -> Unit = {},
+    /** A saved person's chat: tap their name for their contact (Edit contact). */
+    onContactInfo: () -> Unit = {},
     onGoLive: () -> Unit = {},
     onWatchLive: (LiveInvite) -> Unit = {},
     /** Open another chat (Reply privately, Message <name>, Forward: Respond.kt). */
@@ -4692,6 +4856,11 @@ private fun ConversationScreen(
                     }
                 }
             } else {
+                // A saved person: tap their name or picture for their contact (Edit contact, owner 2026-12-18).
+                Row(
+                    Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).clickable(enabled = real && chat.isContact, onClick = onContactInfo),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                 Avatar(chat.name, 44.dp)
                 Spacer(Modifier.width(10.dp))
                 Column(Modifier.weight(1f)) {
@@ -4708,6 +4877,7 @@ private fun ConversationScreen(
                         color = Green, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
+                }
                 }
             }
             // The chat's folder: every photo, video and file in it (ChatFiles.kt). It opens in the
