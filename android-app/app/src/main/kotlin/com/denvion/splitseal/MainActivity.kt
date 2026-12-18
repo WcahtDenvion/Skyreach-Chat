@@ -1907,7 +1907,12 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             combine(Calls.ringing, MeetHost.current) { r, m -> r != null || m != null }.collect { on -> if (!on) overLockScreen(false) }
         }
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+        // Only when not allowed yet. Asked on every start, Android flashes its permission screen and the
+        // request stays open a moment: opened by Answer on a call, the call's own microphone request then
+        // got "only one set of permissions at a time" and the call started muted, never asking (2026-12-18).
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
             runCatching { requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1001) }
         }
         val proto = runCatching {

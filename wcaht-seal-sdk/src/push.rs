@@ -748,6 +748,25 @@ mod tests {
         d.to_string_lossy().to_string()
     }
 
+    /// By hand only, against Google itself: the same sender the relay uses wakes one real phone.
+    ///   WCAHT_PUSH_FCM_KEY=<service account key file> WCAHT_PUSH_TEST_TOKEN=<the phone's FCM token>
+    ///   cargo test -p wcaht-seal-sdk --lib real_google_wake_up -- --ignored --nocapture
+    /// Prints nothing secret (no token, no key); the phone should log "woken (push)".
+    #[test]
+    #[ignore]
+    fn real_google_wake_up() {
+        let key = std::env::var("WCAHT_PUSH_FCM_KEY").expect("WCAHT_PUSH_FCM_KEY");
+        let token = std::env::var("WCAHT_PUSH_TEST_TOKEN").expect("WCAHT_PUSH_TEST_TOKEN");
+        let fcm = Fcm::load(&key).unwrap_or_else(|e| panic!("key: {e}"));
+        let http = reqwest::blocking::Client::builder().timeout(Duration::from_secs(20)).build().unwrap();
+        let wake = if std::env::var("WCAHT_PUSH_TEST_CALL").is_ok() { Wake::Call("test".into()) } else { Wake::Message };
+        match fcm.send(&http, token.trim(), &wake) {
+            Ok(()) => println!("Google accepted the wake-up"),
+            Err(Sent::Dead) => panic!("Google says this token is no good"),
+            Err(Sent::Failed(e)) => panic!("not sent: {e}"),
+        }
+    }
+
     #[test]
     fn a_phone_registers_only_with_its_own_device_key() {
         let dir = temp_dir("reg");
