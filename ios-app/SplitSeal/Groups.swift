@@ -41,6 +41,14 @@ import UIKit
  later also sends an open notice now, "s":"soon", with "k" (the post's key, the same on the post),
  "at" (when it opens) and "f" (its circle), so Upcoming can count down to a post no one can read
  yet. Builds from before this show such posts as ordinary messages. (Circles.swift)
+
+ Changing circles (owner 2026-12-19): its admins give any circle a name and the company's own
+ picture, and hide the built-in ones they don't use (never Chat). "c" then also lists the built-in
+ circles they changed, after the added ones: [id, name ("" = its own), picture hash ("" = its icon),
+ hidden 0/1], with "cv":2. The pictures ride along with a change ("new", "upd") as "cp"
+ {hash: base64 JPEG}, like the group's, and a phone keeps them as group-photos/<group>-<hash>.jpg.
+ The first circles build reads only the added ones (8-hex ids) and skips the rest; a change from it
+ (no "cv") renames and adds, and leaves the pictures and the built-in ones as they were.
 */
 
 let GROUP_MAX_MEMBERS = 50
@@ -56,18 +64,31 @@ private func isPhotoHash(_ h: String) -> Bool {
     h.count == 16 && h.allSatisfy { ("0"..."9").contains($0) || ("a"..."f").contains($0) }
 }
 
-/// A circle an admin added to the top of the group chat: its posts gather there.
+/// A circle at the top of the group chat: one its admins added (an 8-hex id; its posts gather
+/// there), or a built-in one (`BUILTIN_CIRCLES`) as its admins changed it. `name`: "" = a built-in
+/// one's own name. `photo`: its picture's hash (`groupPhotoHash`), "" = its icon. `hidden`: a
+/// built-in one taken off the row (never Chat).
 struct GroupCircle: Equatable, Hashable {
     let id: String
     var name: String
+    var photo: String = ""
+    var hidden: Bool = false
 }
 
 let GROUP_MAX_CIRCLES = 8
 let GROUP_CIRCLE_NAME_MAX = 20
+/// The most a circle's picture may be: every one rides inside each copy of a change.
+let CIRCLE_PHOTO_MAX_BYTES = 16 * 1024
 /// The Announcements circle.
 let SEC_ANN = "ann"
 /// An Upcoming notice: a post in a circle opens at its "at".
 let SEC_SOON = "soon"
+/// The built-in circles that are not a section a post can carry.
+let CIRCLE_CHAT = "chat"
+let CIRCLE_PINS = "pins"
+let CIRCLE_FILES = "files"
+/// The circles every group has, in the row's order.
+let BUILTIN_CIRCLES = [CIRCLE_CHAT, SEC_ANN, SEC_SOON, CIRCLE_PINS, CIRCLE_FILES]
 
 private func isHex(_ s: String, _ n: Int) -> Bool {
     s.count == n && s.allSatisfy { ("0"..."9").contains($0) || ("a"..."f").contains($0) }
@@ -76,17 +97,37 @@ func newCircleId() -> String { String(newGroupId().prefix(8)) }
 /// A circle a post may name: Announcements, or one added (an 8-hex id).
 private func isSectionId(_ s: String) -> Bool { s == SEC_ANN || isHex(s, 8) }
 
-private func circlesArray(_ cs: [GroupCircle]) -> [[String]] { cs.map { [$0.id, $0.name] } }
+/// Is `id` one its admins added (not a built-in one)?
+func isAddedCircle(_ id: String) -> Bool { isHex(id, 8) }
+
+/// A row of circles fit to keep and send: the added ones first (at most `GROUP_MAX_CIRCLES`; the
+/// first circles build reads only the first 8 entries), then the built-in ones that differ from how
+/// they come.
+func tidyCircles(_ cs: [GroupCircle]) -> [GroupCircle] {
+    var seen = Set<String>()
+    let added = cs.filter { isHex($0.id, 8) && !$0.name.isEmpty && seen.insert($0.id).inserted }.prefix(GROUP_MAX_CIRCLES)
+    let builtin = cs.filter { BUILTIN_CIRCLES.contains($0.id) && seen.insert($0.id).inserted }
+        .map { c -> GroupCircle in var c = c; if c.id == CIRCLE_CHAT { c.hidden = false }; return c }
+        .filter { !$0.name.isEmpty || !$0.photo.isEmpty || $0.hidden }
+    return Array(added) + builtin
+}
+
+private func circlesArray(_ cs: [GroupCircle]) -> [[Any]] {
+    tidyCircles(cs).map { [$0.id, $0.name, $0.photo, NSNumber(value: $0.hidden ? 1 : 0)] }
+}
 
 private func circlesFrom(_ any: Any?) -> [GroupCircle] {
     guard let a = any as? [Any] else { return [] }
     var out: [GroupCircle] = []
-    for item in a.prefix(GROUP_MAX_CIRCLES) {
-        guard let c = item as? [Any], c.count >= 2, let id = c[0] as? String, isHex(id, 8) else { continue }
-        let name = cleanGroupText(c[1] as? String ?? "", GROUP_CIRCLE_NAME_MAX)
-        if !name.isEmpty && !out.contains(where: { $0.id == id }) { out.append(GroupCircle(id: id, name: name)) }
+    for item in a.prefix(GROUP_MAX_CIRCLES + BUILTIN_CIRCLES.count + 4) {
+        guard let c = item as? [Any], c.count >= 2, let id = c[0] as? String,
+              BUILTIN_CIRCLES.contains(id) || isHex(id, 8) else { continue }
+        let photo = c.count > 2 ? (c[2] as? String).flatMap { isPhotoHash($0) ? $0 : nil } ?? "" : ""
+        let hidden = c.count > 3 ? ((c[3] as? NSNumber)?.intValue ?? 0) == 1 : false
+        out.append(GroupCircle(id: id, name: cleanGroupText(c[1] as? String ?? "", GROUP_CIRCLE_NAME_MAX),
+                               photo: photo, hidden: hidden))
     }
-    return out
+    return tidyCircles(out)
 }
 
 private let groupStart: Unicode.Scalar = "\u{02}"
@@ -117,6 +158,10 @@ struct ChatGroup: Equatable, Identifiable {
 
     /// Its transcript key in the message store (a person's key is their identity pub).
     var key: String { "g:\(id)" }
+    /// The circles its admins added (not the built-in ones they changed).
+    var added: [GroupCircle] { circles.filter { isAddedCircle($0.id) } }
+    /// `id` as its admins left it: an added circle, or a built-in one they changed; nil = as it comes.
+    func circle(_ id: String) -> GroupCircle? { circles.first { $0.id == id } }
 
     /// The owner, or a member made an admin.
     func isAdmin(_ identityPub: String) -> Bool {
@@ -214,6 +259,10 @@ enum GroupEnvelope {
         var key: String = ""
         var opensAt: Int64 = 0
         var forSection: String = ""
+        /// "c" names the built-in circles and the pictures too ("cv" 2); the first circles build's does not.
+        var circlesFull: Bool = false
+        /// Circle pictures that came along with a change ("cp"), by hash; only the ones named.
+        var circlePhotos: [String: Data] = [:]
     }
 
     private static let events: Set<String> = ["msg", "new", "upd", "left"]
@@ -222,10 +271,18 @@ enum GroupEnvelope {
     /// post is for, with its `key`; an Upcoming notice also says when it opens (`at`) and for which
     /// circle (`forSection`).
     static func wrap(_ g: ChatGroup, _ event: String, _ body: String, photo: Data? = nil,
-                     section: String = "", key: String = "", at: Int64 = 0, forSection: String = "") -> String {
+                     section: String = "", key: String = "", at: Int64 = 0, forSection: String = "",
+                     circlePhotos: [String: Data] = [:]) -> String {
         var head: [String: Any] = ["g": g.id, "n": g.name, "a": g.admin, "v": NSNumber(value: g.version),
                                    "m": membersArray(g.members), "e": event, "ph": g.photo,
-                                   "c": circlesArray(g.circles)]
+                                   "c": circlesArray(g.circles), "cv": NSNumber(value: 2)]
+        if (event == "new" || event == "upd") && !circlePhotos.isEmpty {
+            var cp: [String: String] = [:]
+            for c in tidyCircles(g.circles) where !c.photo.isEmpty && cp[c.photo] == nil {
+                if let b = circlePhotos[c.photo], b.count <= CIRCLE_PHOTO_MAX_BYTES { cp[c.photo] = b.base64EncodedString() }
+            }
+            if !cp.isEmpty { head["cp"] = cp }
+        }
         if !section.isEmpty { head["s"] = section }
         if !key.isEmpty { head["k"] = key }
         if at > 0 { head["at"] = NSNumber(value: at) }
@@ -264,6 +321,15 @@ enum GroupEnvelope {
                           version: (head["v"] as? NSNumber)?.int64Value ?? 0, members: members,
                           admins: adminsFrom(head["x"], members, owner), photo: photo,
                           circles: circlesFrom(head["c"]))
+        // the circles' pictures: each kept only if it is one a circle names
+        var circlePhotos: [String: Data] = [:]
+        if let cp = head["cp"] as? [String: Any] {
+            for c in g.circles where !c.photo.isEmpty && circlePhotos[c.photo] == nil {
+                guard let b64 = cp[c.photo] as? String, b64.count <= CIRCLE_PHOTO_MAX_BYTES * 4 / 3 + 8,
+                      let b = Data(base64Encoded: b64), b.count <= CIRCLE_PHOTO_MAX_BYTES, groupPhotoHash(b) == c.photo else { continue }
+                circlePhotos[c.photo] = b
+            }
+        }
         let s = head["s"] as? String ?? ""
         let section = (s == SEC_SOON || isSectionId(s)) ? s : ""
         let k = head["k"] as? String ?? ""
@@ -272,7 +338,9 @@ enum GroupEnvelope {
                       circlesSaid: head["c"] != nil, section: section,
                       key: isHex(k, 16) ? k : "",
                       opensAt: section == SEC_SOON ? max(0, (head["at"] as? NSNumber)?.int64Value ?? 0) : 0,
-                      forSection: isSectionId(f) ? f : "")
+                      forSection: isSectionId(f) ? f : "",
+                      circlesFull: ((head["cv"] as? NSNumber)?.intValue ?? 0) >= 2,
+                      circlePhotos: circlePhotos)
     }
 }
 
@@ -328,6 +396,37 @@ enum GroupStore {
             return
         }
         if before != g.photo, let current, groupPhotoHash(current) != g.photo { writePhoto(g.id, nil) }
+    }
+
+    /// A circle's picture on this phone (group `groupId`, picture `hash`).
+    static func circlePhotoURL(_ groupId: String, _ hash: String) -> URL { photoDir.appendingPathComponent("\(groupId)-\(hash).jpg") }
+    /// Keep `bytes` as the circle picture `hash` of group `groupId`.
+    static func writeCirclePhoto(_ groupId: String, _ hash: String, _ bytes: Data) {
+        let url = circlePhotoURL(groupId, hash)
+        guard !hash.isEmpty, !FileManager.default.fileExists(atPath: url.path) else { return }
+        try? FileManager.default.createDirectory(at: photoDir, withIntermediateDirectories: true)
+        try? bytes.write(to: url, options: .atomic)
+        GroupPhotoCache.shared.changed()
+    }
+    /// Every circle picture `g` names that this phone has: sent along with a change.
+    static func circlePhotoBytes(_ g: ChatGroup) -> [String: Data] {
+        var out: [String: Data] = [:]
+        for c in g.circles where !c.photo.isEmpty {
+            if let b = try? Data(contentsOf: circlePhotoURL(g.id, c.photo)) { out[c.photo] = b }
+        }
+        return out
+    }
+    /// After `g` changed: the circle pictures it names are kept (`bytes`: ones new here), the rest go.
+    static func syncCirclePhotos(_ g: ChatGroup, _ bytes: [String: Data]) {
+        let wanted = Set(g.circles.map { $0.photo }.filter { !$0.isEmpty })
+        for h in wanted { if let b = bytes[h] { writeCirclePhoto(g.id, h, b) } }
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: photoDir.path)) ?? []
+        var gone = false
+        for name in files where name.hasPrefix("\(g.id)-") && name.hasSuffix(".jpg") {
+            let h = String(name.dropFirst(g.id.count + 1).dropLast(4))
+            if !wanted.contains(h) { try? FileManager.default.removeItem(at: photoDir.appendingPathComponent(name)); gone = true }
+        }
+        if gone { GroupPhotoCache.shared.changed() }
     }
 
     /// The version a deleted group had, or -1 if it was never deleted here.
@@ -392,7 +491,16 @@ func applyGroupEnvelope(_ env: GroupEnvelope.Parsed, sender: String, senderName:
             // a build from before group pictures says nothing of it: the picture stays
             if env.photoSaid { g.photo = sent.photo }
             // nor of circles: they stay
-            if env.circlesSaid { g.circles = sent.circles }
+            if env.circlesSaid {
+                if env.circlesFull {
+                    g.circles = sent.circles
+                } else {
+                    // the first circles build names only the added ones: pictures and built-in ones stay
+                    g.circles = tidyCircles(sent.added.map { s -> GroupCircle in
+                        var s = s; s.photo = known.circle(s.id)?.photo ?? ""; return s
+                    } + known.circles.filter { BUILTIN_CIRCLES.contains($0.id) })
+                }
+            }
         } else if !known.has(sender) {
             // Not in my list. Someone the admin added a moment ago (a newer list than mine, same
             // admin) is let through; anyone else, e.g. a removed member, is not.
@@ -411,6 +519,7 @@ func applyGroupEnvelope(_ env: GroupEnvelope.Parsed, sender: String, senderName:
     // again. Being removed by THIS message is still shown, once.
     if g.gone && (known == nil || known?.gone == true) { return nil }
     GroupStore.syncPhoto(g, before: known?.photo, bytes: env.photoBytes)
+    GroupStore.syncCirclePhotos(g, env.circlePhotos)
     GroupStore.save(g)
     let name = senderName.isEmpty ? "Someone" : senderName
     let line: String
@@ -452,8 +561,10 @@ func groupSendText(_ g: ChatGroup, me: String, seed: String, card: String, event
                    fast: Bool = false, revealAt: Int64 = 0, destroyAt: Int64 = 0, slot: Int64 = 0,
                    keyFor: (GroupMember) -> String = { $0.devicePub },
                    extra: [GroupMember] = [], photo: Data? = nil,
-                   section: String = "", key: String = "", at: Int64 = 0, forSection: String = "") async -> [String] {
-    let text = GroupEnvelope.wrap(g, event, body, photo: photo, section: section, key: key, at: at, forSection: forSection)
+                   section: String = "", key: String = "", at: Int64 = 0, forSection: String = "",
+                   circlePhotos: [String: Data] = [:]) async -> [String] {
+    let text = GroupEnvelope.wrap(g, event, body, photo: photo, section: section, key: key, at: at, forSection: forSection,
+                                  circlePhotos: circlePhotos)
     var picked = Set<String>()
     let to = (groupRecipients(g, me) + extra).filter { $0.identityPub != me && picked.insert($0.identityPub).inserted }
     let keys = to.map { keyFor($0) }
@@ -542,6 +653,17 @@ final class GroupPhotoCache: ObservableObject {
         if Thread.isMainThread { stamp += 1 } else { DispatchQueue.main.async { self.stamp += 1 } }
     }
 
+    /// A circle's picture (Circles.swift), kept by group and picture hash.
+    func circleImage(_ groupId: String, _ hash: String) -> UIImage? {
+        guard !groupId.isEmpty, !hash.isEmpty else { return nil }
+        let key = "\(groupId)-\(hash)"
+        lock.lock(); defer { lock.unlock() }
+        if let hit = images[key] { return hit.1 }
+        guard let img = UIImage(contentsOfFile: GroupStore.circlePhotoURL(groupId, hash).path) else { return nil }
+        images[key] = (Date.distantPast, img)
+        return img
+    }
+
     func image(_ groupId: String) -> UIImage? {
         guard !groupId.isEmpty else { return nil }
         let url = GroupStore.photoURL(groupId)
@@ -554,12 +676,17 @@ final class GroupPhotoCache: ObservableObject {
     }
 }
 
-/// A picked photo made into a group picture: upright, cut square from its middle, 320 px, JPEG,
-/// small enough to ride inside the group's messages. nil = not a picture this phone can read.
-func groupPhotoFrom(_ data: Data) -> Data? {
+/// A picked photo made into a circle's picture (Circles.swift): as a group picture, but 160 px.
+func circlePhotoFrom(_ data: Data) -> Data? {
+    groupPhotoFrom(data, target: 160, aim: 10 * 1024, limit: CIRCLE_PHOTO_MAX_BYTES)
+}
+
+/// A picked photo made into a group picture: upright, cut square from its middle, 320 px (`target`),
+/// JPEG, small enough to ride inside the group's messages (`aim` if it can, never over `limit`).
+/// nil = not a picture this phone can read.
+func groupPhotoFrom(_ data: Data, target: CGFloat = 320, aim: Int = 40 * 1024, limit: Int = GROUP_PHOTO_MAX_BYTES) -> Data? {
     guard let img = UIImage(data: data), img.size.width > 0, img.size.height > 0 else { return nil }
     let side = min(img.size.width, img.size.height)
-    let target: CGFloat = 320
     let scale = target / side
     let fmt = UIGraphicsImageRendererFormat()
     fmt.scale = 1
@@ -570,10 +697,10 @@ func groupPhotoFrom(_ data: Data) -> Data? {
     }
     var q: CGFloat = 0.85
     var out = square.jpegData(compressionQuality: q)
-    while let o = out, o.count > 40 * 1024, q >= 0.35 {
+    while let o = out, o.count > aim, q >= 0.35 {
         q -= 0.1
         out = square.jpegData(compressionQuality: q)
     }
-    guard let o = out, o.count <= GROUP_PHOTO_MAX_BYTES else { return nil }
+    guard let o = out, o.count <= limit else { return nil }
     return o
 }

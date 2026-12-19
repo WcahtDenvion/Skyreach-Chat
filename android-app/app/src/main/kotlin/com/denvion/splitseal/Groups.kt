@@ -50,6 +50,14 @@ import java.io.File
  * post set to open later also sends an open notice now, "s":"soon", with "k" (the post's key, the
  * same on the post), "at" (when it opens) and "f" (its circle), so Upcoming can count down to a
  * post no one can read yet. Builds from before this show such posts as ordinary messages.
+ *
+ * Changing circles (owner 2026-12-19): its admins give any circle a name and the company's own
+ * picture, and hide the built-in ones they don't use (never Chat). "c" then also lists the built-in
+ * circles they changed, after the added ones: [id, name ("" = its own), picture hash ("" = its icon),
+ * hidden 0/1], with "cv":2. The pictures ride along with a change ("new", "upd") as "cp"
+ * {hash: base64 JPEG}, like the group's, and a phone keeps them as group-photos/<group>-<hash>.jpg.
+ * The first circles build reads only the added ones (8-hex ids) and skips the rest; a change from
+ * it (no "cv") renames and adds, and leaves the pictures and the built-in ones as they were.
  */
 
 internal const val GROUP_MAX_MEMBERS = 50
@@ -65,33 +73,69 @@ internal fun groupPhotoHash(b: ByteArray): String =
 
 private fun isPhotoHash(h: String) = h.length == 16 && h.all { it in '0'..'9' || it in 'a'..'f' }
 
-/** A circle an admin added to the top of the group chat: its posts gather there. */
-internal data class GroupCircle(val id: String, val name: String)
+/**
+ * A circle at the top of the group chat: one its admins added (an 8-hex id; its posts gather
+ * there), or a built-in one ([BUILTIN_CIRCLES]) as its admins changed it. [name]: "" = a built-in
+ * one's own name. [photo]: its picture's hash ([groupPhotoHash]), "" = its icon. [hidden]: a
+ * built-in one taken off the row (never Chat).
+ */
+internal data class GroupCircle(val id: String, val name: String, val photo: String = "", val hidden: Boolean = false)
 
 internal const val GROUP_MAX_CIRCLES = 8
 internal const val GROUP_CIRCLE_NAME_MAX = 20
+/** The most a circle's picture may be: every one rides inside each copy of a change. */
+internal const val CIRCLE_PHOTO_MAX_BYTES = 16 * 1024
 /** The Announcements circle. */
 internal const val SEC_ANN = "ann"
 /** An Upcoming notice: a post in a circle opens at its "at". */
 internal const val SEC_SOON = "soon"
+/** The built-in circles that are not a section a post can carry. */
+internal const val CIRCLE_CHAT = "chat"
+internal const val CIRCLE_PINS = "pins"
+internal const val CIRCLE_FILES = "files"
+/** The circles every group has, in the row's order. */
+internal val BUILTIN_CIRCLES = listOf(CIRCLE_CHAT, SEC_ANN, SEC_SOON, CIRCLE_PINS, CIRCLE_FILES)
 
 private fun isHex(s: String, n: Int) = s.length == n && s.all { it in '0'..'9' || it in 'a'..'f' }
 internal fun newCircleId(): String = newGroupId().take(8)
 /** A circle a post may name: Announcements, or one added (an 8-hex id). */
 private fun isSectionId(s: String) = s == SEC_ANN || isHex(s, 8)
 
-private fun circlesJson(cs: List<GroupCircle>) = JSONArray().apply { for (c in cs) put(JSONArray().put(c.id).put(c.name)) }
+/** The circles its admins added (not the built-in ones they changed). */
+internal val Group.added: List<GroupCircle> get() = circles.filter { isHex(it.id, 8) }
+/** [id] as its admins left it: an added circle, or a built-in one they changed; null = as it comes. */
+internal fun Group.circle(id: String): GroupCircle? = circles.firstOrNull { it.id == id }
+
+/**
+ * A row of circles fit to keep and send: the added ones first (at most [GROUP_MAX_CIRCLES]; the
+ * first circles build reads only the first 8 entries), then the built-in ones that differ from
+ * how they come.
+ */
+internal fun tidyCircles(cs: List<GroupCircle>): List<GroupCircle> {
+    val added = cs.filter { isHex(it.id, 8) && it.name.isNotBlank() }.distinctBy { it.id }.take(GROUP_MAX_CIRCLES)
+    val builtin = cs.filter { it.id in BUILTIN_CIRCLES }.distinctBy { it.id }
+        .map { if (it.id == CIRCLE_CHAT) it.copy(hidden = false) else it }
+        .filter { it.name.isNotBlank() || it.photo.isNotEmpty() || it.hidden }
+    return added + builtin
+}
+
+private fun circlesJson(cs: List<GroupCircle>) = JSONArray().apply {
+    for (c in tidyCircles(cs)) put(JSONArray().put(c.id).put(c.name).put(c.photo).put(if (c.hidden) 1 else 0))
+}
 
 private fun circlesFrom(a: JSONArray?): List<GroupCircle> {
     if (a == null) return emptyList()
     val out = ArrayList<GroupCircle>()
-    for (i in 0 until minOf(a.length(), GROUP_MAX_CIRCLES)) {
+    for (i in 0 until minOf(a.length(), GROUP_MAX_CIRCLES + BUILTIN_CIRCLES.size + 4)) {
         val c = a.optJSONArray(i) ?: continue
         val id = c.optString(0)
-        val name = cleanGroupText(c.optString(1), GROUP_CIRCLE_NAME_MAX)
-        if (isHex(id, 8) && name.isNotBlank() && out.none { it.id == id }) out.add(GroupCircle(id, name))
+        if (id !in BUILTIN_CIRCLES && !isHex(id, 8)) continue
+        out.add(GroupCircle(
+            id, cleanGroupText(c.optString(1), GROUP_CIRCLE_NAME_MAX),
+            c.optString(2).takeIf(::isPhotoHash).orEmpty(), c.optInt(3) == 1,
+        ))
     }
-    return out
+    return tidyCircles(out)
 }
 
 private const val TAG = "Groups"
@@ -206,6 +250,10 @@ internal object GroupEnvelope {
         val section: String = "",
         /** A post's key ("k"), and for an Upcoming notice when it opens ("at") and its circle ("f"). */
         val key: String = "", val opensAt: Long = 0, val forSection: String = "",
+        /** "c" names the built-in circles and the pictures too ("cv" 2); the first circles build's does not. */
+        val circlesFull: Boolean = false,
+        /** Circle pictures that came along with a change ("cp"), by hash; only the ones named. */
+        val circlePhotos: Map<String, ByteArray> = emptyMap(),
     )
 
     private val EVENTS = setOf("msg", "new", "upd", "left")
@@ -213,16 +261,27 @@ internal object GroupEnvelope {
     /**
      * [photo]: the picture's bytes, sent along with a change ("new", "upd"). [section]: the circle a
      * post is for, with its [key]; an Upcoming notice also says when it opens ([at]) and for which
-     * circle ([forSection]).
+     * circle ([forSection]). [circlePhotos]: the circles' pictures by hash, sent along with a change.
      */
     fun wrap(
         g: Group, event: String, body: String, photo: ByteArray? = null,
         section: String = "", key: String = "", at: Long = 0, forSection: String = "",
+        circlePhotos: Map<String, ByteArray> = emptyMap(),
     ): String {
         val head = JSONObject()
             .put("g", g.id).put("n", g.name).put("a", g.admin).put("v", g.version)
             .put("m", membersJson(g.members)).put("e", event).put("ph", g.photo)
-            .put("c", circlesJson(g.circles))
+            .put("c", circlesJson(g.circles)).put("cv", 2)
+        if ((event == "new" || event == "upd") && circlePhotos.isNotEmpty()) {
+            val cp = JSONObject()
+            for (c in tidyCircles(g.circles)) {
+                val b = circlePhotos[c.photo] ?: continue
+                if (c.photo.isNotEmpty() && b.size <= CIRCLE_PHOTO_MAX_BYTES && !cp.has(c.photo)) {
+                    cp.put(c.photo, android.util.Base64.encodeToString(b, android.util.Base64.NO_WRAP))
+                }
+            }
+            if (cp.length() > 0) head.put("cp", cp)
+        }
         if (section.isNotEmpty()) head.put("s", section)
         if (key.isNotEmpty()) head.put("k", key)
         if (at > 0) head.put("at", at)
@@ -257,6 +316,17 @@ internal object GroupEnvelope {
             photo = photo,
             circles = circlesFrom(head.optJSONArray("c")),
         )
+        // the circles' pictures: each kept only if it is one a circle names
+        val circlePhotos = HashMap<String, ByteArray>()
+        head.optJSONObject("cp")?.let { cp ->
+            for (c in g.circles) {
+                if (c.photo.isEmpty() || c.photo in circlePhotos) continue
+                val b64 = cp.optString(c.photo)
+                if (b64.isEmpty() || b64.length > CIRCLE_PHOTO_MAX_BYTES * 4 / 3 + 8) continue
+                val b = runCatching { android.util.Base64.decode(b64, android.util.Base64.DEFAULT) }.getOrNull() ?: continue
+                if (b.size <= CIRCLE_PHOTO_MAX_BYTES && groupPhotoHash(b) == c.photo) circlePhotos[c.photo] = b
+            }
+        }
         val section = head.optString("s").takeIf { it == SEC_SOON || isSectionId(it) }.orEmpty()
         return Parsed(
             g, event, text.substring(end + 1), photoSaid, bytes,
@@ -265,6 +335,8 @@ internal object GroupEnvelope {
             key = head.optString("k").takeIf { isHex(it, 16) }.orEmpty(),
             opensAt = if (section == SEC_SOON) head.optLong("at").coerceAtLeast(0) else 0L,
             forSection = head.optString("f").takeIf(::isSectionId).orEmpty(),
+            circlesFull = head.optInt("cv") >= 2,
+            circlePhotos = circlePhotos,
         )
     }
 }
@@ -305,6 +377,37 @@ internal class GroupStore(ctx: Context) {
             return
         }
         if (before != g.photo) photoFile(g.id)?.let { if (groupPhotoHash(it.readBytes()) != g.photo) writePhoto(g.id, null) }
+    }
+
+    /** A circle's picture on this phone, if it has it. */
+    fun circlePhotoFile(groupId: String, hash: String): File? =
+        if (hash.isEmpty()) null else File(photos, "$groupId-$hash.jpg").takeIf { it.isFile }
+
+    /** Keep [bytes] as the circle picture [hash] of group [groupId]. */
+    fun writeCirclePhoto(groupId: String, hash: String, bytes: ByteArray) {
+        if (hash.isEmpty() || circlePhotoFile(groupId, hash) != null) return
+        photos.mkdirs()
+        val f = File(photos, "$groupId-$hash.jpg")
+        val tmp = File(photos, "$groupId-$hash.jpg.tmp")
+        tmp.writeBytes(bytes)
+        if (!tmp.renameTo(f)) { f.delete(); tmp.renameTo(f) }
+        groupPhotoStamp.intValue++
+    }
+
+    /** Every circle picture [g] names that this phone has: sent along with a change. */
+    fun circlePhotoBytes(g: Group): Map<String, ByteArray> =
+        g.circles.mapNotNull { c -> circlePhotoFile(g.id, c.photo)?.let { f -> runCatching { c.photo to f.readBytes() }.getOrNull() } }.toMap()
+
+    /** After [g] changed: the circle pictures it names are kept ([bytes]: ones new here), the rest go. */
+    fun syncCirclePhotos(g: Group, bytes: Map<String, ByteArray>) {
+        val wanted = g.circles.map { it.photo }.filter { it.isNotEmpty() }.toSet()
+        for (h in wanted) bytes[h]?.let { writeCirclePhoto(g.id, h, it) }
+        photos.listFiles()?.forEach { f ->
+            val n = f.name
+            if (n.startsWith("${g.id}-") && n.endsWith(".jpg") && n.removePrefix("${g.id}-").removeSuffix(".jpg") !in wanted) {
+                if (f.delete()) groupPhotoStamp.intValue++
+            }
+        }
     }
 
     fun all(): List<Group> {
@@ -400,7 +503,15 @@ private fun applyLocked(
                 // a build from before group pictures says nothing of it: the picture stays
                 photo = if (env.photoSaid) sent.photo else known.photo,
                 // nor of circles: they stay
-                circles = if (env.circlesSaid) sent.circles else known.circles,
+                circles = when {
+                    !env.circlesSaid -> known.circles
+                    env.circlesFull -> sent.circles
+                    // the first circles build names only the added ones: pictures and built-in ones stay
+                    else -> tidyCircles(
+                        sent.added.map { s -> s.copy(photo = known.circle(s.id)?.photo.orEmpty()) } +
+                            known.circles.filter { it.id in BUILTIN_CIRCLES },
+                    )
+                },
             )
         } else if (!known.has(sender)) {
             // Not in my list. Someone the admin added a moment ago (a newer list than mine,
@@ -415,6 +526,7 @@ private fun applyLocked(
     // me again. Being removed by THIS message is still shown, once.
     if (g.gone && (known == null || known.gone)) return null
     runCatching { store.syncPhoto(g, known?.photo, env.photoBytes) }
+    runCatching { store.syncCirclePhotos(g, env.circlePhotos) }
     store.save(g)
     val name = senderName.ifBlank { "Someone" }
     val line = when (env.event) {
@@ -460,8 +572,10 @@ internal suspend fun groupSendText(
     photo: ByteArray? = null,
     /** A post to a circle (Circles.kt): which, its key, and for an Upcoming notice when and for which. */
     section: String = "", key: String = "", at: Long = 0, forSection: String = "",
+    /** The circles' pictures, sent along with a change. */
+    circlePhotos: Map<String, ByteArray> = emptyMap(),
 ): List<String> = coroutineScope {
-    val text = GroupEnvelope.wrap(g, event, body, photo, section, key, at, forSection)
+    val text = GroupEnvelope.wrap(g, event, body, photo, section, key, at, forSection, circlePhotos)
     val gate = Semaphore(4)
     val to = (groupRecipients(g, me) + extra).distinctBy { it.identityPub }.filter { it.identityPub != me }
     val ids = to.map { m ->
@@ -528,11 +642,18 @@ internal suspend fun groupSendMedia(
 /** Where group pictures are kept: inside the media folder, so a backup takes them along. */
 internal fun groupPhotoDir(ctx: Context) = File(File(ctx.filesDir, "media"), "group-photos")
 
+/** A picked photo made into a circle's picture (Circles.kt): as a group picture, but 160 px. */
+internal fun circlePhotoFrom(ctx: Context, uri: android.net.Uri): ByteArray? =
+    groupPhotoFrom(ctx, uri, side = 160, aim = 10 * 1024, max = CIRCLE_PHOTO_MAX_BYTES)
+
 /**
- * A picked photo made into a group picture: upright, cut square from its middle, 320 px, JPEG,
- * small enough to ride inside the group's messages. null = not a picture this phone can read.
+ * A picked photo made into a group picture: upright, cut square from its middle, 320 px ([side]),
+ * JPEG, small enough to ride inside the group's messages ([aim] if it can, never over [max]).
+ * null = not a picture this phone can read.
  */
-internal fun groupPhotoFrom(ctx: Context, uri: android.net.Uri): ByteArray? = runCatching {
+internal fun groupPhotoFrom(
+    ctx: Context, uri: android.net.Uri, side: Int = 320, aim: Int = 40 * 1024, max: Int = GROUP_PHOTO_MAX_BYTES,
+): ByteArray? = runCatching {
     val cr = ctx.contentResolver
     val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
     cr.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it, null, bounds) }
@@ -552,20 +673,20 @@ internal fun groupPhotoFrom(ctx: Context, uri: android.net.Uri): ByteArray? = ru
             }
         } ?: 0f
     }.getOrDefault(0f)
-    val side = minOf(decoded.width, decoded.height)
+    val cut = minOf(decoded.width, decoded.height)
     val m = android.graphics.Matrix().apply {
-        val f = 320f / side
+        val f = side.toFloat() / cut
         postScale(f, f)
         if (deg != 0f) postRotate(deg)
     }
     val square = android.graphics.Bitmap.createBitmap(
-        decoded, (decoded.width - side) / 2, (decoded.height - side) / 2, side, side, m, true,
+        decoded, (decoded.width - cut) / 2, (decoded.height - cut) / 2, cut, cut, m, true,
     )
     var q = 85
     var out: ByteArray
     do {
         out = java.io.ByteArrayOutputStream().also { square.compress(android.graphics.Bitmap.CompressFormat.JPEG, q, it) }.toByteArray()
         q -= 10
-    } while (out.size > 40 * 1024 && q >= 35)
-    out.takeIf { it.size <= GROUP_PHOTO_MAX_BYTES }
+    } while (out.size > aim && q >= 35)
+    out.takeIf { it.size <= max }
 }.getOrNull()

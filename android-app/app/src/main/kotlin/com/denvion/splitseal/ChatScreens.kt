@@ -1262,6 +1262,8 @@ internal fun GroupInfoScreen(
     onPin: ((Boolean) -> Unit)? = null,
     /** An admin's new picture for the group (Groups.kt groupPhotoFrom), or null to take it off. */
     onSetPhoto: (ByteArray?) -> Unit = {},
+    /** An admin brings back a circle hidden from the chat's row (Circles.kt). */
+    onShowCircle: (String) -> Unit = {},
 ) {
     SystemBars(SheetBg, darkIcons = true)
     BackHandler(onBack = onBack)
@@ -1332,6 +1334,20 @@ internal fun GroupInfoScreen(
             ) {
                 InfoButton(Icons.Filled.Videocam, "Go live", onGoLive)
                 InfoButton(Icons.Filled.PersonAdd, "Add", onAddMembers)
+            }
+        }
+        // Circles its admins hid from the chat's row (Circles.kt): here to bring back.
+        val hiddenCircles = group.circles.filter { it.hidden }
+        if (admin && hiddenCircles.isNotEmpty()) {
+            item { SectionLabel("HIDDEN CIRCLES") }
+            item {
+                InfoCard {
+                    hiddenCircles.forEachIndexed { i, c ->
+                        ActionRow(Icons.Filled.Visibility, "Show “${circleLabel(c.id, group)}” again") { onShowCircle(c.id) }
+                        if (i < hiddenCircles.lastIndex) CardDivider()
+                    }
+                }
+                Spacer(Modifier.height(20.dp))
             }
         }
         item { SectionLabel("${group.members.size} ${if (group.members.size == 1) "MEMBER" else "MEMBERS"}") }

@@ -818,7 +818,7 @@ private fun groupNotifyTitle(r: Routed): String {
     val g = r.group ?: return ""
     return g.name + when (r.section) {
         "" -> ""
-        SEC_ANN -> " · 📢 Announcement"
+        SEC_ANN -> " · 📢 " + circleName(SEC_ANN, g)
         SEC_SOON -> " · Coming up"
         else -> circleName(r.section, g).let { if (it.isBlank()) "" else " · $it" }
     }
@@ -2322,8 +2322,14 @@ private fun App(proto: String) {
         val card = identity.optString("card")
         scope.launch {
             val ids = withContext(Dispatchers.IO) {
-                val photo = if (event == "new" || event == "upd") groupStore.photoBytes(g) else null
-                groupSendText(g, myIdentityPub, seed, card, event, body, keyFor = ::groupKeyFor, extra = extra, photo = photo)
+                val change = event == "new" || event == "upd"
+                val photo = if (change) groupStore.photoBytes(g) else null
+                // the circles' pictures too (Circles.kt), so a member added later has them
+                val circlePhotos = if (change) runCatching { groupStore.circlePhotoBytes(g) }.getOrDefault(emptyMap()) else emptyMap()
+                groupSendText(
+                    g, myIdentityPub, seed, card, event, body, keyFor = ::groupKeyFor, extra = extra, photo = photo,
+                    circlePhotos = circlePhotos,
+                )
             }
             val wanted = (groupRecipients(g, myIdentityPub) + extra).isNotEmpty()
             if (wanted && ids.isEmpty()) {
@@ -2397,11 +2403,15 @@ private fun App(proto: String) {
         groupShout(next, "upd", if (bytes != null) "changed the group picture" else "removed the group picture")
         listTick++
     }
-    /** An admin's new row of circles for [g] (Circles.kt): everyone in it gets it; [what] says what changed. */
-    fun setCircles(g: Group, circles: List<GroupCircle>, what: String) {
+    /**
+     * An admin's new row of circles for [g] (Circles.kt): everyone in it gets it; [what] says what
+     * changed; [photos]: new circle pictures, by hash.
+     */
+    fun setCircles(g: Group, circles: List<GroupCircle>, what: String, photos: Map<String, ByteArray> = emptyMap()) {
         val now = groupStore.get(g.id) ?: g
         if (!now.isAdmin(myIdentityPub) || now.gone) return
-        val next = now.copy(circles = circles.take(GROUP_MAX_CIRCLES), version = nextGroupVersion(now.version))
+        val next = now.copy(circles = tidyCircles(circles), version = nextGroupVersion(now.version))
+        runCatching { groupStore.syncCirclePhotos(next, photos) }
         groupStore.save(next)
         groupNote(next, "You $what")
         groupShout(next, "upd", what)
@@ -2602,6 +2612,13 @@ private fun App(proto: String) {
                             pinned = pinnedGroup == g.id,
                             onPin = { on -> pinGroup(g.id, on) },
                             onSetPhoto = { b -> setGroupPhoto(g, b) },
+                            onShowCircle = { id ->
+                                val now = groupStore.get(g.id) ?: g
+                                setCircles(
+                                    now, now.circles.map { if (it.id == id) it.copy(hidden = false) else it },
+                                    "brought back the circle “${circleLabel(id, now)}”",
+                                )
+                            },
                         )
                     }
                 }
@@ -2685,7 +2702,7 @@ private fun App(proto: String) {
                     groups = groupStore,
                     keyFor = ::groupKeyFor,
                     onGroupInfo = { groupInfo = chat.group },
-                    onCircles = { g, next, what -> setCircles(g, next, what) },
+                    onCircles = { g, next, what, photos -> setCircles(g, next, what, photos) },
                     onContactInfo = { editContact(chat.identityPub, chat.name) },
                     onGoLive = {
                         if (chat.group.isBlank()) goLive(setOf(chat.identityPub))
@@ -3603,8 +3620,11 @@ private fun ConversationScreen(
     /** The device key a group member's copy is sealed to. */
     keyFor: (GroupMember) -> String = { it.devicePub },
     onGroupInfo: () -> Unit = {},
-    /** An admin changed the group's circles (Circles.kt): the new list, and what was done ("added the circle …"). */
-    onCircles: (Group, List<GroupCircle>, String) -> Unit = { _, _, _ -> },
+    /**
+     * An admin changed the group's circles (Circles.kt): the new list, what was done ("added the
+     * circle …"), and new circle pictures by hash.
+     */
+    onCircles: (Group, List<GroupCircle>, String, Map<String, ByteArray>) -> Unit = { _, _, _, _ -> },
     /** A saved person's chat: tap their name for their contact (Edit contact). */
     onContactInfo: () -> Unit = {},
     onGoLive: () -> Unit = {},
@@ -3742,12 +3762,11 @@ private fun ConversationScreen(
     var deleteAsk by remember { mutableStateOf<Msg?>(null) }
     var changeTick by remember { mutableIntStateOf(0) }
     // Circles (Circles.kt, groups only): the one shown, when I last looked in each, and an admin's
-    // new circle, the added circle held (rename, remove) and the one being renamed.
+    // new circle and the circle held to change (picture, name, Hide or Remove).
     var circle by remember { mutableStateOf(CIRCLE_CHAT) }
     var circleSeen by remember { mutableStateOf(if (isGroup) store.circleSeen(chat.identityPub) else emptyMap()) }
     var circleNew by remember { mutableStateOf(false) }
-    var circleHeld by remember { mutableStateOf<String?>(null) }
-    var circleRename by remember { mutableStateOf<String?>(null) }
+    var circleEdit by remember { mutableStateOf<String?>(null) }
     val amAdmin = group?.isAdmin(myIdentityPub) == true
     /** Where I can write in the circle shown: Chat, or (admins) Announcements, Upcoming and the added ones. */
     val canPostHere = !isGroup || circle == CIRCLE_CHAT || (amAdmin && circle != CIRCLE_PINS && circle != CIRCLE_FILES)
@@ -3779,11 +3798,11 @@ private fun ConversationScreen(
         }
     }
 
-    /** An admin adds, renames or removes a circle: everyone in the group gets the new row. */
-    fun changeCircles(next: List<GroupCircle>, what: String) {
+    /** An admin adds, changes, hides or removes a circle: everyone in the group gets the new row. */
+    fun changeCircles(next: List<GroupCircle>, what: String, photos: Map<String, ByteArray> = emptyMap()) {
         val g = group ?: return
         if (!g.isAdmin(myIdentityPub) || g.gone) return
-        onCircles(g, next, what)
+        onCircles(g, next, what, photos)
         group = groups.get(chat.group)
         messages.add(Msg(System.nanoTime(), "You $what", false, now(), state = State.OPENED, sys = true))
     }
@@ -5050,7 +5069,7 @@ private fun ConversationScreen(
             // The chat's folder: every photo, video and file in it (ChatFiles.kt). It opens in the
             // keyboard's place under the message box, as the + panel does.
             // In a group it is the Files circle (Circles.kt), under the header.
-            if (real && (!isGroup || leftGroup)) HeaderCircle(Icons.Outlined.Folder, "Media and files") {
+            if (real && (!isGroup || leftGroup || group?.circle(CIRCLE_FILES)?.hidden == true)) HeaderCircle(Icons.Outlined.Folder, "Media and files") {
                 if (showFiles) showFiles = false
                 else {
                     keyboard?.hide()
@@ -5104,7 +5123,7 @@ private fun ConversationScreen(
                 }
             }
             CirclesRow(
-                circleItems(g0, ::unreadIn), if (showFiles) CIRCLE_FILES else circle, g0.isAdmin(myIdentityPub),
+                circleItems(g0, ::unreadIn), if (showFiles) CIRCLE_FILES else circle, g0.isAdmin(myIdentityPub) && !g0.gone,
                 onPick = { id ->
                     if (id == CIRCLE_FILES) {
                         // the chat's folder, in the keyboard's place (ChatFiles.kt)
@@ -5121,8 +5140,9 @@ private fun ConversationScreen(
                         if (editing != null) { editing = null; draft = "" }
                     }
                 },
-                onHold = { circleHeld = it },
+                onHold = { circleEdit = it },
                 onAdd = { circleNew = true },
+                groupId = g0.id,
             )
             Box(Modifier.fillMaxWidth().height(1.dp).background(Hair))
             // looking in a circle: what is in it is seen
@@ -5132,52 +5152,74 @@ private fun ConversationScreen(
                     circleSeen = store.circleSeen(chat.identityPub)
                 }
             }
-            // an added circle another admin removed: back to Chat
+            // the circle shown was removed or hidden (by any admin): back to Chat; Files hidden: its folder shuts
             LaunchedEffect(g0.circles) {
-                if (circle !in setOf(CIRCLE_CHAT, SEC_ANN, SEC_SOON, CIRCLE_PINS, CIRCLE_FILES) && g0.circles.none { it.id == circle }) circle = CIRCLE_CHAT
+                if (circleItems(g0) { 0 }.none { it.id == circle }) circle = CIRCLE_CHAT
+                if (showFiles && g0.circle(CIRCLE_FILES)?.hidden == true) showFiles = false
             }
         }
-        if (circleNew) CircleNameDialog(
-            "New circle", "",
-            onSave = { name ->
+        if (circleNew) CircleEditDialog(
+            "New circle", "", "", null, null, canHide = false, canRemove = false,
+            onSave = { name, bytes, _ ->
                 circleNew = false
                 group?.let { g ->
-                    if (g.circles.none { it.name.equals(name, ignoreCase = true) }) {
-                        val c = GroupCircle(newCircleId(), name)
-                        changeCircles(g.circles + c, "added the circle “$name”")
-                        circle = c.id
-                    } else android.widget.Toast.makeText(ctx, "There's already a circle called $name", android.widget.Toast.LENGTH_SHORT).show()
+                    if (name.isBlank()) return@let
+                    if (g.added.any { it.name.equals(name, ignoreCase = true) }) {
+                        android.widget.Toast.makeText(ctx, "There's already a circle called $name", android.widget.Toast.LENGTH_SHORT).show()
+                        return@let
+                    }
+                    val c = GroupCircle(newCircleId(), name, bytes?.let(::groupPhotoHash).orEmpty())
+                    changeCircles(g.circles + c, "added the circle “$name”", if (bytes != null) mapOf(c.photo to bytes) else emptyMap())
+                    circle = c.id
                 }
             },
+            onHide = {}, onRemove = {},
             onDismiss = { circleNew = false },
         )
-        circleHeld?.let { id ->
-            group?.circles?.firstOrNull { it.id == id }?.let { c ->
-                CircleMenuDialog(
-                    c.name,
-                    onRename = { circleHeld = null; circleRename = id },
-                    onRemove = {
-                        circleHeld = null
-                        group?.let { g -> changeCircles(g.circles.filter { it.id != id }, "removed the circle “${c.name}”") }
-                        if (circle == id) circle = CIRCLE_CHAT
-                    },
-                    onDismiss = { circleHeld = null },
-                )
-            }
-        }
-        circleRename?.let { id ->
-            group?.circles?.firstOrNull { it.id == id }?.let { c ->
-                CircleNameDialog(
-                    "Rename circle", c.name,
-                    onSave = { name ->
-                        circleRename = null
-                        group?.let { g ->
-                            if (name != c.name) changeCircles(g.circles.map { if (it.id == id) it.copy(name = name) else it }, "renamed the circle “${c.name}” to “$name”")
-                        }
-                    },
-                    onDismiss = { circleRename = null },
-                )
-            }
+        circleEdit?.let { id ->
+            val g = group
+            val builtin = id in BUILTIN_CIRCLES
+            val c = g?.circle(id) ?: if (builtin) GroupCircle(id, "") else null
+            if (g == null || c == null) { circleEdit = null; return@let }
+            val label = circleLabel(id, g)
+            /** [c] as it is now, in the group's list (a built-in one not changed before goes in now). */
+            fun withCircle(next: GroupCircle) =
+                if (g.circle(id) != null) g.circles.map { if (it.id == id) next else it } else g.circles + next
+            CircleEditDialog(
+                "Edit circle", label, if (builtin) builtinCircleLabel(id) else "", builtinCircleIcon(id),
+                circlePhotoBitmap(ctx, g.id, c.photo),
+                canHide = builtin && id != CIRCLE_CHAT, canRemove = !builtin,
+                onSave = { typed, bytes, photoRemoved ->
+                    circleEdit = null
+                    // a built-in one given its own name back keeps no name of its own
+                    val name = if (builtin && (typed.isBlank() || typed == builtinCircleLabel(id))) "" else typed
+                    if (!builtin && name.isBlank()) return@CircleEditDialog
+                    if (!builtin && g.added.any { it.id != id && it.name.equals(name, ignoreCase = true) }) {
+                        android.widget.Toast.makeText(ctx, "There's already a circle called $name", android.widget.Toast.LENGTH_SHORT).show()
+                        return@CircleEditDialog
+                    }
+                    val photo = when { bytes != null -> groupPhotoHash(bytes); photoRemoved -> ""; else -> c.photo }
+                    if (name == c.name && photo == c.photo) return@CircleEditDialog
+                    val newLabel = name.ifBlank { builtinCircleLabel(id) }
+                    val what = when {
+                        newLabel != label -> "renamed the circle “$label” to “$newLabel”"
+                        photo.isNotEmpty() -> "changed the picture of the circle “$newLabel”"
+                        else -> "removed the picture of the circle “$newLabel”"
+                    }
+                    changeCircles(withCircle(c.copy(name = name, photo = photo)), what, if (bytes != null) mapOf(photo to bytes) else emptyMap())
+                },
+                onHide = {
+                    circleEdit = null
+                    changeCircles(withCircle(c.copy(hidden = true)), "hid the circle “$label”")
+                    if (circle == id) circle = CIRCLE_CHAT
+                },
+                onRemove = {
+                    circleEdit = null
+                    changeCircles(g.circles.filter { it.id != id }, "removed the circle “$label”")
+                    if (circle == id) circle = CIRCLE_CHAT
+                },
+                onDismiss = { circleEdit = null },
+            )
         }
         // they're live right now, and I'm invited
         val lives by LiveInvites.active.collectAsState()
@@ -5333,7 +5375,7 @@ private fun ConversationScreen(
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
         ) {
             if (inChat) item { DateChip("Today") }
-            else if (shown.isEmpty()) item(key = "empty-$circle") { CircleEmpty(circle, circleName(circle, group).ifBlank { "this circle" }, amAdmin) }
+            else if (shown.isEmpty()) item(key = "empty-$circle") { CircleEmpty(circle, circleLabel(circle, group).ifBlank { "this circle" }, amAdmin) }
             items(shown, key = { it.id }) { m ->
                 // "Maya added Tef": a note about the group, not a message
                 if (m.sys) {
@@ -5486,14 +5528,14 @@ private fun ConversationScreen(
             // a circle only admins post in, or Pinned (Circles.kt)
             CircleReadOnlyBar(
                 if (circle == CIRCLE_PINS) "Pinned messages from the chat. Tap Chat to write."
-                else "Only admins post in ${if (circle == SEC_ANN || circle == SEC_SOON) "Announcements" else circleName(circle, group).ifBlank { "this circle" }}. You can react, or reply privately."
+                else "Only admins post in ${circleLabel(if (circle == SEC_SOON) SEC_ANN else circle, group).ifBlank { "this circle" }}. You can react, or reply privately."
             )
         } else Composer(
             draft, { draft = it }, timerLabel, { timerOpen = !timerOpen; if (timerOpen) { showAttach = false; showFiles = false } }, { timed = timed.cleared() },
             focusTick = focusTick,
             hint = when {
                 !isGroup || circle == CIRCLE_CHAT -> "Message"
-                circle == SEC_ANN -> "Announcement…"
+                circle == SEC_ANN -> if (group?.circle(SEC_ANN)?.name.isNullOrBlank()) "Announcement…" else "Post in ${circleLabel(SEC_ANN, group)}…"
                 circle == SEC_SOON -> "Set for later…"
                 else -> "Post in ${circleName(circle, group).ifBlank { "this circle" }}…"
             },

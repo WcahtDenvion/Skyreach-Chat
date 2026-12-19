@@ -559,7 +559,7 @@ func groupNotifyTitle(_ rt: Routed) -> String {
     guard let g = rt.group else { return "" }
     switch rt.section {
     case "": return g.name
-    case SEC_ANN: return g.name + " · 📢 Announcement"
+    case SEC_ANN: return g.name + " · 📢 " + circleName(SEC_ANN, g)
     case SEC_SOON: return g.name + " · Coming up"
     default:
         let n = circleName(rt.section, g)
@@ -1581,16 +1581,19 @@ struct ContentView: View {
     private func groupNote(_ g: ChatGroup, _ line: String) {
         Store.addThreadMsg(g.key, "sys-\(UUID().uuidString)", line, false, sys: true)
     }
-    /// Tell everyone in `g` (and `extra`) about a change. A change carries the group's picture along.
+    /// Tell everyone in `g` (and `extra`) about a change. A change carries the group's picture along,
+    /// and its circles' pictures.
     private func groupShout(_ g: ChatGroup, _ event: String, _ body: String, extra: [GroupMember] = []) {
         let me = myIdentityPub
         let seed = identity["identity_seed"] as? String ?? ""
         let card = identity["card"] as? String ?? ""
         let keys = Dictionary((groupRecipients(g, me) + extra).map { ($0.identityPub, groupKeyFor($0)) }, uniquingKeysWith: { a, _ in a })
         let photo = event == "new" || event == "upd" ? GroupStore.photoBytes(g) : nil
+        let circlePhotos = event == "new" || event == "upd" ? GroupStore.circlePhotoBytes(g) : [:]
         Task {
             _ = await groupSendText(g, me: me, seed: seed, card: card, event: event, body: body,
-                                    keyFor: { keys[$0.identityPub] ?? $0.devicePub }, extra: extra, photo: photo)
+                                    keyFor: { keys[$0.identityPub] ?? $0.devicePub }, extra: extra, photo: photo,
+                                    circlePhotos: circlePhotos)
         }
     }
     /// An admin's new picture for `g`, or none (`bytes` nil): everyone in it gets it.
@@ -1607,11 +1610,13 @@ struct ContentView: View {
         listTick += 1
     }
     /// An admin's new circles for `g` (Circles.swift): everyone in it gets the new row. `what`: "added the circle “Daily”".
-    private func setCircles(_ g: ChatGroup, _ circles: [GroupCircle], _ what: String) {
+    /// `photos`: circle pictures new on this phone, by hash.
+    private func setCircles(_ g: ChatGroup, _ circles: [GroupCircle], _ what: String, _ photos: [String: Data] = [:]) {
         var next = GroupStore.get(g.id) ?? g
         guard next.isAdmin(myIdentityPub), !next.gone else { return }
-        next.circles = Array(circles.prefix(GROUP_MAX_CIRCLES))
+        next.circles = tidyCircles(circles)
         next.version = nextGroupVersion(next.version)
+        GroupStore.syncCirclePhotos(next, photos)
         GroupStore.save(next)
         groupNote(next, "You \(what)")
         groupShout(next, "upd", what)
@@ -1968,7 +1973,12 @@ struct ContentView: View {
                         onSetAdmin: { m, on in setAdmin(g, m, on) },
                         pinned: pinnedGroup == g.id,
                         onPin: { on in pinGroup(g.id, on) },
-                        onSetPhoto: { setGroupPhoto(g, $0) }
+                        onSetPhoto: { setGroupPhoto(g, $0) },
+                        onShowCircle: { id in
+                            let now = GroupStore.get(g.id) ?? g
+                            setCircles(now, now.circles.map { c in var c = c; if c.id == id { c.hidden = false }; return c },
+                                       "brought back the circle “\(circleLabel(id, now))”")
+                        }
                     )
                 } else if let e = editingContact {
                     // Edit contact (owner 2026-12-18): above an open chat, since a chat's name opens it.
@@ -2002,7 +2012,7 @@ struct ContentView: View {
                         onContactInfo: { editContact(identityPub: c.identityPub, name: c.name) },
                         onOpenChat: { openChat = $0 },
                         onCall: { video in startCall(c.identityPub, video: video) },
-                        onCircles: { g, next, what in setCircles(g, next, what) }
+                        onCircles: { g, next, what, photos in setCircles(g, next, what, photos) }
                     )
                     .id(c.identityPub)
                 } else if showNew {
@@ -3218,7 +3228,7 @@ struct ConversationView: View {
     /// Ring this contact: a video call (true) or a voice call (Calls.swift).
     var onCall: (Bool) -> Void = { _ in }
     /// An admin changed the group's circles (Circles.swift): the new list, and what happened ("added the circle …").
-    var onCircles: (ChatGroup, [GroupCircle], String) -> Void = { _, _, _ in }
+    var onCircles: (ChatGroup, [GroupCircle], String, [String: Data]) -> Void = { _, _, _, _ in }
     @ObservedObject private var lives = LiveInvites.shared
     /// What the group's meetings left for its folder (RoomFiles.swift): an open folder reads it again.
     @ObservedObject private var roomFiles = RoomFiles.shared
@@ -3300,14 +3310,10 @@ struct ConversationView: View {
     @State private var deleteAsk: Msg?
     @State private var changeTick = 0
     // Circles (Circles.swift): the circle shown, when I last looked at each, and the circle being
-    // added, held (Rename / Remove) or renamed, with the name being typed.
+    // added or changed (its picture, its name, Hide or Remove: an admin pressed and held it).
     @State private var circle = CIRCLE_CHAT
     @State private var circleSeen: [String: Double] = [:]
-    /// The name box is up: for a new circle, or for `circleRename`'s new name.
-    @State private var circleAsk = false
-    @State private var circleHeld: GroupCircle?
-    @State private var circleRename: GroupCircle?
-    @State private var circleDraft = ""
+    @State private var circleSheet: CircleSheetTarget?
     @State private var circleToast = ""
     private let tick = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
@@ -3329,7 +3335,9 @@ struct ConversationView: View {
         if pending != nil { return "Add a caption…" }
         guard isGroup else { return "Message" }
         switch circle {
-        case SEC_ANN: return "Announcement…"
+        case SEC_ANN:
+            let n = circleLabel(SEC_ANN, group)
+            return n == builtinCircleLabel(SEC_ANN) ? "Announcement…" : "Post in \(n)…"
         case SEC_SOON: return "Set for later…"
         case CIRCLE_CHAT, CIRCLE_PINS, CIRCLE_FILES: return "Message"
         default:
@@ -3374,7 +3382,7 @@ struct ConversationView: View {
     /// In place of the message box, where I only read.
     private var readOnlyLine: String {
         if circle == CIRCLE_PINS { return "Pinned messages from the chat. Tap Chat to write." }
-        let n = circle == SEC_ANN || circle == SEC_SOON ? "Announcements" : circleName(circle, group)
+        let n = circleLabel(circle == SEC_SOON ? SEC_ANN : circle, group)
         return "Only admins post in \(n.isEmpty ? "this circle" : n). You can react, or reply privately."
     }
     /// The circle's name over a post, where posts from every circle show together (Chat, Pinned).
@@ -3413,40 +3421,87 @@ struct ConversationView: View {
         Store.markCircleSeen(chat.identityPub, c)
         circleSeen = Store.circleSeen(chat.identityPub)
     }
-    /// An admin's change to the circles: everyone in the group gets the new row.
-    private func changeCircles(_ next: [GroupCircle], _ what: String) {
+    /// An admin's change to the circles: everyone in the group gets the new row. `photos`: circle
+    /// pictures new on this phone, by hash.
+    private func changeCircles(_ next: [GroupCircle], _ what: String, _ photos: [String: Data] = [:]) {
         guard let g = group ?? GroupStore.get(chat.group) else { return }
-        onCircles(g, next, what)
+        onCircles(g, next, what, photos)
         group = GroupStore.get(chat.group) ?? g
         messages.append(Msg(text: "You \(what)", incoming: false, time: nowTime(), state: .opened, sys: true))
     }
-    private func saveCircleName() {
-        let n = String(circleDraft.trimmingCharacters(in: .whitespacesAndNewlines).prefix(GROUP_CIRCLE_NAME_MAX))
-        let editing = circleRename
-        circleRename = nil
-        circleAsk = false
-        guard !n.isEmpty, let g = group ?? GroupStore.get(chat.group) else { return }
-        if g.circles.contains(where: { $0.name.lowercased() == n.lowercased() && $0.id != editing?.id }) {
-            circleToast = "There's already a circle called \(n)"
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { circleToast = "" }
-            return
-        }
-        if let editing {
-            guard editing.name != n else { return }
-            changeCircles(g.circles.map { $0.id == editing.id ? GroupCircle(id: $0.id, name: n) : $0 },
-                          "renamed the circle “\(editing.name)” to “\(n)”")
+    private func circleNameTaken(_ n: String) {
+        circleToast = "There's already a circle called \(n)"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { circleToast = "" }
+    }
+    /// The sheet for a new circle, or for the one an admin held.
+    @ViewBuilder private func circleSheetView(_ target: CircleSheetTarget) -> some View {
+        if target.id == NEW_CIRCLE_SHEET {
+            CircleEditSheet(
+                title: "New circle", initialName: "", defaultName: "", icon: nil, photo: nil,
+                canHide: false, canRemove: false,
+                onSave: { name, bytes, _ in
+                    circleSheet = nil
+                    guard !name.isEmpty, let g = group ?? GroupStore.get(chat.group) else { return }
+                    if g.added.contains(where: { $0.name.lowercased() == name.lowercased() }) { circleNameTaken(name); return }
+                    guard g.added.count < GROUP_MAX_CIRCLES else { return }
+                    let c = GroupCircle(id: newCircleId(), name: name, photo: bytes.map { groupPhotoHash($0) } ?? "")
+                    changeCircles(g.circles + [c], "added the circle “\(name)”", bytes.map { [c.photo: $0] } ?? [:])
+                    circle = c.id
+                },
+                onHide: {}, onRemove: {},
+                onDismiss: { circleSheet = nil })
+        } else if let g = group ?? GroupStore.get(chat.group),
+                  let c = g.circle(target.id) ?? (BUILTIN_CIRCLES.contains(target.id) ? GroupCircle(id: target.id, name: "") : nil) {
+            let id = target.id
+            let builtin = BUILTIN_CIRCLES.contains(id)
+            let label = circleLabel(id, g)
+            // `c` as it is now, in the group's list (a built-in one not changed before goes in now)
+            let withCircle: (GroupCircle) -> [GroupCircle] = { next in
+                g.circle(id) != nil ? g.circles.map { $0.id == id ? next : $0 } : g.circles + [next]
+            }
+            CircleEditSheet(
+                title: "Edit circle", initialName: label, defaultName: builtin ? builtinCircleLabel(id) : "",
+                icon: builtinCircleIcon(id), photo: GroupPhotoCache.shared.circleImage(g.id, c.photo),
+                canHide: builtin && id != CIRCLE_CHAT, canRemove: !builtin,
+                onSave: { typed, bytes, photoRemoved in
+                    circleSheet = nil
+                    // a built-in one given its own name back keeps no name of its own
+                    let name = builtin && (typed.isEmpty || typed == builtinCircleLabel(id)) ? "" : typed
+                    if !builtin && name.isEmpty { return }
+                    if !builtin && g.added.contains(where: { $0.id != id && $0.name.lowercased() == name.lowercased() }) {
+                        circleNameTaken(name); return
+                    }
+                    let photo = bytes.map { groupPhotoHash($0) } ?? (photoRemoved ? "" : c.photo)
+                    if name == c.name && photo == c.photo { return }
+                    let newLabel = name.isEmpty ? builtinCircleLabel(id) : name
+                    let what = newLabel != label ? "renamed the circle “\(label)” to “\(newLabel)”"
+                        : !photo.isEmpty ? "changed the picture of the circle “\(newLabel)”"
+                        : "removed the picture of the circle “\(newLabel)”"
+                    var next = c; next.name = name; next.photo = photo
+                    changeCircles(withCircle(next), what, bytes.map { [photo: $0] } ?? [:])
+                },
+                onHide: {
+                    circleSheet = nil
+                    var next = c; next.hidden = true
+                    changeCircles(withCircle(next), "hid the circle “\(label)”")
+                    if circle == id { circle = CIRCLE_CHAT }
+                },
+                onRemove: {
+                    circleSheet = nil
+                    changeCircles(g.circles.filter { $0.id != id }, "removed the circle “\(label)”")
+                    if circle == id { circle = CIRCLE_CHAT }
+                },
+                onDismiss: { circleSheet = nil })
         } else {
-            guard g.circles.count < GROUP_MAX_CIRCLES else { return }
-            let c = GroupCircle(id: newCircleId(), name: n)
-            changeCircles(g.circles + [c], "added the circle “\(n)”")
-            circle = c.id
+            // the group or the circle is gone meanwhile: nothing to change
+            Color.clear.onAppear { circleSheet = nil }
         }
     }
     /// The row of circles under a group's header.
     @ViewBuilder private var circlesBar: some View {
         if isGroup && !leftGroup, let g = group ?? GroupStore.get(chat.group) {
             CirclesRow(items: circleItems(g, unread: { circleUnread($0) }), selected: showFiles ? CIRCLE_FILES : circle,
-                       canAdd: amAdmin,
+                       canAdd: amAdmin && !g.gone, groupId: g.id,
                        onPick: { id in
                            if id == CIRCLE_FILES {
                                withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
@@ -3462,8 +3517,8 @@ struct ConversationView: View {
                                circle = id
                            }
                        },
-                       onHold: { id in circleHeld = g.circles.first { $0.id == id } },
-                       onAdd: { circleDraft = ""; circleRename = nil; circleAsk = true })
+                       onHold: { id in circleSheet = CircleSheetTarget(id: id) },
+                       onAdd: { circleSheet = CircleSheetTarget(id: NEW_CIRCLE_SHEET) })
             Rectangle().fill(Color.dvHair).frame(height: 1)
         }
     }
@@ -3533,8 +3588,8 @@ struct ConversationView: View {
                 }
                 // The chat's folder: every photo, video and file in it (ChatFiles.swift). It opens in
                 // the keyboard's place under the message box, as the + panel does. A group has it in
-                // its circles row (Files) instead.
-                if real && (!isGroup || leftGroup) {
+                // its circles row (Files) instead, unless its admins hid Files there.
+                if real && (!isGroup || leftGroup || group?.circle(CIRCLE_FILES)?.hidden == true) {
                     headerCircle("folder", "Media and files") {
                         withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
                             if showFiles {
@@ -3598,7 +3653,7 @@ struct ConversationView: View {
                         let opened = openedKeys
                         if inChat { DateChip("Today") }
                         if list.isEmpty && !inChat {
-                            CircleEmpty(circle: circle, name: circleName(circle, group), admin: amAdmin)
+                            CircleEmpty(circle: circle, name: circleLabel(circle, group), admin: amAdmin)
                         }
                         ForEach(list) { m in
                             if m.sys {
@@ -3706,10 +3761,11 @@ struct ConversationView: View {
                     if c != CIRCLE_CHAT && c != CIRCLE_FILES { markCircle(c) }
                     DispatchQueue.main.async { if let last = shownMessages.last { proxy.scrollTo(last.id, anchor: .bottom) } }
                 }
-                // an admin removed the circle I was in: back to Chat
-                .onChange(of: group?.circles) { _, cs in
-                    let fixed: Set<String> = [CIRCLE_CHAT, SEC_ANN, SEC_SOON, CIRCLE_PINS, CIRCLE_FILES]
-                    if !fixed.contains(circle) && !(cs ?? []).contains(where: { $0.id == circle }) { circle = CIRCLE_CHAT }
+                // an admin removed or hid the circle I was in: back to Chat
+                .onChange(of: group?.circles) { _, _ in
+                    guard let g = group else { return }
+                    if !circleItems(g, unread: { _ in 0 }).contains(where: { $0.id == circle }) { circle = CIRCLE_CHAT }
+                    if showFiles && g.circle(CIRCLE_FILES)?.hidden == true { showFiles = false }
                 }
                 // the pinned bar was tapped: go to that message
                 .onChange(of: scrollTo) { _, target in
@@ -3806,36 +3862,8 @@ struct ConversationView: View {
                     .allowsHitTesting(false)
             }
         }
-        // a new circle, or a new name for one (admins; Circles.swift)
-        .alert(circleRename == nil ? "New circle" : "Rename circle",
-               isPresented: $circleAsk) {
-            TextField("Daily, HR, Sales…", text: $circleDraft)
-            Button("Cancel", role: .cancel) { circleRename = nil }
-            Button("Save") { saveCircleName() }
-        } message: {
-            Text("Its posts gather in a circle at the top of the chat. Only admins post there.")
-        }
-        // an added circle held: Rename or Remove
-        .confirmationDialog(circleHeld?.name ?? "",
-                            isPresented: Binding(get: { circleHeld != nil }, set: { if !$0 { circleHeld = nil } }),
-                            titleVisibility: .visible, presenting: circleHeld) { c in
-            Button("Rename") {
-                circleDraft = c.name
-                circleRename = c
-                circleHeld = nil
-                // once this menu has gone: one sheet at a time
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { circleAsk = true }
-            }
-            Button("Remove circle", role: .destructive) {
-                circleHeld = nil
-                if let g = group ?? GroupStore.get(chat.group) {
-                    changeCircles(g.circles.filter { $0.id != c.id }, "removed the circle “\(c.name)”")
-                }
-            }
-            Button("Cancel", role: .cancel) { circleHeld = nil }
-        } message: { _ in
-            Text("Its posts stay in Chat.")
-        }
+        // a new circle, or one an admin held: its picture, its name, Hide or Remove (Circles.swift)
+        .sheet(item: $circleSheet) { t in circleSheetView(t) }
         // Load the picked item's raw bytes and seal them. Videos come back as a movie
         // transferable; images as Data.
         .onReceive(tick) { _ in

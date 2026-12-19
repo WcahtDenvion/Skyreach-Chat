@@ -613,6 +613,8 @@ struct GroupInfoView: View {
     let onPin: ((Bool) -> Void)?
     /// An admin's new picture for the group (Groups.swift groupPhotoFrom), or nil to take it off.
     let onSetPhoto: (Data?) -> Void
+    /// An admin brings back a circle the admins hid (Circles.swift).
+    let onShowCircle: (String) -> Void
     @State private var photoMenu = false
     @State private var picking = false
     @State private var pickedItem: PhotosPickerItem? = nil
@@ -628,11 +630,12 @@ struct GroupInfoView: View {
          onAddMembers: @escaping () -> Void, onRemove: @escaping (GroupMember) -> Void,
          onRename: @escaping (String) -> Void, onLeave: @escaping () -> Void, onDelete: @escaping () -> Void,
          onGoLive: @escaping () -> Void, onSetAdmin: @escaping (GroupMember, Bool) -> Void = { _, _ in },
-         pinned: Bool = false, onPin: ((Bool) -> Void)? = nil, onSetPhoto: @escaping (Data?) -> Void = { _ in }) {
+         pinned: Bool = false, onPin: ((Bool) -> Void)? = nil, onSetPhoto: @escaping (Data?) -> Void = { _ in },
+         onShowCircle: @escaping (String) -> Void = { _ in }) {
         self.group = group; self.me = me; self.nameOf = nameOf; self.onBack = onBack
         self.onAddMembers = onAddMembers; self.onRemove = onRemove; self.onRename = onRename
         self.onLeave = onLeave; self.onDelete = onDelete; self.onGoLive = onGoLive; self.onSetAdmin = onSetAdmin
-        self.pinned = pinned; self.onPin = onPin; self.onSetPhoto = onSetPhoto
+        self.pinned = pinned; self.onPin = onPin; self.onSetPhoto = onSetPhoto; self.onShowCircle = onShowCircle
     }
 
     private var admin: Bool { group.isAdmin(me) && !group.gone }
@@ -698,6 +701,19 @@ struct GroupInfoView: View {
                         infoButton("person.badge.plus", "Add", onAddMembers)
                     }
                     .padding(.vertical, 12)
+                }
+                // circles the admins hid from the row (Circles.swift): an admin brings one back here
+                let hidden = group.circles.filter { $0.hidden }
+                if admin && !hidden.isEmpty {
+                    SectionLabel("HIDDEN CIRCLES")
+                    VStack(spacing: 0) {
+                        ForEach(hidden.indices, id: \.self) { i in
+                            let c = hidden[i]
+                            ActionRow(icon: "eye", label: "Show “\(circleLabel(c.id, group))” again") { onShowCircle(c.id) }
+                            if i < hidden.count - 1 { CardDivider() }
+                        }
+                    }
+                    .card()
                 }
                 SectionLabel("\(group.members.count) \(group.members.count == 1 ? "MEMBER" : "MEMBERS")")
                 VStack(spacing: 0) {
