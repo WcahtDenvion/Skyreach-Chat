@@ -2051,16 +2051,27 @@ class MainActivity : ComponentActivity() {
     }
 
     // While the app is on screen a ringing call shows full screen; when it isn't, a notification rings.
+    // Counted, not last-one-wins: a notification or a launcher tap can start a second copy of this
+    // screen, and the old copy's onStop then arrives AFTER the new one's onStart (seen 2026-12-19:
+    // the app on screen counted as away, and a ringing call would have gone to a notification).
     override fun onStart() {
         super.onStart()
+        onScreenCount++
         Calls.onAppVisible(true)
         Presence.onScreen(true)
     }
 
     override fun onStop() {
-        Calls.onAppVisible(false)
-        Presence.onScreen(false)
+        onScreenCount = (onScreenCount - 1).coerceAtLeast(0)
+        val still = onScreenCount > 0
+        Calls.onAppVisible(still)
+        Presence.onScreen(still)
         super.onStop()
+    }
+
+    private companion object {
+        /** Copies of this screen started and not stopped (main thread only). */
+        var onScreenCount = 0
     }
 
     // Any touch: I'm here, not away (Presence.kt).
