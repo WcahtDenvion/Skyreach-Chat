@@ -105,6 +105,14 @@ struct Msg: Identifiable {
     var edited: Bool = false
     /// Deleted for everyone: "This message was deleted" in its place (Edits.swift).
     var deleted: Bool = false
+    /// In a group, a post to a circle (Circles.swift): SEC_ANN, an added circle's id, or SEC_SOON
+    /// for an Upcoming notice; "" for an ordinary message.
+    var section: String = ""
+    /// The post's key: an Upcoming notice and the post it is for share it.
+    var postKey: String = ""
+    /// An Upcoming notice: when its post opens (unix secs), and the post's circle.
+    var opensAt: Int64 = 0
+    var forSection: String = ""
 }
 
 /// Give up opening a seal after this many *permanent* failures (see `openFailures`).
@@ -285,7 +293,13 @@ enum Store {
         // Self-destruct counted from when it's first seen (TimedMessage.swift); 0 = none.
         burnAfter: Int64 = 0,
         // Sent AS a document. Not derivable from the mime: a photo sent as a file stays a file.
-        asFile: Bool = false
+        asFile: Bool = false,
+        // In a group, a post to a circle (Circles.swift) and its key; an Upcoming notice, or one of
+        // mine set to open later, when it opens (unix secs); a notice, its post's circle.
+        section: String = "",
+        postKey: String = "",
+        opensAt: Int64 = 0,
+        forSection: String = ""
     ) -> Bool {
         guard !peer.isEmpty else { return false }
         var a = thread(peer)
@@ -297,6 +311,10 @@ enum Store {
         if sys { o["sys"] = true }
         if burnAfter != 0 { o["burn_after"] = burnAfter }
         if asFile { o["file"] = true }
+        if !section.isEmpty { o["sec"] = section }
+        if !postKey.isEmpty { o["ak"] = postKey }
+        if opensAt > 0 { o["at"] = NSNumber(value: opensAt) }
+        if !forSection.isEmpty { o["f"] = forSection }
         // "read" is the other person's receipt for one of mine (grey R, then blue).
         if !incoming { o["read"] = false }
         a.append(o)
@@ -323,6 +341,23 @@ enum Store {
                 ((o["ts"] as? NSNumber)?.doubleValue ?? 0) >= since
         }.count
         return (last, unread)
+    }
+
+    /// When I last looked in each circle of group chat `key` (Circles.swift): circle id -> unix secs.
+    static func circleSeen(_ key: String) -> [String: Double] {
+        guard let s = d.string(forKey: "circle_seen_\(key)"),
+              let o = (try? JSONSerialization.jsonObject(with: Data(s.utf8))) as? [String: Any] else { return [:] }
+        return o.compactMapValues { ($0 as? NSNumber)?.doubleValue }
+    }
+
+    /// I looked in `circle` of group chat `key` just now.
+    static func markCircleSeen(_ key: String, _ circle: String) {
+        guard !key.isEmpty, !circle.isEmpty else { return }
+        var o: [String: Any] = circleSeen(key)
+        o[circle] = Date().timeIntervalSince1970
+        if let data = try? JSONSerialization.data(withJSONObject: o), let s = String(data: data, encoding: .utf8) {
+            d.set(s, forKey: "circle_seen_\(key)")
+        }
     }
 
     /// I opened the chat: everything in it is seen.
@@ -512,6 +547,24 @@ struct Routed {
     var group: ChatGroup? = nil
     /// Self-destruct counted from when it's first seen, from the message's BurnMark; 0 = none.
     var burnAfter: Int64 = 0
+    /// A group post to a circle (Circles.swift), its key; an Upcoming notice, when and for which circle.
+    var section: String = ""
+    var postKey: String = ""
+    var opensAt: Int64 = 0
+    var forSection: String = ""
+}
+
+/// A group message's notification title: the group, and the circle a post is for (Circles.swift).
+func groupNotifyTitle(_ rt: Routed) -> String {
+    guard let g = rt.group else { return "" }
+    switch rt.section {
+    case "": return g.name
+    case SEC_ANN: return g.name + " · 📢 Announcement"
+    case SEC_SOON: return g.name + " · Coming up"
+    default:
+        let n = circleName(rt.section, g)
+        return n.isEmpty ? g.name : g.name + " · " + n
+    }
 }
 
 /// The name I know someone by: my contact name, else `fallback`.
@@ -556,7 +609,8 @@ func routeIncoming(me: String, sender: String, cardName: String, text: String) -
     }
     // A message's burn time sits in front of its body, inside the envelope; a group change has none.
     let (burn, line) = up.system ? (Int64(0), up.line) : BurnMark.split(up.line)
-    return Routed(key: up.group.key, text: line, from: sender, fromName: name, sys: up.system, group: up.group, burnAfter: burn)
+    return Routed(key: up.group.key, text: line, from: sender, fromName: name, sys: up.system, group: up.group, burnAfter: burn,
+                  section: up.section, postKey: up.key, opensAt: up.opensAt, forSection: up.forSection)
 }
 
 /// The line under a chat's name: its newest message.
@@ -579,12 +633,14 @@ func previewOf(_ o: [String: Any], group: Bool) -> String {
     else if mime.hasPrefix("video") { body = "🎥 " + (text.isEmpty ? "Video" : text) }
     else { body = "📷 " + (text.isEmpty ? "Photo" : text) }
     body = body.components(separatedBy: "\n").first ?? body
-    if (o["incoming"] as? Bool) != true { return "You: " + body }
+    // an announcement (Circles.swift); an Upcoming notice says what it is itself
+    let mark = (o["sec"] as? String) == SEC_ANN ? "📢 " : ""
+    if (o["incoming"] as? Bool) != true { return mark + "You: " + body }
     if group {
         let who = o["from_name"] as? String ?? ""
-        return (who.isEmpty ? "Someone" : who) + ": " + body
+        return mark + (who.isEmpty ? "Someone" : who) + ": " + body
     }
-    return body
+    return mark + body
 }
 
 /// The Chats tab: every conversation that has messages, and every group, newest first.
@@ -1550,6 +1606,17 @@ struct ContentView: View {
         groupShout(next, "upd", bytes != nil ? "changed the group picture" : "removed the group picture")
         listTick += 1
     }
+    /// An admin's new circles for `g` (Circles.swift): everyone in it gets the new row. `what`: "added the circle “Daily”".
+    private func setCircles(_ g: ChatGroup, _ circles: [GroupCircle], _ what: String) {
+        var next = GroupStore.get(g.id) ?? g
+        guard next.isAdmin(myIdentityPub), !next.gone else { return }
+        next.circles = Array(circles.prefix(GROUP_MAX_CIRCLES))
+        next.version = nextGroupVersion(next.version)
+        GroupStore.save(next)
+        groupNote(next, "You \(what)")
+        groupShout(next, "upd", what)
+        listTick += 1
+    }
     private func createGroup(_ name: String, _ picked: [Contact], photo: Data? = nil) {
         let me = GroupMember(name: (identity["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Me",
                              identityPub: myIdentityPub, devicePub: identity["device_pub"] as? String ?? "")
@@ -1801,7 +1868,8 @@ struct ContentView: View {
                         // the chat is closed is persisted with destroyAt = 0 and never burns.
                         Store.addThreadMsg(rt.key, sealId, rt.text, true,
                                            destroyAt: (bmap?["destroy_at"] as? NSNumber)?.int64Value ?? 0,
-                                           from: rt.from, fromName: rt.fromName, sys: rt.sys, burnAfter: rt.burnAfter)
+                                           from: rt.from, fromName: rt.fromName, sys: rt.sys, burnAfter: rt.burnAfter,
+                                           section: rt.section, postKey: rt.postKey, opensAt: rt.opensAt, forSection: rt.forSection)
                         // As stored: a delete that was waiting for it (Edits.swift) means no notification,
                         // an edit that was waiting means its new words.
                         let stored = Store.threadMsg(rt.key, sealId)
@@ -1810,8 +1878,8 @@ struct ContentView: View {
                             // A self-destructing message isn't put on the lock screen: it's for the chat.
                             let shown = rt.burnAfter == 0 ? words
                                 : rt.burnAfter == BURN_VIEW_ONCE ? "👁 View-once message" : "💥 Disappearing message"
-                            if let g = rt.group {
-                                notifyMessage(g.name, rt.sys ? shown : "\(rt.fromName): \(shown)", sealId: sealId)
+                            if rt.group != nil {
+                                notifyMessage(groupNotifyTitle(rt), rt.sys ? shown : "\(rt.fromName): \(shown)", sealId: sealId)
                             } else {
                                 // titled with the name I saved them under (as WhatsApp does), else the name they gave themselves
                                 notifyMessage(knownName(sender, senderName), shown, sealId: sealId)
@@ -1933,7 +2001,8 @@ struct ContentView: View {
                         onGroupInfo: { groupInfo = c.group },
                         onContactInfo: { editContact(identityPub: c.identityPub, name: c.name) },
                         onOpenChat: { openChat = $0 },
-                        onCall: { video in startCall(c.identityPub, video: video) }
+                        onCall: { video in startCall(c.identityPub, video: video) },
+                        onCircles: { g, next, what in setCircles(g, next, what) }
                     )
                     .id(c.identityPub)
                 } else if showNew {
@@ -3148,6 +3217,8 @@ struct ConversationView: View {
     var onOpenChat: (Chat) -> Void = { _ in }
     /// Ring this contact: a video call (true) or a voice call (Calls.swift).
     var onCall: (Bool) -> Void = { _ in }
+    /// An admin changed the group's circles (Circles.swift): the new list, and what happened ("added the circle …").
+    var onCircles: (ChatGroup, [GroupCircle], String) -> Void = { _, _, _ in }
     @ObservedObject private var lives = LiveInvites.shared
     /// What the group's meetings left for its folder (RoomFiles.swift): an open folder reads it again.
     @ObservedObject private var roomFiles = RoomFiles.shared
@@ -3228,9 +3299,174 @@ struct ConversationView: View {
     @State private var editing: Msg?
     @State private var deleteAsk: Msg?
     @State private var changeTick = 0
+    // Circles (Circles.swift): the circle shown, when I last looked at each, and the circle being
+    // added, held (Rename / Remove) or renamed, with the name being typed.
+    @State private var circle = CIRCLE_CHAT
+    @State private var circleSeen: [String: Double] = [:]
+    /// The name box is up: for a new circle, or for `circleRename`'s new name.
+    @State private var circleAsk = false
+    @State private var circleHeld: GroupCircle?
+    @State private var circleRename: GroupCircle?
+    @State private var circleDraft = ""
+    @State private var circleToast = ""
     private let tick = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     private var isGroup: Bool { !chat.group.isEmpty }
+    /// I run this group: I post in its circles and add them.
+    private var amAdmin: Bool { isGroup && (group ?? GroupStore.get(chat.group))?.isAdmin(myIdentityPub) == true }
+    /// Where the message box writes: Chat for everyone; Announcements, Upcoming and the added
+    /// circles for admins; never Pinned.
+    private var canPostHere: Bool {
+        !isGroup || circle == CIRCLE_CHAT || (amAdmin && circle != CIRCLE_PINS && circle != CIRCLE_FILES)
+    }
+    /// The section a post from here carries: Upcoming is an announcement that opens later.
+    private var postSection: String {
+        guard isGroup, amAdmin, circle != CIRCLE_CHAT, circle != CIRCLE_PINS, circle != CIRCLE_FILES else { return "" }
+        return circle == SEC_SOON ? SEC_ANN : circle
+    }
+    /// The message box's grey words for this circle.
+    private var composerHint: String {
+        if pending != nil { return "Add a caption…" }
+        guard isGroup else { return "Message" }
+        switch circle {
+        case SEC_ANN: return "Announcement…"
+        case SEC_SOON: return "Set for later…"
+        case CIRCLE_CHAT, CIRCLE_PINS, CIRCLE_FILES: return "Message"
+        default:
+            let n = circleName(circle, group)
+            return n.isEmpty ? "Message" : "Post in \(n)…"
+        }
+    }
+    /// Keys of posts that have come (or that I sent), so their Upcoming notice is done.
+    private var openedKeys: Set<String> {
+        Set(messages.filter { !$0.postKey.isEmpty && $0.section != SEC_SOON }.map { $0.postKey })
+    }
+    /// A notice whose post hasn't opened yet.
+    private func unopenedNotice(_ m: Msg, _ opened: Set<String>) -> Bool {
+        m.section == SEC_SOON && !m.deleted && !opened.contains(m.postKey)
+    }
+    /// The circle's new posts since I last looked (Upcoming: what is still to open).
+    private func circleUnread(_ id: String) -> Int {
+        let opened = openedKeys
+        if id == SEC_SOON {
+            return messages.filter { $0.incoming && unopenedNotice($0, opened) && $0.opensAt > nowSecs }.count
+        }
+        let seenAt = circleSeen[id] ?? 0
+        return messages.filter {
+            $0.incoming && !$0.sys && !$0.deleted && $0.section == id && $0.at > seenAt
+        }.count
+    }
+    /// What the list shows in this circle.
+    private var shownMessages: [Msg] {
+        let opened = openedKeys
+        switch circle {
+        case CIRCLE_CHAT, CIRCLE_FILES: return messages
+        case CIRCLE_PINS: return messages.filter { !$0.sealId.isEmpty && pinnedIds.contains($0.sealId) }
+        case SEC_SOON:
+            return messages.filter {
+                (unopenedNotice($0, opened) && $0.opensAt + SOON_GRACE_SECS > nowSecs)
+                    || (!$0.incoming && !$0.section.isEmpty && $0.section != SEC_SOON && $0.revealAt > nowSecs)
+            }.sorted { ($0.section == SEC_SOON ? $0.opensAt : $0.revealAt) < ($1.section == SEC_SOON ? $1.opensAt : $1.revealAt) }
+        default:
+            return messages.filter { $0.section == circle && ($0.incoming || $0.revealAt <= nowSecs) }
+        }
+    }
+    /// In place of the message box, where I only read.
+    private var readOnlyLine: String {
+        if circle == CIRCLE_PINS { return "Pinned messages from the chat. Tap Chat to write." }
+        let n = circle == SEC_ANN || circle == SEC_SOON ? "Announcements" : circleName(circle, group)
+        return "Only admins post in \(n.isEmpty ? "this circle" : n). You can react, or reply privately."
+    }
+    /// The circle's name over a post, where posts from every circle show together (Chat, Pinned).
+    private func bubbleTag(_ m: Msg) -> String {
+        circle == CIRCLE_CHAT || circle == CIRCLE_PINS || circle == CIRCLE_FILES ? circleName(m.section, group) : ""
+    }
+    /// Upcoming with no time chosen: open the clock first.
+    private func needsOpenTime(_ rv: Int64) -> Bool {
+        guard isGroup, circle == SEC_SOON, rv <= Int64(Date().timeIntervalSince1970) else { return false }
+        timed = TimedState()
+        timerOpen = true
+        typing = false
+        circleToast = "Choose when it opens"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { if circleToast == "Choose when it opens" { circleToast = "" } }
+        return true
+    }
+    /// A post set for later in a circle: everyone gets a notice now, with when it opens.
+    private func sendSoonNotice(_ g: ChatGroup, _ section: String, _ key: String, _ at: Int64) async {
+        guard !section.isEmpty, at > Int64(Date().timeIntervalSince1970) else { return }
+        let me = myIdentityPub
+        let keys = Dictionary(groupRecipients(g, me).map { ($0.identityPub, keyFor($0)) }, uniquingKeysWith: { a, _ in a })
+        let body = soonNoticeText(section, g, at: at, now: Int64(Date().timeIntervalSince1970))
+        let ids = await groupSendText(g, me: me, seed: myIdentitySeed, card: myCard, event: "msg", body: body,
+                                      keyFor: { keys[$0.identityPub] ?? $0.devicePub },
+                                      section: SEC_SOON, key: key, at: at, forSection: section)
+        if let sid = ids.first {
+            Store.addThreadMsg(chat.identityPub, sid, body, false, section: SEC_SOON, postKey: key, opensAt: at, forSection: section)
+            await MainActor.run {
+                messages.append(Msg(text: body, incoming: false, time: nowTime(), state: .opened, sealId: sid,
+                                    section: SEC_SOON, postKey: key, opensAt: at, forSection: section))
+            }
+        }
+    }
+    /// I looked in `c` just now: its count clears.
+    private func markCircle(_ c: String) {
+        Store.markCircleSeen(chat.identityPub, c)
+        circleSeen = Store.circleSeen(chat.identityPub)
+    }
+    /// An admin's change to the circles: everyone in the group gets the new row.
+    private func changeCircles(_ next: [GroupCircle], _ what: String) {
+        guard let g = group ?? GroupStore.get(chat.group) else { return }
+        onCircles(g, next, what)
+        group = GroupStore.get(chat.group) ?? g
+        messages.append(Msg(text: "You \(what)", incoming: false, time: nowTime(), state: .opened, sys: true))
+    }
+    private func saveCircleName() {
+        let n = String(circleDraft.trimmingCharacters(in: .whitespacesAndNewlines).prefix(GROUP_CIRCLE_NAME_MAX))
+        let editing = circleRename
+        circleRename = nil
+        circleAsk = false
+        guard !n.isEmpty, let g = group ?? GroupStore.get(chat.group) else { return }
+        if g.circles.contains(where: { $0.name.lowercased() == n.lowercased() && $0.id != editing?.id }) {
+            circleToast = "There's already a circle called \(n)"
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { circleToast = "" }
+            return
+        }
+        if let editing {
+            guard editing.name != n else { return }
+            changeCircles(g.circles.map { $0.id == editing.id ? GroupCircle(id: $0.id, name: n) : $0 },
+                          "renamed the circle “\(editing.name)” to “\(n)”")
+        } else {
+            guard g.circles.count < GROUP_MAX_CIRCLES else { return }
+            let c = GroupCircle(id: newCircleId(), name: n)
+            changeCircles(g.circles + [c], "added the circle “\(n)”")
+            circle = c.id
+        }
+    }
+    /// The row of circles under a group's header.
+    @ViewBuilder private var circlesBar: some View {
+        if isGroup && !leftGroup, let g = group ?? GroupStore.get(chat.group) {
+            CirclesRow(items: circleItems(g, unread: { circleUnread($0) }), selected: showFiles ? CIRCLE_FILES : circle,
+                       canAdd: amAdmin,
+                       onPick: { id in
+                           if id == CIRCLE_FILES {
+                               withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
+                                   if showFiles { showFiles = false }
+                                   else {
+                                       // the folder sits where the message box is: from a circle I only read, back to Chat under it
+                                       if !canPostHere { circle = CIRCLE_CHAT }
+                                       typing = false; showAttach = false; timerOpen = false; showFiles = true
+                                   }
+                               }
+                           } else {
+                               showFiles = false
+                               circle = id
+                           }
+                       },
+                       onHold: { id in circleHeld = g.circles.first { $0.id == id } },
+                       onAdd: { circleDraft = ""; circleRename = nil; circleAsk = true })
+            Rectangle().fill(Color.dvHair).frame(height: 1)
+        }
+    }
     // A "real" conversation is linked to a contact's device key or is a group (vs. the demo threads).
     private var real: Bool { !chat.devicePub.isEmpty || isGroup }
     /// A group I have left or was removed from: no message box, no going live to it.
@@ -3296,8 +3532,9 @@ struct ConversationView: View {
                     .disabled(!(real && chat.isContact))
                 }
                 // The chat's folder: every photo, video and file in it (ChatFiles.swift). It opens in
-                // the keyboard's place under the message box, as the + panel does.
-                if real {
+                // the keyboard's place under the message box, as the + panel does. A group has it in
+                // its circles row (Files) instead.
+                if real && (!isGroup || leftGroup) {
                     headerCircle("folder", "Media and files") {
                         withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
                             if showFiles {
@@ -3334,11 +3571,13 @@ struct ConversationView: View {
             .frame(maxWidth: .infinity)
             .background(Color.white.ignoresSafeArea(edges: .top))
             Rectangle().fill(Color.dvHair).frame(height: 1)
+            // a group's circles: Chat, Announcements, Upcoming, Pinned, Files and the admins' own (Circles.swift)
+            circlesBar
             // they're live right now, and I'm invited
             if let inv = lives.liveFrom(chat.identityPub) { LiveBanner(inv: inv) { onWatchLive(inv) } }
             // Pinned messages (Pins.swift): tap to go to one; with several, each tap goes on to the next.
             let pinnedMsgs = pinnedIds.compactMap { id in messages.first { $0.sealId == id } }
-            if !pinnedMsgs.isEmpty {
+            if !pinnedMsgs.isEmpty && circle == CIRCLE_CHAT {
                 let at = pinShown % pinnedMsgs.count
                 PinnedBar(msgs: pinnedMsgs, at: at, group: isGroup,
                           onTap: {
@@ -3354,15 +3593,37 @@ struct ConversationView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: 0) {
-                        DateChip("Today")
-                        ForEach(messages) { m in
+                        let inChat = circle == CIRCLE_CHAT || circle == CIRCLE_FILES
+                        let list = shownMessages
+                        let opened = openedKeys
+                        if inChat { DateChip("Today") }
+                        if list.isEmpty && !inChat {
+                            CircleEmpty(circle: circle, name: circleName(circle, group), admin: amAdmin)
+                        }
+                        ForEach(list) { m in
                             if m.sys {
                                 // "Maya added Tef": a note about the group, not a message
                                 DateChip(m.text).id(m.id)
+                            } else if m.section == SEC_SOON {
+                                // an Upcoming notice: a card counting down until its post opens; once
+                                // the post is here, nothing (Chat keeps its place for pins and replies)
+                                if unopenedNotice(m, opened) && m.opensAt + SOON_GRACE_SECS > nowSecs {
+                                    UpcomingCard(from: m.incoming ? (m.from.isEmpty ? "Admin" : m.from) : "You",
+                                                 circle: circleName(m.forSection, group), opensAt: m.opensAt, now: nowSecs)
+                                        .id(m.id)
+                                } else {
+                                    Color.clear.frame(height: 0).id(m.id)
+                                }
+                            } else if circle == SEC_SOON {
+                                // my own post set for later: its words (I wrote them) and when it opens
+                                UpcomingCard(from: "You", circle: circleName(m.section, group), opensAt: m.revealAt,
+                                             now: nowSecs, preview: m.kind == .text ? m.text : "📎 " + m.text)
+                                    .id(m.id)
                             } else {
                             VStack(spacing: 0) {
                             Bubble(m, now: nowSecs, pinned: !m.sealId.isEmpty && pinnedIds.contains(m.sealId),
-                                   quote: QuoteHooks(me: myIdentityPub, nameOf: { localName($0) }, onTap: quoteTap(m))) { burnt(m) } // burn finished: gone for good
+                                   quote: QuoteHooks(me: myIdentityPub, nameOf: { localName($0) }, onTap: quoteTap(m)),
+                                   tag: bubbleTag(m), announcement: m.section == SEC_ANN) { burnt(m) } // burn finished: gone for good
                             // press and hold (Respond.swift, as WhatsApp): reactions, then Reply, Reply
                             // privately, Message <name>, Copy, Forward and Pin / Unpin (Pins.swift)
                             .contextMenu {
@@ -3374,7 +3635,8 @@ struct ConversationView: View {
                                         Button { moreFor = m } label: { Label("More reactions", systemImage: "plus") }
                                     }
                                     .controlGroupStyle(.palette)
-                                    Button { replyTo = headFor(m); if replyTo != nil { focusSoon() } } label: {
+                                    // from a circle I can't write in, the reply goes in Chat (Circles.swift)
+                                    Button { if !canPostHere { circle = CIRCLE_CHAT }; replyTo = headFor(m); if replyTo != nil { focusSoon() } } label: {
                                         Label("Reply", systemImage: "arrowshape.turn.up.left")
                                     }
                                     if hasMember(m) {
@@ -3434,9 +3696,20 @@ struct ConversationView: View {
                     .padding(.horizontal, 12).padding(.vertical, 8)
                 }
                 .onChange(of: messages.count) { _ in
-                    if let last = messages.last { withAnimation { proxy.scrollTo(last.id, anchor: .bottom) } }
+                    if let last = shownMessages.last { withAnimation { proxy.scrollTo(last.id, anchor: .bottom) } }
+                    if circle != CIRCLE_CHAT && circle != CIRCLE_FILES { markCircle(circle) } // looking at it: seen
                     refreshPinned()
                     refreshReactions()
+                }
+                // another circle (Circles.swift): seen now, and shown from its newest
+                .onChange(of: circle) { _, c in
+                    if c != CIRCLE_CHAT && c != CIRCLE_FILES { markCircle(c) }
+                    DispatchQueue.main.async { if let last = shownMessages.last { proxy.scrollTo(last.id, anchor: .bottom) } }
+                }
+                // an admin removed the circle I was in: back to Chat
+                .onChange(of: group?.circles) { _, cs in
+                    let fixed: Set<String> = [CIRCLE_CHAT, SEC_ANN, SEC_SOON, CIRCLE_PINS, CIRCLE_FILES]
+                    if !fixed.contains(circle) && !(cs ?? []).contains(where: { $0.id == circle }) { circle = CIRCLE_CHAT }
                 }
                 // the pinned bar was tapped: go to that message
                 .onChange(of: scrollTo) { _, target in
@@ -3513,12 +3786,56 @@ struct ConversationView: View {
                     .font(.system(size: 13)).foregroundColor(.dvSub).multilineTextAlignment(.center)
                     .padding(.horizontal, 28).padding(.vertical, 18)
                     .frame(maxWidth: .infinity).background(Color.white)
+            } else if !canPostHere {
+                // a circle only admins post in, or Pinned (Circles.swift)
+                CircleReadOnlyBar(text: readOnlyLine)
             } else {
                 composer
             }
         }
         .background(Color.dvConv)
         .navigationBarHidden(true)
+        // a short note over the message box (Circles.swift)
+        .overlay(alignment: .bottom) {
+            if !circleToast.isEmpty {
+                Text(circleToast).font(.system(size: 14)).foregroundColor(.white)
+                    .padding(.horizontal, 16).padding(.vertical, 10)
+                    .background(Capsule().fill(Color.black.opacity(0.78)))
+                    .padding(.bottom, 96)
+                    .transition(.opacity)
+                    .allowsHitTesting(false)
+            }
+        }
+        // a new circle, or a new name for one (admins; Circles.swift)
+        .alert(circleRename == nil ? "New circle" : "Rename circle",
+               isPresented: $circleAsk) {
+            TextField("Daily, HR, Sales…", text: $circleDraft)
+            Button("Cancel", role: .cancel) { circleRename = nil }
+            Button("Save") { saveCircleName() }
+        } message: {
+            Text("Its posts gather in a circle at the top of the chat. Only admins post there.")
+        }
+        // an added circle held: Rename or Remove
+        .confirmationDialog(circleHeld?.name ?? "",
+                            isPresented: Binding(get: { circleHeld != nil }, set: { if !$0 { circleHeld = nil } }),
+                            titleVisibility: .visible, presenting: circleHeld) { c in
+            Button("Rename") {
+                circleDraft = c.name
+                circleRename = c
+                circleHeld = nil
+                // once this menu has gone: one sheet at a time
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { circleAsk = true }
+            }
+            Button("Remove circle", role: .destructive) {
+                circleHeld = nil
+                if let g = group ?? GroupStore.get(chat.group) {
+                    changeCircles(g.circles.filter { $0.id != c.id }, "removed the circle “\(c.name)”")
+                }
+            }
+            Button("Cancel", role: .cancel) { circleHeld = nil }
+        } message: { _ in
+            Text("Its posts stay in Chat.")
+        }
         // Load the picked item's raw bytes and seal them. Videos come back as a movie
         // transferable; images as Data.
         .onReceive(tick) { _ in
@@ -3582,7 +3899,10 @@ struct ConversationView: View {
                     myTag = d["mailbox_tag"] as? String ?? ""
                 }
             }
-            if isGroup { group = GroupStore.get(chat.group) }
+            if isGroup {
+                group = GroupStore.get(chat.group)
+                circleSeen = Store.circleSeen(chat.identityPub)
+            }
             if real {
                 Store.markThreadSeen(chat.identityPub)
                 if messages.isEmpty {
@@ -3598,6 +3918,11 @@ struct ConversationView: View {
                         // a reply's head comes off its text and shows as a quote (Respond.swift)
                         let (head, body): (ReplyHead?, String) = media.isEmpty && !isSys
                             ? ReplyMark.split(o["text"] as? String ?? "") : (nil, o["text"] as? String ?? "")
+                        let incomingMsg = (o["incoming"] as? Bool) ?? false
+                        let sec = o["sec"] as? String ?? ""
+                        let atSecs = (o["at"] as? NSNumber)?.int64Value ?? 0
+                        // my own post set for later (Circles.swift): still sealed until its time
+                        let nowLoad = Int64(Date().timeIntervalSince1970)
                         messages.append(Msg(
                             text: body,
                             incoming: (o["incoming"] as? Bool) ?? false, time: "",
@@ -3606,6 +3931,7 @@ struct ConversationView: View {
                             state: .opened,
                             // older entries have no "read": shown as read, as before
                             read: (o["read"] as? Bool) ?? true,
+                            revealAt: !incomingMsg && sec != SEC_SOON && atSecs > nowLoad ? atSecs : 0,
                             destroyAt: (o["destroy_at"] as? NSNumber)?.int64Value ?? 0,
                             mediaPath: media, mediaMime: o["mime"] as? String ?? "",
                             sealId: o["id"] as? String ?? "",
@@ -3617,7 +3943,12 @@ struct ConversationView: View {
                             // edited or deleted for everyone (Edits.swift)
                             at: (o["ts"] as? NSNumber)?.doubleValue ?? 0,
                             edited: o["edited_at"] != nil,
-                            deleted: (o["deleted"] as? Bool) == true
+                            deleted: (o["deleted"] as? Bool) == true,
+                            // a post to a circle, or an Upcoming notice (Circles.swift)
+                            section: sec,
+                            postKey: o["ak"] as? String ?? "",
+                            opensAt: sec == SEC_SOON ? atSecs : 0,
+                            forSection: o["f"] as? String ?? ""
                         ))
                     }
                     _ = markDeletedQuotes(stored)
@@ -3847,7 +4178,7 @@ struct ConversationView: View {
                 }
                 HStack(spacing: 8) {
                     Image(systemName: "face.smiling").foregroundColor(.dvSub).font(.system(size: 20))
-                    TextField(pending == nil ? "Message" : "Add a caption…", text: $draft, axis: .vertical)
+                    TextField(composerHint, text: $draft, axis: .vertical)
                         .lineLimit(1...4).font(.system(size: 15)).foregroundColor(.dvInk)
                         .focused($typing)
                 }
@@ -4038,7 +4369,8 @@ struct ConversationView: View {
                     // persist once …
                     if Store.addInbox(myTag, sealId, keptText(label, rt.burnAfter, dz), rt.key) {
                         Store.addThreadMsg(rt.key, sealId, label, true, media: got.0, mime: got.1, destroyAt: dz,
-                                           from: rt.from, fromName: rt.fromName, burnAfter: rt.burnAfter, asFile: asFile)
+                                           from: rt.from, fromName: rt.fromName, burnAfter: rt.burnAfter, asFile: asFile,
+                                           section: rt.section, postKey: rt.postKey)
                     }
                     acknowledge(sealId, from: sender, group: rt.group)
                     // … and append independently of that dedup, or a photo the chat-list poll
@@ -4049,7 +4381,9 @@ struct ConversationView: View {
                                         kind: asFile ? .file : .image, state: .opened, destroyAt: dz,
                                         mediaPath: got.0, mediaMime: got.1, sealId: sealId,
                                         justRevealed: cameOutOfLock,
-                                        from: rt.group != nil ? rt.fromName : "", burnAfter: rt.burnAfter)
+                                        from: rt.group != nil ? rt.fromName : "", burnAfter: rt.burnAfter,
+                                        fromId: rt.group != nil ? rt.from : "",
+                                        section: rt.section, postKey: rt.postKey)
                         // as stored: a delete that was waiting for it (Edits.swift) leaves a gap
                         messages.append(fresh.asStored(Store.threadMsg(rt.key, sealId)) ?? fresh)
                         Store.markThreadSeen(chat.identityPub)
@@ -4117,7 +4451,8 @@ struct ConversationView: View {
                 // Persist once (addInbox is a one-shot dedup) …
                 if Store.addInbox(myTag, sealId, keptText(plain, rt.burnAfter, dz), rt.key) {
                     Store.addThreadMsg(rt.key, sealId, plain, true, destroyAt: dz, from: rt.from, fromName: rt.fromName,
-                                       sys: rt.sys, burnAfter: rt.burnAfter)
+                                       sys: rt.sys, burnAfter: rt.burnAfter,
+                                       section: rt.section, postKey: rt.postKey, opensAt: rt.opensAt, forSection: rt.forSection)
                 }
                 acknowledge(sealId, from: sender, group: rt.group)
                 // … but decide the on-screen append SEPARATELY. The chat-list poll and this one
@@ -4135,7 +4470,8 @@ struct ConversationView: View {
                                     destroyAt: dz, sealId: sealId,
                                     from: rt.group != nil && !rt.sys ? rt.fromName : "", sys: rt.sys,
                                     burnAfter: rt.burnAfter, quote: head,
-                                    fromId: rt.group != nil ? rt.from : "")
+                                    fromId: rt.group != nil ? rt.from : "",
+                                    section: rt.section, postKey: rt.postKey, opensAt: rt.opensAt, forSection: rt.forSection)
                     // as stored: an edit or a delete that was waiting for it (Edits.swift) shows at once
                     messages.append(fresh.asStored(Store.threadMsg(rt.key, sealId)) ?? fresh)
                     Store.markThreadSeen(chat.identityPub)
@@ -4348,8 +4684,12 @@ struct ConversationView: View {
         guard let first = to.first else { mediaError = "No one else is in this group yet"; return }
         let fast = fastMode
         let rv = timed.revealAt(Int64(Date().timeIntervalSince1970)), burn = timed.burn
+        if needsOpenTime(rv) { return } // Upcoming: when it opens comes first (Circles.swift)
+        // a post to a circle (Circles.swift), and its key for an Upcoming notice
+        let sec = postSection, key = sec.isEmpty ? "" : newPostKey()
         messages.append(Msg(text: label, incoming: false, time: nowTime(), kind: asFile ? .file : .image,
-                            state: .sealing, mode: fast ? "FAST" : "STRICT", revealAt: rv, burnAfter: burn))
+                            state: .sealing, mode: fast ? "FAST" : "STRICT", revealAt: rv, burnAfter: burn,
+                            section: sec, postKey: key))
         let mid = messages[messages.count - 1].id // its own id: a message above may go meanwhile (Edits.swift)
         timed = timed.cleared(); timerOpen = false
         let full = fullSize
@@ -4375,7 +4715,8 @@ struct ConversationView: View {
                                             kind: kind, caption: sealCaption,
                                             makePreview: { asFile ? nil : buildPreview($0, isVideo: isVideo) },
                                             fast: fast, revealAt: rv, destroyAt: 0, slot: slot,
-                                            keyFor: { keys[$0.identityPub] ?? $0.devicePub })
+                                            keyFor: { keys[$0.identityPub] ?? $0.devicePub },
+                                            section: sec, key: key)
                 // Shrinking failed: send the untouched original instead (it is still on disk).
                 guard sent.0 == nil, isVideo, await pre.failure == "shrink", FileManager.default.fileExists(atPath: src.path) else { break }
                 pre = PreSend(peerDevicePub: firstKey, myIdentitySeed: seed)
@@ -4407,9 +4748,11 @@ struct ConversationView: View {
                 messages[idx].mediaPath = mine
                 messages[idx].mediaMime = m
                 messages[idx].sealId = sid
-                Store.addThreadMsg(chat.identityPub, sid, label, false, media: mine, mime: m, burnAfter: burn, asFile: asFile)
+                Store.addThreadMsg(chat.identityPub, sid, label, false, media: mine, mime: m, burnAfter: burn, asFile: asFile,
+                                   section: sec, postKey: key, opensAt: rv)
                 if ids.count < to.count { mediaError = "\(label) went to \(ids.count) of \(to.count) people" }
             }
+            if !ids.isEmpty { await sendSoonNotice(g, sec, key, rv) }
         }
     }
 
@@ -4611,7 +4954,14 @@ struct ConversationView: View {
     private func goToQuoted(_ ref: PinRef) {
         guard let id = resolvePin(ref, pinTargets(Store.thread(chat.identityPub), key: chat.identityPub, me: myIdentityPub)),
               let target = messages.first(where: { $0.sealId == id }) else { return }
-        scrollTo = target.id
+        // not in the circle shown (Circles.swift): it is in Chat
+        if !shownMessages.contains(where: { $0.id == target.id }) {
+            circle = CIRCLE_CHAT
+            showFiles = false
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { scrollTo = target.id }
+        } else {
+            scrollTo = target.id
+        }
         flash = id
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { if flash == id { flash = "" } }
     }
@@ -4857,8 +5207,10 @@ struct ConversationView: View {
         guard !to.isEmpty else { mediaError = "No one else is in this group yet"; return }
         let fast = fastMode
         let rv = timed.revealAt(Int64(Date().timeIntervalSince1970)), burn = timed.burn
+        // a post to a circle (Circles.swift), and its key for an Upcoming notice
+        let sec = postSection, key = sec.isEmpty ? "" : newPostKey()
         messages.append(Msg(text: text, incoming: false, time: nowTime(), state: .sealing, mode: fast ? "FAST" : "STRICT",
-                            revealAt: rv, burnAfter: burn, quote: head))
+                            revealAt: rv, burnAfter: burn, quote: head, section: sec, postKey: key))
         let mid = messages[messages.count - 1].id // its own id: a message above may go meanwhile (Edits.swift)
         draft = ""; timed = timed.cleared(); timerOpen = false
         let seed = myIdentitySeed, card = myCard, me = myIdentityPub
@@ -4867,8 +5219,11 @@ struct ConversationView: View {
             let slot: Int64 = rv > 0 ? await finalizedSlot() : 0 // only needed for a reveal floor
             let ids = await groupSendText(g, me: me, seed: seed, card: card, event: "msg", body: BurnMark.wrap(burn, raw),
                                           fast: fast, revealAt: rv, destroyAt: 0, slot: slot,
-                                          keyFor: { keys[$0.identityPub] ?? $0.devicePub })
-            if let sid = ids.first { Store.addThreadMsg(chat.identityPub, sid, raw, false, burnAfter: burn) }
+                                          keyFor: { keys[$0.identityPub] ?? $0.devicePub },
+                                          section: sec, key: key)
+            if let sid = ids.first {
+                Store.addThreadMsg(chat.identityPub, sid, raw, false, burnAfter: burn, section: sec, postKey: key, opensAt: rv)
+            }
             if let idx = messages.firstIndex(where: { $0.id == mid }) {
                 messages[idx].state = ids.isEmpty ? .sealing : .opened
                 messages[idx].sealedFor = ids.count == 1 ? "1 person" : "\(ids.count) people"
@@ -4876,6 +5231,7 @@ struct ConversationView: View {
             }
             if ids.isEmpty { mediaError = "Couldn't reach the server — message not sent" }
             else if ids.count < to.count { mediaError = "Sent to \(ids.count) of \(to.count) people" }
+            if !ids.isEmpty { await sendSoonNotice(g, sec, key, rv) }
         }
     }
 
@@ -4885,6 +5241,8 @@ struct ConversationView: View {
             saveEdit(e, draft.trimmingCharacters(in: .whitespacesAndNewlines))
             return
         }
+        // Upcoming (Circles.swift): choose when it opens first; what was typed or picked stays
+        if needsOpenTime(timed.revealAt(Int64(Date().timeIntervalSince1970))) { return }
         // An attached photo/video takes the typed text as its (sealed) caption, so the two
         // travel as ONE item rather than a picture followed by a stray message.
         if let p = pending {
@@ -5162,9 +5520,14 @@ private struct Bubble: View {
     var onDestroyed: () -> Void = {}
     /// A reply's quote: who I am, the names this phone knows, and where a tap goes (Respond.swift).
     var quote = QuoteHooks()
+    /// A post to a circle, shown in the chat (Circles.swift): the circle's name over it, and a blue edge.
+    var tag = ""
+    var announcement = false
     @Environment(\.playVideo) private var playVideo
-    init(_ m: Msg, now: Int64 = 0, pinned: Bool = false, quote: QuoteHooks = QuoteHooks(), onDestroyed: @escaping () -> Void = {}) {
-        self.m = m; self.now = now; self.pinned = pinned; self.quote = quote; self.onDestroyed = onDestroyed
+    init(_ m: Msg, now: Int64 = 0, pinned: Bool = false, quote: QuoteHooks = QuoteHooks(),
+         tag: String = "", announcement: Bool = false, onDestroyed: @escaping () -> Void = {}) {
+        self.m = m; self.now = now; self.pinned = pinned; self.quote = quote
+        self.tag = tag; self.announcement = announcement; self.onDestroyed = onDestroyed
     }
     var body: some View {
         // Self-destruct: the burn plays on both sides. The countdown shows on mine, and on theirs too
@@ -5228,6 +5591,8 @@ private struct Bubble: View {
 
     private var bubbleBody: some View {
         VStack(alignment: .leading, spacing: 3) {
+            // a post to a circle: "📢 ANNOUNCEMENT", "DAILY" (Circles.swift)
+            if !tag.isEmpty { PostTag(name: tag, announcement: announcement) }
             // In a group: who sent it, in their own colour.
             if m.incoming && !m.from.isEmpty {
                 Text(m.from).font(.system(size: 13, weight: .semibold)).foregroundColor(avatarColor(m.from)).lineLimit(1)
@@ -5241,6 +5606,7 @@ private struct Bubble: View {
             .padding(10)
             .background(m.incoming ? Color.white : Color.dvOut)
             .clipShape(RoundedRectangle(cornerRadius: 18))
+            .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.dvBlue.opacity(tag.isEmpty ? 0 : 0.45), lineWidth: 1.5))
             .frame(maxWidth: 300, alignment: m.incoming ? .leading : .trailing)
     }
 
@@ -5429,7 +5795,7 @@ private struct Bubble: View {
     /// line instead of claiming a row of its own.
     private var metaText: Text {
         var t = Text("")
-        if m.revealAt > 0 {
+        if m.revealAt > Int64(Date().timeIntervalSince1970) {
             t = t + Text(Image(systemName: "clock")).font(.system(size: 10)).foregroundColor(.dvBlue)
                   + Text(" Opens in \(relLabel(m.revealAt))  ").font(.system(size: 10)).foregroundColor(.dvBlue)
         } else if m.destroyAt > 0 {

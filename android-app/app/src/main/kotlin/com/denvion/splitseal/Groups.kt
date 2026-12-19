@@ -42,6 +42,14 @@ import java.io.File
  * they rename. A phone keeps it in files/media/group-photos/<id>.jpg (backups take the media
  * folder already). A build from before this ignores both keys, and an admin's change from such
  * a build (no "ph") leaves the picture as it was.
+ *
+ * Circles (owner 2026-12-19, a group chat for a company): a row across the top of the chat —
+ * Chat, Announcements, Upcoming, Pinned, Files, and circles its admins add ("c": [[id,name],...],
+ * on every message, like "ph"). A post to Announcements or to an added circle carries "s" (the
+ * circle: "ann", or the circle's id); only an admin's counts (anyone else's is shown as chat). A
+ * post set to open later also sends an open notice now, "s":"soon", with "k" (the post's key, the
+ * same on the post), "at" (when it opens) and "f" (its circle), so Upcoming can count down to a
+ * post no one can read yet. Builds from before this show such posts as ordinary messages.
  */
 
 internal const val GROUP_MAX_MEMBERS = 50
@@ -56,6 +64,35 @@ internal fun groupPhotoHash(b: ByteArray): String =
     java.security.MessageDigest.getInstance("SHA-256").digest(b).take(8).joinToString("") { "%02x".format(it) }
 
 private fun isPhotoHash(h: String) = h.length == 16 && h.all { it in '0'..'9' || it in 'a'..'f' }
+
+/** A circle an admin added to the top of the group chat: its posts gather there. */
+internal data class GroupCircle(val id: String, val name: String)
+
+internal const val GROUP_MAX_CIRCLES = 8
+internal const val GROUP_CIRCLE_NAME_MAX = 20
+/** The Announcements circle. */
+internal const val SEC_ANN = "ann"
+/** An Upcoming notice: a post in a circle opens at its "at". */
+internal const val SEC_SOON = "soon"
+
+private fun isHex(s: String, n: Int) = s.length == n && s.all { it in '0'..'9' || it in 'a'..'f' }
+internal fun newCircleId(): String = newGroupId().take(8)
+/** A circle a post may name: Announcements, or one added (an 8-hex id). */
+private fun isSectionId(s: String) = s == SEC_ANN || isHex(s, 8)
+
+private fun circlesJson(cs: List<GroupCircle>) = JSONArray().apply { for (c in cs) put(JSONArray().put(c.id).put(c.name)) }
+
+private fun circlesFrom(a: JSONArray?): List<GroupCircle> {
+    if (a == null) return emptyList()
+    val out = ArrayList<GroupCircle>()
+    for (i in 0 until minOf(a.length(), GROUP_MAX_CIRCLES)) {
+        val c = a.optJSONArray(i) ?: continue
+        val id = c.optString(0)
+        val name = cleanGroupText(c.optString(1), GROUP_CIRCLE_NAME_MAX)
+        if (isHex(id, 8) && name.isNotBlank() && out.none { it.id == id }) out.add(GroupCircle(id, name))
+    }
+    return out
+}
 
 private const val TAG = "Groups"
 private const val START = '\u0002'
@@ -76,6 +113,8 @@ internal data class Group(
     val admins: List<String> = emptyList(),
     /** Its picture's hash ([groupPhotoHash]); "" = none. */
     val photo: String = "",
+    /** Circles its admins added to the top of the chat (after Chat, Announcements, Upcoming…). */
+    val circles: List<GroupCircle> = emptyList(),
 ) {
     /** Its transcript key in the message store (a person's key is their identity pub). */
     val key: String get() = "g:$id"
@@ -90,6 +129,7 @@ internal data class Group(
     fun toJson(): JSONObject = JSONObject()
         .put("id", id).put("name", name).put("admin", admin).put("version", version).put("gone", gone)
         .put("members", membersJson(members)).put("admins", JSONArray(admins)).put("photo", photo)
+        .put("circles", circlesJson(circles))
 
     companion object {
         fun fromJson(o: JSONObject): Group? {
@@ -101,6 +141,7 @@ internal data class Group(
                 id, o.optString("name"), owner, o.optLong("version"), members, o.optBoolean("gone"),
                 adminsFrom(o.optJSONArray("admins"), members, owner),
                 o.optString("photo").takeIf(::isPhotoHash).orEmpty(),
+                circlesFrom(o.optJSONArray("circles")),
             )
         }
     }
@@ -159,15 +200,33 @@ internal object GroupEnvelope {
     data class Parsed(
         val group: Group, val event: String, val body: String,
         val photoSaid: Boolean = false, val photoBytes: ByteArray? = null,
+        /** The sender named the group's circles ("c"); a build from before circles does not. */
+        val circlesSaid: Boolean = false,
+        /** The circle a post is for ("s"): [SEC_ANN], an added circle's id, or [SEC_SOON]. */
+        val section: String = "",
+        /** A post's key ("k"), and for an Upcoming notice when it opens ("at") and its circle ("f"). */
+        val key: String = "", val opensAt: Long = 0, val forSection: String = "",
     )
 
     private val EVENTS = setOf("msg", "new", "upd", "left")
 
-    /** [photo]: the picture's bytes, sent along with a change ("new", "upd"). */
-    fun wrap(g: Group, event: String, body: String, photo: ByteArray? = null): String {
+    /**
+     * [photo]: the picture's bytes, sent along with a change ("new", "upd"). [section]: the circle a
+     * post is for, with its [key]; an Upcoming notice also says when it opens ([at]) and for which
+     * circle ([forSection]).
+     */
+    fun wrap(
+        g: Group, event: String, body: String, photo: ByteArray? = null,
+        section: String = "", key: String = "", at: Long = 0, forSection: String = "",
+    ): String {
         val head = JSONObject()
             .put("g", g.id).put("n", g.name).put("a", g.admin).put("v", g.version)
             .put("m", membersJson(g.members)).put("e", event).put("ph", g.photo)
+            .put("c", circlesJson(g.circles))
+        if (section.isNotEmpty()) head.put("s", section)
+        if (key.isNotEmpty()) head.put("k", key)
+        if (at > 0) head.put("at", at)
+        if (forSection.isNotEmpty()) head.put("f", forSection)
         if (g.admins.isNotEmpty()) head.put("x", JSONArray(g.admins))
         if (photo != null && g.photo.isNotBlank() && (event == "new" || event == "upd") && photo.size <= GROUP_PHOTO_MAX_BYTES) {
             head.put("p", android.util.Base64.encodeToString(photo, android.util.Base64.NO_WRAP))
@@ -196,8 +255,17 @@ internal object GroupEnvelope {
             owner, head.optLong("v"), members,
             admins = adminsFrom(head.optJSONArray("x"), members, owner),
             photo = photo,
+            circles = circlesFrom(head.optJSONArray("c")),
         )
-        return Parsed(g, event, text.substring(end + 1), photoSaid, bytes)
+        val section = head.optString("s").takeIf { it == SEC_SOON || isSectionId(it) }.orEmpty()
+        return Parsed(
+            g, event, text.substring(end + 1), photoSaid, bytes,
+            circlesSaid = head.has("c"),
+            section = section,
+            key = head.optString("k").takeIf { isHex(it, 16) }.orEmpty(),
+            opensAt = if (section == SEC_SOON) head.optLong("at").coerceAtLeast(0) else 0L,
+            forSection = head.optString("f").takeIf(::isSectionId).orEmpty(),
+        )
     }
 }
 
@@ -273,8 +341,15 @@ internal class GroupStore(ctx: Context) {
     }
 }
 
-/** What an incoming group message did: the group as it stands now, and the line to show. */
-internal data class GroupUpdate(val group: Group, val line: String, val system: Boolean)
+/**
+ * What an incoming group message did: the group as it stands now, and the line to show. A post
+ * to a circle: [section] (only an admin's), with its [key]; an Upcoming notice ([SEC_SOON]) also
+ * [opensAt] and [forSection].
+ */
+internal data class GroupUpdate(
+    val group: Group, val line: String, val system: Boolean,
+    val section: String = "", val key: String = "", val opensAt: Long = 0, val forSection: String = "",
+)
 
 /**
  * The group after [who] left (or was removed). The owner leaving: the first admin left takes
@@ -324,6 +399,8 @@ private fun applyLocked(
                 admins = sent.admins, gone = !sent.has(me),
                 // a build from before group pictures says nothing of it: the picture stays
                 photo = if (env.photoSaid) sent.photo else known.photo,
+                // nor of circles: they stay
+                circles = if (env.circlesSaid) sent.circles else known.circles,
             )
         } else if (!known.has(sender)) {
             // Not in my list. Someone the admin added a moment ago (a newer list than mine,
@@ -353,7 +430,18 @@ private fun applyLocked(
             else -> "$name ${cleanGroupText(env.body, 200)}"
         }
     }
-    return GroupUpdate(g, line, env.event != "msg")
+    // A post to a circle counts from an admin only, and to a circle the group has; anyone else's
+    // is an ordinary message in the chat.
+    val section = env.section.takeIf { s ->
+        env.event == "msg" && s.isNotEmpty() && g.isAdmin(sender) &&
+            (s == SEC_ANN || s == SEC_SOON || g.circles.any { it.id == s })
+    }.orEmpty()
+    return GroupUpdate(
+        g, line, env.event != "msg", section,
+        if (section.isEmpty()) "" else env.key,
+        if (section == SEC_SOON) env.opensAt else 0L,
+        if (section == SEC_SOON) env.forSection else "",
+    )
 }
 
 /** Everyone a group message goes to: the members but me. */
@@ -370,8 +458,10 @@ internal suspend fun groupSendText(
     extra: List<GroupMember> = emptyList(),
     /** The group's picture, sent along with a change. */
     photo: ByteArray? = null,
+    /** A post to a circle (Circles.kt): which, its key, and for an Upcoming notice when and for which. */
+    section: String = "", key: String = "", at: Long = 0, forSection: String = "",
 ): List<String> = coroutineScope {
-    val text = GroupEnvelope.wrap(g, event, body, photo)
+    val text = GroupEnvelope.wrap(g, event, body, photo, section, key, at, forSection)
     val gate = Semaphore(4)
     val to = (groupRecipients(g, me) + extra).distinctBy { it.identityPub }.filter { it.identityPub != me }
     val ids = to.map { m ->
@@ -402,6 +492,8 @@ internal suspend fun groupSendMedia(
     kind: String, caption: String, makePreview: (File) -> String,
     fast: Boolean, revealAt: Long, destroyAt: Long, slot: Long,
     keyFor: (GroupMember) -> String = { it.devicePub },
+    /** A post to a circle (Circles.kt), and its key. */
+    section: String = "", key: String = "",
 ): Pair<File?, List<String>> = coroutineScope {
     val first = primary.second
     val src = first.awaitSource() ?: run {
@@ -418,7 +510,7 @@ internal suspend fun groupSendMedia(
             }
         }
     }
-    val wrapped = GroupEnvelope.wrap(g, "msg", caption)
+    val wrapped = GroupEnvelope.wrap(g, "msg", caption, section = section, key = key)
     val gate = Semaphore(3)
     val ids = sends.map { p ->
         async(Dispatchers.IO) {

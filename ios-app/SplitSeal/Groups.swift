@@ -33,6 +33,14 @@ import UIKit
  rename. A phone keeps it in Documents/group-photos/<id>.jpg (backups take Documents already). A
  build from before this ignores both keys, and an admin's change from such a build (no "ph")
  leaves the picture as it was.
+
+ Circles (owner 2026-12-19, a group chat for a company): a row across the top of the chat — Chat,
+ Announcements, Upcoming, Pinned, Files, and circles its admins add ("c": [[id,name],...], on every
+ message, like "ph"). A post to Announcements or to an added circle carries "s" (the circle: "ann",
+ or the circle's id); only an admin's counts (anyone else's is shown as chat). A post set to open
+ later also sends an open notice now, "s":"soon", with "k" (the post's key, the same on the post),
+ "at" (when it opens) and "f" (its circle), so Upcoming can count down to a post no one can read
+ yet. Builds from before this show such posts as ordinary messages. (Circles.swift)
 */
 
 let GROUP_MAX_MEMBERS = 50
@@ -46,6 +54,39 @@ func groupPhotoHash(_ d: Data) -> String {
 
 private func isPhotoHash(_ h: String) -> Bool {
     h.count == 16 && h.allSatisfy { ("0"..."9").contains($0) || ("a"..."f").contains($0) }
+}
+
+/// A circle an admin added to the top of the group chat: its posts gather there.
+struct GroupCircle: Equatable, Hashable {
+    let id: String
+    var name: String
+}
+
+let GROUP_MAX_CIRCLES = 8
+let GROUP_CIRCLE_NAME_MAX = 20
+/// The Announcements circle.
+let SEC_ANN = "ann"
+/// An Upcoming notice: a post in a circle opens at its "at".
+let SEC_SOON = "soon"
+
+private func isHex(_ s: String, _ n: Int) -> Bool {
+    s.count == n && s.allSatisfy { ("0"..."9").contains($0) || ("a"..."f").contains($0) }
+}
+func newCircleId() -> String { String(newGroupId().prefix(8)) }
+/// A circle a post may name: Announcements, or one added (an 8-hex id).
+private func isSectionId(_ s: String) -> Bool { s == SEC_ANN || isHex(s, 8) }
+
+private func circlesArray(_ cs: [GroupCircle]) -> [[String]] { cs.map { [$0.id, $0.name] } }
+
+private func circlesFrom(_ any: Any?) -> [GroupCircle] {
+    guard let a = any as? [Any] else { return [] }
+    var out: [GroupCircle] = []
+    for item in a.prefix(GROUP_MAX_CIRCLES) {
+        guard let c = item as? [Any], c.count >= 2, let id = c[0] as? String, isHex(id, 8) else { continue }
+        let name = cleanGroupText(c[1] as? String ?? "", GROUP_CIRCLE_NAME_MAX)
+        if !name.isEmpty && !out.contains(where: { $0.id == id }) { out.append(GroupCircle(id: id, name: name)) }
+    }
+    return out
 }
 
 private let groupStart: Unicode.Scalar = "\u{02}"
@@ -71,6 +112,8 @@ struct ChatGroup: Equatable, Identifiable {
     var admins: [String] = []
     /// Its picture's hash (`groupPhotoHash`); "" = none.
     var photo: String = ""
+    /// Circles its admins added to the top of the chat (after Chat, Announcements, Upcoming…).
+    var circles: [GroupCircle] = []
 
     /// Its transcript key in the message store (a person's key is their identity pub).
     var key: String { "g:\(id)" }
@@ -85,7 +128,7 @@ struct ChatGroup: Equatable, Identifiable {
 
     func toDict() -> [String: Any] {
         ["id": id, "name": name, "admin": admin, "version": NSNumber(value: version), "gone": gone,
-         "members": membersArray(members), "admins": admins, "photo": photo]
+         "members": membersArray(members), "admins": admins, "photo": photo, "circles": circlesArray(circles)]
     }
 
     static func from(_ d: [String: Any]) -> ChatGroup? {
@@ -96,7 +139,8 @@ struct ChatGroup: Equatable, Identifiable {
                          version: (d["version"] as? NSNumber)?.int64Value ?? 0, members: members,
                          gone: (d["gone"] as? Bool) ?? false,
                          admins: adminsFrom(d["admins"], members, owner),
-                         photo: (d["photo"] as? String).flatMap { isPhotoHash($0) ? $0 : nil } ?? "")
+                         photo: (d["photo"] as? String).flatMap { isPhotoHash($0) ? $0 : nil } ?? "",
+                         circles: circlesFrom(d["circles"]))
     }
 }
 
@@ -162,14 +206,30 @@ enum GroupEnvelope {
         var photoSaid: Bool = false
         /// The picture itself, only when it is the one named.
         var photoBytes: Data? = nil
+        /// The sender named the group's circles ("c"); a build from before circles does not.
+        var circlesSaid: Bool = false
+        /// The circle a post is for ("s"): `SEC_ANN`, an added circle's id, or `SEC_SOON`.
+        var section: String = ""
+        /// A post's key ("k"), and for an Upcoming notice when it opens ("at") and its circle ("f").
+        var key: String = ""
+        var opensAt: Int64 = 0
+        var forSection: String = ""
     }
 
     private static let events: Set<String> = ["msg", "new", "upd", "left"]
 
-    /// `photo`: the picture's bytes, sent along with a change ("new", "upd").
-    static func wrap(_ g: ChatGroup, _ event: String, _ body: String, photo: Data? = nil) -> String {
+    /// `photo`: the picture's bytes, sent along with a change ("new", "upd"). `section`: the circle a
+    /// post is for, with its `key`; an Upcoming notice also says when it opens (`at`) and for which
+    /// circle (`forSection`).
+    static func wrap(_ g: ChatGroup, _ event: String, _ body: String, photo: Data? = nil,
+                     section: String = "", key: String = "", at: Int64 = 0, forSection: String = "") -> String {
         var head: [String: Any] = ["g": g.id, "n": g.name, "a": g.admin, "v": NSNumber(value: g.version),
-                                   "m": membersArray(g.members), "e": event, "ph": g.photo]
+                                   "m": membersArray(g.members), "e": event, "ph": g.photo,
+                                   "c": circlesArray(g.circles)]
+        if !section.isEmpty { head["s"] = section }
+        if !key.isEmpty { head["k"] = key }
+        if at > 0 { head["at"] = NSNumber(value: at) }
+        if !forSection.isEmpty { head["f"] = forSection }
         if !g.admins.isEmpty { head["x"] = g.admins }
         if let photo, !g.photo.isEmpty, event == "new" || event == "upd", photo.count <= GROUP_PHOTO_MAX_BYTES {
             head["p"] = photo.base64EncodedString()
@@ -202,8 +262,17 @@ enum GroupEnvelope {
         }
         let g = ChatGroup(id: id, name: name.isEmpty ? "Group" : name, admin: owner,
                           version: (head["v"] as? NSNumber)?.int64Value ?? 0, members: members,
-                          admins: adminsFrom(head["x"], members, owner), photo: photo)
-        return Parsed(group: g, event: event, body: String(bodyView), photoSaid: photoSaid, photoBytes: bytes)
+                          admins: adminsFrom(head["x"], members, owner), photo: photo,
+                          circles: circlesFrom(head["c"]))
+        let s = head["s"] as? String ?? ""
+        let section = (s == SEC_SOON || isSectionId(s)) ? s : ""
+        let k = head["k"] as? String ?? ""
+        let f = head["f"] as? String ?? ""
+        return Parsed(group: g, event: event, body: String(bodyView), photoSaid: photoSaid, photoBytes: bytes,
+                      circlesSaid: head["c"] != nil, section: section,
+                      key: isHex(k, 16) ? k : "",
+                      opensAt: section == SEC_SOON ? max(0, (head["at"] as? NSNumber)?.int64Value ?? 0) : 0,
+                      forSection: isSectionId(f) ? f : "")
     }
 }
 
@@ -274,11 +343,17 @@ enum GroupStore {
     }
 }
 
-/// What an incoming group message did: the group as it stands now, and the line to show.
+/// What an incoming group message did: the group as it stands now, and the line to show. A post to
+/// a circle: `section` (only an admin's), with its `key`; an Upcoming notice (`SEC_SOON`) also
+/// `opensAt` and `forSection`.
 struct GroupUpdate {
     let group: ChatGroup
     let line: String
     let system: Bool
+    var section: String = ""
+    var key: String = ""
+    var opensAt: Int64 = 0
+    var forSection: String = ""
 }
 
 /// The group after `who` left (or was removed). The owner leaving: the first admin left takes the
@@ -316,6 +391,8 @@ func applyGroupEnvelope(_ env: GroupEnvelope.Parsed, sender: String, senderName:
             g.gone = !sent.has(me)
             // a build from before group pictures says nothing of it: the picture stays
             if env.photoSaid { g.photo = sent.photo }
+            // nor of circles: they stay
+            if env.circlesSaid { g.circles = sent.circles }
         } else if !known.has(sender) {
             // Not in my list. Someone the admin added a moment ago (a newer list than mine, same
             // admin) is let through; anyone else, e.g. a removed member, is not.
@@ -349,7 +426,15 @@ func applyGroupEnvelope(_ env: GroupEnvelope.Parsed, sender: String, senderName:
         else if let known, known.isAdmin(me) && !g.isAdmin(me) && g.has(me) { line = "\(name) dismissed you as admin" }
         else { line = "\(name) \(cleanGroupText(env.body, 200))" }
     }
-    return GroupUpdate(group: g, line: line, system: env.event != "msg")
+    // A post to a circle counts from an admin only, and to a circle the group has; anyone else's is
+    // an ordinary message in the chat.
+    let s = env.section
+    let section = (env.event == "msg" && !s.isEmpty && g.isAdmin(sender) &&
+        (s == SEC_ANN || s == SEC_SOON || g.circles.contains { $0.id == s })) ? s : ""
+    return GroupUpdate(group: g, line: line, system: env.event != "msg", section: section,
+                       key: section.isEmpty ? "" : env.key,
+                       opensAt: section == SEC_SOON ? env.opensAt : 0,
+                       forSection: section == SEC_SOON ? env.forSection : "")
 }
 
 /// Everyone a group message goes to: the members but me.
@@ -366,8 +451,9 @@ private func inChunks<T>(_ a: [T], _ n: Int) -> [[T]] {
 func groupSendText(_ g: ChatGroup, me: String, seed: String, card: String, event: String, body: String,
                    fast: Bool = false, revealAt: Int64 = 0, destroyAt: Int64 = 0, slot: Int64 = 0,
                    keyFor: (GroupMember) -> String = { $0.devicePub },
-                   extra: [GroupMember] = [], photo: Data? = nil) async -> [String] {
-    let text = GroupEnvelope.wrap(g, event, body, photo: photo)
+                   extra: [GroupMember] = [], photo: Data? = nil,
+                   section: String = "", key: String = "", at: Int64 = 0, forSection: String = "") async -> [String] {
+    let text = GroupEnvelope.wrap(g, event, body, photo: photo, section: section, key: key, at: at, forSection: forSection)
     var picked = Set<String>()
     let to = (groupRecipients(g, me) + extra).filter { $0.identityPub != me && picked.insert($0.identityPub).inserted }
     let keys = to.map { keyFor($0) }
@@ -400,7 +486,8 @@ func groupSendText(_ g: ChatGroup, me: String, seed: String, card: String, event
 func groupSendMedia(_ g: ChatGroup, me: String, seed: String, card: String,
                     first: GroupMember, primary: PreSend, kind: String, caption: String,
                     makePreview: (URL) -> URL?, fast: Bool, revealAt: Int64, destroyAt: Int64, slot: Int64,
-                    keyFor: (GroupMember) -> String = { $0.devicePub }) async -> (URL?, [String], String) {
+                    keyFor: (GroupMember) -> String = { $0.devicePub },
+                    section: String = "", key: String = "") async -> (URL?, [String], String) {
     guard let src = await primary.awaitSource() else {
         await primary.cancel()
         return (nil, [], "")
@@ -418,7 +505,7 @@ func groupSendMedia(_ g: ChatGroup, me: String, seed: String, card: String,
         }
         sends.append(p)
     }
-    let wrapped = GroupEnvelope.wrap(g, "msg", caption)
+    let wrapped = GroupEnvelope.wrap(g, "msg", caption, section: section, key: key)
     let previewPath = preview?.path ?? ""
     var ids: [String] = []
     for chunk in inChunks(sends, 3) {

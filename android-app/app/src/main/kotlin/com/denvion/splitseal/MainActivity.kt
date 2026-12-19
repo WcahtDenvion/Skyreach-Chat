@@ -282,6 +282,14 @@ private data class Msg(
     val edited: Boolean = false,
     /** Deleted for everyone (Edits.kt): "This message was deleted" in its place. */
     val deleted: Boolean = false,
+    /** In a group, a post to a circle (Circles.kt): [SEC_ANN], an added circle's id, or [SEC_SOON]
+     *  for an Upcoming notice; "" for an ordinary message. */
+    val section: String = "",
+    /** The post's key: an Upcoming notice and the post it is for share it. */
+    val postKey: String = "",
+    /** An Upcoming notice: when its post opens (unix secs), and the post's circle. */
+    val opensAt: Long = 0,
+    val forSection: String = "",
 )
 
 /** [this] as the store has it now ([o], Edits.kt): its new words if edited, a gap if deleted. */
@@ -454,6 +462,12 @@ private class Store(ctx: Context) {
         sys: Boolean = false,
         // Self-destruct counted from when it's first seen (TimedMessage.kt); 0 = none.
         burnAfter: Long = 0,
+        // In a group, a post to a circle (Circles.kt) and its key; an Upcoming notice, or one of
+        // mine set to open later, when it opens (unix secs); a notice, its post's circle.
+        section: String = "",
+        postKey: String = "",
+        opensAt: Long = 0,
+        forSection: String = "",
     ): Boolean { synchronized(STORE_LOCK) {
         if (peer.isBlank()) return false
         val a = thread(peer)
@@ -467,6 +481,10 @@ private class Store(ctx: Context) {
         if (from.isNotBlank()) o.put("from", from).put("from_name", fromName)
         if (sys) o.put("sys", true)
         if (burnAfter != 0L) o.put("burn_after", burnAfter)
+        if (section.isNotEmpty()) o.put("sec", section)
+        if (postKey.isNotEmpty()) o.put("ak", postKey)
+        if (opensAt > 0) o.put("at", opensAt)
+        if (forSection.isNotEmpty()) o.put("f", forSection)
         a.put(o)
         p.edit().putString("thread_$peer", a.toString()).apply()
         // an edit or a delete that came before this message (Edits.kt): applied now, so it never shows
@@ -552,6 +570,20 @@ private class Store(ctx: Context) {
         }
         return a.getJSONObject(a.length() - 1) to unread
     }
+
+    /** When I last looked in each circle of group chat [key] (Circles.kt): circle id -> epoch ms. */
+    fun circleSeen(key: String): Map<String, Long> {
+        val o = p.getString("circle_seen_$key", null)?.let { runCatching { JSONObject(it) }.getOrNull() } ?: return emptyMap()
+        return o.keys().asSequence().associateWith { o.optLong(it) }
+    }
+
+    /** I looked in [circle] of group chat [key] just now. */
+    fun markCircleSeen(key: String, circle: String) { synchronized(STORE_LOCK) {
+        if (key.isBlank() || circle.isBlank()) return
+        val o = p.getString("circle_seen_$key", null)?.let { runCatching { JSONObject(it) }.getOrNull() } ?: JSONObject()
+        o.put(circle, System.currentTimeMillis())
+        p.edit().putString("circle_seen_$key", o.toString()).apply()
+    } }
 
     /** I opened the chat: everything in it is seen. */
     fun markThreadSeen(peer: String) { synchronized(STORE_LOCK) {
@@ -774,7 +806,23 @@ private data class Routed(
     val group: Group? = null,
     /** Self-destruct counted from when it's first seen, from the message's [BurnMark]; 0 = none. */
     val burnAfter: Long = 0,
+    /** A group post to a circle (Circles.kt), its key; an Upcoming notice, when and for which circle. */
+    val section: String = "",
+    val postKey: String = "",
+    val opensAt: Long = 0,
+    val forSection: String = "",
 )
+
+/** A group message's notification title: the group, and the circle a post is for (Circles.kt). */
+private fun groupNotifyTitle(r: Routed): String {
+    val g = r.group ?: return ""
+    return g.name + when (r.section) {
+        "" -> ""
+        SEC_ANN -> " · 📢 Announcement"
+        SEC_SOON -> " · Coming up"
+        else -> circleName(r.section, g).let { if (it.isBlank()) "" else " · $it" }
+    }
+}
 
 /** The name I know someone by: my contact name, else [fallback]. */
 private fun knownName(store: Store, identityPub: String, fallback: String): String {
@@ -800,7 +848,7 @@ private fun routeIncoming(groups: GroupStore, store: Store, me: String, sender: 
     }
     // A message's burn time sits in front of its body, inside the envelope; a group change has none.
     val (burn, line) = if (up.system) 0L to up.line else BurnMark.split(up.line)
-    return Routed(up.group.key, line, sender, name, up.system, up.group, burn)
+    return Routed(up.group.key, line, sender, name, up.system, up.group, burn, up.section, up.key, up.opensAt, up.forSection)
 }
 
 /**
@@ -931,7 +979,8 @@ private fun previewOf(o: JSONObject, group: Boolean): String {
         group -> o.optString("from_name").ifBlank { "Someone" } + ": "
         else -> ""
     }
-    return who + body
+    // an announcement (Circles.kt); an Upcoming notice says what it is itself
+    return (if (o.optString("sec") == SEC_ANN) "📢 " else "") + who + body
 }
 
 /** The Chats tab: every conversation that has messages, and every group, newest first. */
@@ -1828,7 +1877,7 @@ internal object Mailbox {
                 }
                 // titled with the name I saved them under (as WhatsApp does), else the name they gave themselves
                 if (r.group == null) notifyMessage(ctx, knownName(store, sender, senderName), text, sealId)
-                else notifyMessage(ctx, r.group.name, if (r.sys) text else "${r.fromName}: $text", sealId)
+                else notifyMessage(ctx, groupNotifyTitle(r), if (r.sys) text else "${r.fromName}: $text", sealId)
             }
 
             // Media must use the manifest/chunk path. The text opener deliberately refuses
@@ -1854,6 +1903,7 @@ internal object Mailbox {
                             media = got.path, mime = got.mime,
                             destroyAt = bundle.optLong("destroy_at"), asFile = asFile,
                             from = r.from, fromName = r.fromName, burnAfter = r.burnAfter,
+                            section = r.section, postKey = r.postKey,
                         )
                         // not if a delete for everyone was waiting for it (Edits.kt)
                         if (store.threadMsg(r.key, sealId)?.optBoolean("deleted") != true) notify(r, label)
@@ -1902,6 +1952,7 @@ internal object Mailbox {
                     store.addThreadMsg(
                         r.key, sealId, text, true, destroyAt = bundle.optLong("destroy_at"),
                         from = r.from, fromName = r.fromName, sys = r.sys, burnAfter = r.burnAfter,
+                        section = r.section, postKey = r.postKey, opensAt = r.opensAt, forSection = r.forSection,
                     )
                     // as it is now: deleted (nothing to say) or edited, if a change was waiting for it (Edits.kt)
                     val stored = store.threadMsg(r.key, sealId)
@@ -2346,6 +2397,16 @@ private fun App(proto: String) {
         groupShout(next, "upd", if (bytes != null) "changed the group picture" else "removed the group picture")
         listTick++
     }
+    /** An admin's new row of circles for [g] (Circles.kt): everyone in it gets it; [what] says what changed. */
+    fun setCircles(g: Group, circles: List<GroupCircle>, what: String) {
+        val now = groupStore.get(g.id) ?: g
+        if (!now.isAdmin(myIdentityPub) || now.gone) return
+        val next = now.copy(circles = circles.take(GROUP_MAX_CIRCLES), version = nextGroupVersion(now.version))
+        groupStore.save(next)
+        groupNote(next, "You $what")
+        groupShout(next, "upd", what)
+        listTick++
+    }
     fun leaveGroup(g: Group) {
         if (g.gone) return
         groupShout(g, "left", "") // with the group as it was: everyone takes me out of their list
@@ -2624,6 +2685,7 @@ private fun App(proto: String) {
                     groups = groupStore,
                     keyFor = ::groupKeyFor,
                     onGroupInfo = { groupInfo = chat.group },
+                    onCircles = { g, next, what -> setCircles(g, next, what) },
                     onContactInfo = { editContact(chat.identityPub, chat.name) },
                     onGoLive = {
                         if (chat.group.isBlank()) goLive(setOf(chat.identityPub))
@@ -3541,6 +3603,8 @@ private fun ConversationScreen(
     /** The device key a group member's copy is sealed to. */
     keyFor: (GroupMember) -> String = { it.devicePub },
     onGroupInfo: () -> Unit = {},
+    /** An admin changed the group's circles (Circles.kt): the new list, and what was done ("added the circle …"). */
+    onCircles: (Group, List<GroupCircle>, String) -> Unit = { _, _, _ -> },
     /** A saved person's chat: tap their name for their contact (Edit contact). */
     onContactInfo: () -> Unit = {},
     onGoLive: () -> Unit = {},
@@ -3634,6 +3698,10 @@ private fun ConversationScreen(
                             quote = head,
                             fromId = if (o.optBoolean("incoming")) o.optString("from") else "",
                             at = o.optLong("ts"), edited = edited, deleted = deleted,
+                            // one of mine set to open later still says so after a reopen, until it opens
+                            revealAt = if (o.optBoolean("incoming")) 0L else o.optLong("at").takeIf { it > System.currentTimeMillis() / 1000 } ?: 0L,
+                            section = o.optString("sec"), postKey = o.optString("ak"),
+                            opensAt = o.optLong("at"), forSection = o.optString("f"),
                         )
                     )
                 }
@@ -3673,6 +3741,52 @@ private fun ConversationScreen(
     var editing by remember { mutableStateOf<Msg?>(null) }
     var deleteAsk by remember { mutableStateOf<Msg?>(null) }
     var changeTick by remember { mutableIntStateOf(0) }
+    // Circles (Circles.kt, groups only): the one shown, when I last looked in each, and an admin's
+    // new circle, the added circle held (rename, remove) and the one being renamed.
+    var circle by remember { mutableStateOf(CIRCLE_CHAT) }
+    var circleSeen by remember { mutableStateOf(if (isGroup) store.circleSeen(chat.identityPub) else emptyMap()) }
+    var circleNew by remember { mutableStateOf(false) }
+    var circleHeld by remember { mutableStateOf<String?>(null) }
+    var circleRename by remember { mutableStateOf<String?>(null) }
+    val amAdmin = group?.isAdmin(myIdentityPub) == true
+    /** Where I can write in the circle shown: Chat, or (admins) Announcements, Upcoming and the added ones. */
+    val canPostHere = !isGroup || circle == CIRCLE_CHAT || (amAdmin && circle != CIRCLE_PINS && circle != CIRCLE_FILES)
+
+    /** The circle a post written here goes to: Announcements (from Upcoming too), an added circle, or none. */
+    fun postSection(): String = when (circle) {
+        CIRCLE_CHAT, CIRCLE_PINS, CIRCLE_FILES -> ""
+        SEC_SOON -> SEC_ANN
+        else -> circle
+    }
+
+    /** Upcoming is for posts set to open later: without a time, the clock comes up to choose one. */
+    fun needsOpenTime(rv: Long): Boolean {
+        if (!isGroup || circle != SEC_SOON || rv > 0L) return false
+        timed = TimedState()
+        timerOpen = true
+        android.widget.Toast.makeText(ctx, "Choose when it opens", android.widget.Toast.LENGTH_SHORT).show()
+        return true
+    }
+
+    /** A post to [sec] (key [key]) opens at [at]: everyone sees it coming, in Upcoming, now. */
+    suspend fun sendSoonNotice(g: Group, sec: String, key: String, at: Long) {
+        if (sec.isEmpty() || at <= 0L) return
+        runCatching {
+            groupSendText(
+                g, myIdentityPub, myIdentitySeed, myCard, "msg", soonNoticeText(sec, g, at, System.currentTimeMillis() / 1000),
+                keyFor = keyFor, section = SEC_SOON, key = key, at = at, forSection = sec,
+            )
+        }
+    }
+
+    /** An admin adds, renames or removes a circle: everyone in the group gets the new row. */
+    fun changeCircles(next: List<GroupCircle>, what: String) {
+        val g = group ?: return
+        if (!g.isAdmin(myIdentityPub) || g.gone) return
+        onCircles(g, next, what)
+        group = groups.get(chat.group)
+        messages.add(Msg(System.nanoTime(), "You $what", false, now(), state = State.OPENED, sys = true))
+    }
 
     /** Edits and deletes (Edits.kt) onto the messages on screen, as the store has them now. */
     fun syncChanges() {
@@ -3922,6 +4036,7 @@ private fun ConversationScreen(
                             store.addThreadMsg(
                                 r.key, sealId, label, true, media = got.path, mime = got.mime, destroyAt = dz, asFile = asFile,
                                 from = r.from, fromName = r.fromName, burnAfter = r.burnAfter,
+                                section = r.section, postKey = r.postKey,
                             )
                         }
                         // … and append to the open conversation independently of that dedup, or a
@@ -3936,6 +4051,8 @@ private fun ConversationScreen(
                                     mediaSize = java.io.File(got.path).length(),
                                     destroyAt = dz, sealId = sealId, justRevealed = cameOutOfLock,
                                     from = if (r.group != null) r.fromName else "", burnAfter = r.burnAfter,
+                                    fromId = if (r.group != null) r.from else "",
+                                    section = r.section, postKey = r.postKey,
                                 ).asStored(store.threadMsg(r.key, sealId)), // an edit or delete that was waiting for it (Edits.kt)
                             )
                             store.markThreadSeen(chat.identityPub)
@@ -4020,7 +4137,10 @@ private fun ConversationScreen(
                     // dedup on the opened seal, persist to the sender's transcript, show if it's THIS chat.
                     // Persist once (addInbox is a one-shot dedup) …
                     if (store.addInbox(myTag, sealId, keptText(text, r.burnAfter, dz), r.key)) {
-                        store.addThreadMsg(r.key, sealId, text, true, destroyAt = dz, from = r.from, fromName = r.fromName, sys = r.sys, burnAfter = r.burnAfter)
+                        store.addThreadMsg(
+                            r.key, sealId, text, true, destroyAt = dz, from = r.from, fromName = r.fromName, sys = r.sys, burnAfter = r.burnAfter,
+                            section = r.section, postKey = r.postKey, opensAt = r.opensAt, forSection = r.forSection,
+                        )
                     }
                     // … but decide the on-screen append SEPARATELY. The chat-list poll and this
                     // conversation poll both run, and if the list one persists the message first
@@ -4051,6 +4171,7 @@ private fun ConversationScreen(
                                 System.nanoTime(), body, true, now(), state = State.OPENED, destroyAt = dz, sealId = sealId,
                                 from = if (r.group != null && !r.sys) r.fromName else "", sys = r.sys, burnAfter = r.burnAfter,
                                 quote = head, fromId = if (r.group != null && !r.sys) r.from else "",
+                                section = r.section, postKey = r.postKey, opensAt = r.opensAt, forSection = r.forSection,
                             ).asStored(store.threadMsg(r.key, sealId)), // an edit or delete that was waiting for it (Edits.kt)
                         )
                         store.markThreadSeen(chat.identityPub)
@@ -4267,10 +4388,16 @@ private fun ConversationScreen(
         }
         val fast = fastMode
         val rv = timed.revealAt(System.currentTimeMillis() / 1000); val burn = timed.burn
+        if (needsOpenTime(rv)) return
+        // a post to a circle (Circles.kt): admins only
+        val sec = postSection()
+        if (sec.isNotEmpty() && !g.isAdmin(myIdentityPub)) return
+        val key = if (sec.isNotEmpty()) newPostKey() else ""
         messages.add(
             Msg(
                 System.nanoTime(), label, false, now(), kind = bubble, state = State.SEALING,
                 mode = if (fast) "FAST" else "STRICT", revealAt = rv, burnAfter = burn,
+                section = sec, postKey = key,
             )
         )
         val idx = messages.last().id
@@ -4290,6 +4417,7 @@ private fun ConversationScreen(
                         ctx, g, myIdentityPub, myIdentitySeed, myCard, first to current, sealKind, sealCaption,
                         makePreview = { f -> if (withPreview) buildPreview(ctx, f, sealKind == "video")?.path.orEmpty() else "" },
                         fast = fast, revealAt = rv, destroyAt = 0L, slot = slot, keyFor = keyFor,
+                        section = sec, key = key,
                     )
                 }
                 if (sent.first != null || current.failure != "shrink" || retry == null) break
@@ -4314,7 +4442,11 @@ private fun ConversationScreen(
                     state = State.OPENED, sealedFor = people(ids.size), mediaPath = mine, mediaMime = mime,
                     mediaSize = size, sealId = ids.first(), read = false,
                 ) }
-                store.addThreadMsg(chat.identityPub, ids.first(), label, false, media = mine, mime = mime, asFile = asFile, burnAfter = burn)
+                store.addThreadMsg(
+                    chat.identityPub, ids.first(), label, false, media = mine, mime = mime, asFile = asFile, burnAfter = burn,
+                    section = sec, postKey = key, opensAt = rv,
+                )
+                sendSoonNotice(g, sec, key, rv) // set to open later: everyone sees it coming
                 if (ids.size < to.size) {
                     android.widget.Toast.makeText(ctx, "$label went to ${ids.size} of ${to.size} people", android.widget.Toast.LENGTH_LONG).show()
                 }
@@ -4682,6 +4814,8 @@ private fun ConversationScreen(
             saveEdit(m, draft.trim())
             return
         }
+        // from Upcoming (Circles.kt): a time to open first
+        if (needsOpenTime(timed.revealAt(System.currentTimeMillis() / 1000))) return
         // An attached photo/video takes the typed text as its (sealed) caption, so the two
         // travel as ONE item rather than a picture followed by a stray message.
         pending?.let { uri ->
@@ -4714,7 +4848,14 @@ private fun ConversationScreen(
             }
             val fast = fastMode
             val rv = timed.revealAt(System.currentTimeMillis() / 1000); val burn = timed.burn
-            messages.add(Msg(System.nanoTime(), text, false, now(), state = State.SEALING, mode = if (fast) "FAST" else "STRICT", revealAt = rv, burnAfter = burn, quote = head))
+            // a post to a circle (Circles.kt): admins only
+            val sec = postSection()
+            if (sec.isNotEmpty() && !g.isAdmin(myIdentityPub)) return
+            val key = if (sec.isNotEmpty()) newPostKey() else ""
+            messages.add(Msg(
+                System.nanoTime(), text, false, now(), state = State.SEALING, mode = if (fast) "FAST" else "STRICT", revealAt = rv, burnAfter = burn, quote = head,
+                section = sec, postKey = key,
+            ))
             val idx = messages.last().id
             draft = ""; timed = timed.cleared(); timerOpen = false; replyTo = null
             scope.launch {
@@ -4722,9 +4863,11 @@ private fun ConversationScreen(
                 // One sealed copy for each member, each chain-anchored on its own.
                 val ids = withContext(Dispatchers.IO) {
                     val slot = if (rv > 0) finalizedSlot() else 0L // only needed for a reveal floor
-                    groupSendText(g, myIdentityPub, myIdentitySeed, myCard, "msg", BurnMark.wrap(burn, raw), fast, rv, 0L, slot, keyFor)
+                    groupSendText(g, myIdentityPub, myIdentitySeed, myCard, "msg", BurnMark.wrap(burn, raw), fast, rv, 0L, slot, keyFor, section = sec, key = key)
+                        // set to open later: everyone sees it coming, in Upcoming
+                        .also { if (it.isNotEmpty()) sendSoonNotice(g, sec, key, rv) }
                 }
-                if (ids.isNotEmpty()) store.addThreadMsg(chat.identityPub, ids.first(), raw, false, burnAfter = burn)
+                if (ids.isNotEmpty()) store.addThreadMsg(chat.identityPub, ids.first(), raw, false, burnAfter = burn, section = sec, postKey = key, opensAt = rv)
                 updateMsg(idx) { it.copy(
                     state = if (ids.isNotEmpty()) State.OPENED else State.SEALING,
                     sealedFor = people(ids.size), sealId = ids.firstOrNull().orEmpty(), read = false,
@@ -4906,7 +5049,8 @@ private fun ConversationScreen(
             }
             // The chat's folder: every photo, video and file in it (ChatFiles.kt). It opens in the
             // keyboard's place under the message box, as the + panel does.
-            if (real) HeaderCircle(Icons.Outlined.Folder, "Media and files") {
+            // In a group it is the Files circle (Circles.kt), under the header.
+            if (real && (!isGroup || leftGroup)) HeaderCircle(Icons.Outlined.Folder, "Media and files") {
                 if (showFiles) showFiles = false
                 else {
                     keyboard?.hide()
@@ -4946,6 +5090,95 @@ private fun ConversationScreen(
             }
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(Hair))
+        // Circles (Circles.kt): Chat, Announcements, Upcoming, Pinned, Files, and the admins' own.
+        val g0 = group
+        // a post's key whose post is here (opened): its Upcoming notice is done
+        val openedKeys = if (!isGroup) emptySet() else messages.mapNotNullTo(HashSet()) { m -> m.postKey.takeIf { it.isNotBlank() && m.section != SEC_SOON } }
+        if (isGroup && !leftGroup && g0 != null) {
+            fun unreadIn(id: String): Int {
+                if (id == circle) return 0
+                val since = circleSeen[id] ?: 0L
+                return messages.count { m ->
+                    m.incoming && !m.sys && !m.deleted && m.at > since &&
+                        if (id == SEC_SOON) m.section == SEC_SOON && m.postKey !in openedKeys && m.opensAt > nowSecs else m.section == id
+                }
+            }
+            CirclesRow(
+                circleItems(g0, ::unreadIn), if (showFiles) CIRCLE_FILES else circle, g0.isAdmin(myIdentityPub),
+                onPick = { id ->
+                    if (id == CIRCLE_FILES) {
+                        // the chat's folder, in the keyboard's place (ChatFiles.kt)
+                        keyboard?.hide()
+                        focusManager.clearFocus()
+                        showAttach = false
+                        timerOpen = false
+                        // the folder sits where the message box is: from a circle I only read, back to Chat under it
+                        if (!showFiles && !canPostHere) circle = CIRCLE_CHAT
+                        showFiles = !showFiles
+                    } else {
+                        circle = id
+                        showFiles = false
+                        if (editing != null) { editing = null; draft = "" }
+                    }
+                },
+                onHold = { circleHeld = it },
+                onAdd = { circleNew = true },
+            )
+            Box(Modifier.fillMaxWidth().height(1.dp).background(Hair))
+            // looking in a circle: what is in it is seen
+            LaunchedEffect(circle, messages.size) {
+                if (circle != CIRCLE_CHAT) {
+                    store.markCircleSeen(chat.identityPub, circle)
+                    circleSeen = store.circleSeen(chat.identityPub)
+                }
+            }
+            // an added circle another admin removed: back to Chat
+            LaunchedEffect(g0.circles) {
+                if (circle !in setOf(CIRCLE_CHAT, SEC_ANN, SEC_SOON, CIRCLE_PINS, CIRCLE_FILES) && g0.circles.none { it.id == circle }) circle = CIRCLE_CHAT
+            }
+        }
+        if (circleNew) CircleNameDialog(
+            "New circle", "",
+            onSave = { name ->
+                circleNew = false
+                group?.let { g ->
+                    if (g.circles.none { it.name.equals(name, ignoreCase = true) }) {
+                        val c = GroupCircle(newCircleId(), name)
+                        changeCircles(g.circles + c, "added the circle “$name”")
+                        circle = c.id
+                    } else android.widget.Toast.makeText(ctx, "There's already a circle called $name", android.widget.Toast.LENGTH_SHORT).show()
+                }
+            },
+            onDismiss = { circleNew = false },
+        )
+        circleHeld?.let { id ->
+            group?.circles?.firstOrNull { it.id == id }?.let { c ->
+                CircleMenuDialog(
+                    c.name,
+                    onRename = { circleHeld = null; circleRename = id },
+                    onRemove = {
+                        circleHeld = null
+                        group?.let { g -> changeCircles(g.circles.filter { it.id != id }, "removed the circle “${c.name}”") }
+                        if (circle == id) circle = CIRCLE_CHAT
+                    },
+                    onDismiss = { circleHeld = null },
+                )
+            }
+        }
+        circleRename?.let { id ->
+            group?.circles?.firstOrNull { it.id == id }?.let { c ->
+                CircleNameDialog(
+                    "Rename circle", c.name,
+                    onSave = { name ->
+                        circleRename = null
+                        group?.let { g ->
+                            if (name != c.name) changeCircles(g.circles.map { if (it.id == id) it.copy(name = name) else it }, "renamed the circle “${c.name}” to “$name”")
+                        }
+                    },
+                    onDismiss = { circleRename = null },
+                )
+            }
+        }
         // they're live right now, and I'm invited
         val lives by LiveInvites.active.collectAsState()
         LiveInvites.liveFrom(chat.identityPub, lives)?.let { inv -> LiveBanner(inv) { onWatchLive(inv) } }
@@ -4969,7 +5202,12 @@ private fun ConversationScreen(
             val id = resolvePin(ref, pinTargets(store.thread(chat.identityPub), chat.identityPub, myIdentityPub)) ?: return
             val i = messages.indexOfFirst { it.sealId == id }
             if (i < 0) return
-            scope.launch { listState.animateScrollToItem(i + 1) } // + the date chip first
+            val away = circle != CIRCLE_CHAT
+            circle = CIRCLE_CHAT // in a circle: the message is found in Chat (Circles.kt)
+            scope.launch {
+                if (away) delay(60) // Chat's list first
+                listState.animateScrollToItem(i + 1) // + the date chip first
+            }
             flash = id
         }
         moreFor?.let { m ->
@@ -5015,7 +5253,7 @@ private fun ConversationScreen(
                 flash = ""
             }
         }
-        if (pinnedMsgs.isNotEmpty()) {
+        if (pinnedMsgs.isNotEmpty() && circle == CIRCLE_CHAT) {
             // tap: go to it; with several, each tap goes on to the next (as WhatsApp)
             val at = pinShown % pinnedMsgs.size
             PinnedBar(
@@ -5069,17 +5307,49 @@ private fun ConversationScreen(
             )
         }
 
+        // What the circle shown holds (Circles.kt). Chat: everything (an Upcoming notice whose post
+        // is here draws nothing: Chat keeps every message in its place, for going to a pin or a
+        // quote). Upcoming: the notices still to open, and mine set to open later, soonest first.
+        // Pinned: the pins. Announcements and the added circles: their posts once open.
+        val inChat = !isGroup || circle == CIRCLE_CHAT
+        val shown: List<Msg> = when {
+            inChat -> messages
+            circle == CIRCLE_PINS -> messages.filter { it.sealId.isNotBlank() && it.sealId in pinnedIds }
+            circle == SEC_SOON -> messages.filter { m ->
+                if (m.section == SEC_SOON) m.postKey !in openedKeys && m.opensAt > nowSecs - SOON_GRACE_SECS
+                else !m.incoming && m.section.isNotEmpty() && m.revealAt > nowSecs && !m.deleted
+            }.sortedBy { if (it.section == SEC_SOON) it.opensAt else it.revealAt }
+            else -> messages.filter { m -> m.section == circle && (m.incoming || m.revealAt <= nowSecs) }
+        }
+        // a circle opened: at its newest post (Upcoming: at the soonest)
+        LaunchedEffect(circle) {
+            if (isGroup) listState.scrollToItem(if (circle == SEC_SOON) 0 else if (inChat) shown.size else (shown.size - 1).coerceAtLeast(0))
+        }
+
         // messages
         LazyColumn(
             state = listState,
             modifier = Modifier.weight(1f).fillMaxWidth(),
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
         ) {
-            item { DateChip("Today") }
-            items(messages, key = { it.id }) { m ->
+            if (inChat) item { DateChip("Today") }
+            else if (shown.isEmpty()) item(key = "empty-$circle") { CircleEmpty(circle, circleName(circle, group).ifBlank { "this circle" }, amAdmin) }
+            items(shown, key = { it.id }) { m ->
                 // "Maya added Tef": a note about the group, not a message
                 if (m.sys) {
                     DateChip(m.text)
+                    return@items
+                }
+                // a post that opens later (Circles.kt): when, and how long until then
+                if (m.section == SEC_SOON) {
+                    if (m.postKey !in openedKeys) UpcomingCard(m.from, circleName(m.forSection, group), m.opensAt, nowSecs)
+                    return@items
+                }
+                if (circle == SEC_SOON) { // mine, set to open later: I know what it says
+                    UpcomingCard(
+                        "You", circleName(m.section, group), m.revealAt, nowSecs,
+                        preview = if (m.kind == Kind.TEXT) m.text else m.text.ifBlank { if (m.kind == Kind.FILE) "File" else "Photo" },
+                    )
                     return@items
                 }
                 // Self-destruct after opening: this is the first time it's on screen, so its
@@ -5111,6 +5381,8 @@ private fun ConversationScreen(
                             m, nowSecs, pinned = isPinned, me = myIdentityPub,
                             onQuote = m.quote?.ref?.let { ref -> { goToQuoted(ref) } },
                             nameOf = ::localName,
+                            // a post to a circle, in Chat (Circles.kt): marked, so it stands out
+                            tag = if (circle == CIRCLE_CHAT || circle == CIRCLE_PINS) circleName(m.section, group) else "",
                         ) { burnt(m) } // burn finished: gone for good
                         if (onMsg.isNotEmpty()) {
                             ReactionChips(onMsg, onTap = { reactorsFor = m }, modifier = Modifier.padding(horizontal = 10.dp).offset(y = (-5).dp))
@@ -5132,7 +5404,13 @@ private fun ConversationScreen(
                                 DropdownMenuItem(
                                     text = { Text("Reply", color = Ink) },
                                     leadingIcon = { Icon(Icons.AutoMirrored.Outlined.Reply, null, tint = Ink) },
-                                    onClick = { menuFor = null; replyTo = headFor(m); if (replyTo != null) focusTick++ },
+                                    onClick = {
+                                        menuFor = null; replyTo = headFor(m)
+                                        if (replyTo != null) {
+                                            if (!canPostHere) circle = CIRCLE_CHAT // where I can answer (Circles.kt)
+                                            focusTick++
+                                        }
+                                    },
                                 )
                             }
                             if (answerable && member != null) {
@@ -5204,9 +5482,21 @@ private fun ConversationScreen(
                 color = Sub, fontSize = 13.sp, textAlign = TextAlign.Center,
                 modifier = Modifier.fillMaxWidth().background(Color.White).padding(horizontal = 28.dp, vertical = 18.dp),
             )
+        } else if (!canPostHere) {
+            // a circle only admins post in, or Pinned (Circles.kt)
+            CircleReadOnlyBar(
+                if (circle == CIRCLE_PINS) "Pinned messages from the chat. Tap Chat to write."
+                else "Only admins post in ${if (circle == SEC_ANN || circle == SEC_SOON) "Announcements" else circleName(circle, group).ifBlank { "this circle" }}. You can react, or reply privately."
+            )
         } else Composer(
             draft, { draft = it }, timerLabel, { timerOpen = !timerOpen; if (timerOpen) { showAttach = false; showFiles = false } }, { timed = timed.cleared() },
             focusTick = focusTick,
+            hint = when {
+                !isGroup || circle == CIRCLE_CHAT -> "Message"
+                circle == SEC_ANN -> "Announcement…"
+                circle == SEC_SOON -> "Set for later…"
+                else -> "Post in ${circleName(circle, group).ifBlank { "this circle" }}…"
+            },
             timerOpen = timerOpen,
             timerPanel = {
                 TimedPanel(timed, { timed = it }, nowSecs)
@@ -5861,6 +6151,8 @@ private fun Bubble(
     onQuote: (() -> Unit)? = null,
     /** The name this phone knows a quoted writer by. */
     nameOf: (String) -> String? = { null },
+    /** A post to a circle, in Chat (Circles.kt): its circle ("Announcement", "Daily"), marked; "" = none. */
+    tag: String = "",
     onDestroyed: () -> Unit = {},
 ) {
     val align = if (m.incoming) Alignment.Start else Alignment.End
@@ -5889,8 +6181,14 @@ private fun Bubble(
 
     Column(Modifier.fillMaxWidth().padding(vertical = 3.dp), horizontalAlignment = align) {
         val body: @Composable () -> Unit = {
-            Box(Modifier.widthIn(max = 300.dp).clip(shape).background(bg).padding(10.dp)) {
+            Box(
+                Modifier.widthIn(max = 300.dp).clip(shape).background(bg)
+                    .then(if (tag.isNotBlank() && !m.deleted) Modifier.border(1.5.dp, Blue.copy(alpha = 0.45f), shape) else Modifier)
+                    .padding(10.dp),
+            ) {
               Column {
+                // a post to a circle (Circles.kt): "📢 ANNOUNCEMENT", "DAILY"
+                if (tag.isNotBlank() && !m.deleted) PostTag(tag, announcement = m.section == SEC_ANN)
                 // In a group: who sent it, in their own colour.
                 if (m.incoming && m.from.isNotBlank()) {
                     Text(
@@ -6227,7 +6525,8 @@ private fun MetaRow(m: Msg, modifier: Modifier = Modifier) {
     // and filling stretched every bubble to that maximum — a three-letter message got the same
     // slab as a paragraph. Wrapping content lets the bubble size to its widest child instead.
     Row(modifier.padding(top = 2.dp), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
-        if (m.revealAt > 0) {
+        // only while it is still sealed: once open there is nothing to wait for
+        if (m.revealAt > System.currentTimeMillis() / 1000) {
             Icon(Icons.Filled.Schedule, null, tint = Blue, modifier = Modifier.size(11.dp))
             Spacer(Modifier.width(3.dp))
             Text("Opens in ${relLabel(m.revealAt)}", color = Blue, fontSize = 10.sp)
@@ -6304,6 +6603,8 @@ private fun Composer(
     filesPanel: @Composable () -> Unit = {},
     /** Goes up by one to put the cursor in the message box with the keyboard up (Reply, Respond.kt). */
     focusTick: Int = 0,
+    /** What the empty message box says: "Message", or in a circle "Announce to everyone…" (Circles.kt). */
+    hint: String = "Message",
 ) {
   val ctx = LocalContext.current
   val keyboard = LocalSoftwareKeyboardController.current
@@ -6444,7 +6745,7 @@ private fun Composer(
             value = value,
             onValueChange = onChange,
             placeholder = {
-                Text(if (attachment != null) "Add a caption…" else "Message", color = Sub, fontSize = 15.sp)
+                Text(if (attachment != null) "Add a caption…" else hint, color = Sub, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             },
             leadingIcon = { Icon(Icons.Outlined.EmojiEmotions, null, tint = Sub, modifier = Modifier.size(22.dp)) },
             maxLines = 5,
