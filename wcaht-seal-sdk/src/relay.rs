@@ -19,6 +19,8 @@
 //!   POST /lives                       a signed public-live card (seal_core::public_live), kept 40 s
 //!   GET  /lives                       → {lives: [cards]}: the public lives anyone can watch now
 //!   POST /push/challenge, /push/register   wake a phone whose app is closed (push.rs)
+//!   POST /presence                    a person's signed status card (seal_core::presence)
+//!   POST /presence/get                {tags: [...]} → {cards: [...]}: the status cards kept for them
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write as _};
@@ -60,7 +62,27 @@ struct Relay {
     lives: Mutex<HashMap<String, LiveCard>>,
     /// Wake-ups for phones whose app is closed (push.rs).
     push: Arc<crate::push::Push>,
+    /// Status cards ("presence"): tag hex -> that person's newest card. Kept until the card's own
+    /// expiry (at most a week), saved to `presence_path` each minute so a restart keeps a status
+    /// someone picked (Busy, Out of office) while their phone is off.
+    presence: Mutex<HashMap<String, PresenceCard>>,
+    presence_dirty: std::sync::atomic::AtomicBool,
+    presence_path: String,
 }
+
+/// A person's status card, as this relay keeps it.
+struct PresenceCard {
+    ts: u64,
+    exp: u64,
+    json: String,
+}
+
+/// Status cards kept in all: at most ~50 MB, whatever is posted.
+const MAX_PRESENCE_CARDS: usize = 100_000;
+/// How many cards one /presence/get may ask for (a phone's contacts and group members).
+const MAX_PRESENCE_ASKED: usize = 300;
+/// A card's signing time may differ from the relay's by this much (phones keep network time).
+const PRESENCE_SKEW_S: u64 = 120;
 
 /// A public live's card, as this relay keeps it.
 struct LiveCard {
@@ -182,7 +204,14 @@ pub fn serve_relay(addr: &str) -> Result<()> {
         typing: Mutex::new(HashMap::new()),
         lives: Mutex::new(HashMap::new()),
         push,
+        presence: Mutex::new(load_presence(&format!("{data_dir}/presence.json"))),
+        presence_dirty: std::sync::atomic::AtomicBool::new(false),
+        presence_path: format!("{data_dir}/presence.json"),
     });
+    println!(
+        "relay: {} status card(s) kept from before",
+        relay.presence.lock().unwrap_or_else(|p| p.into_inner()).len()
+    );
 
     // Copy new blobs to the peers, two at a time, off the request path.
     let replicate_rx = Arc::new(Mutex::new(replicate_rx));
@@ -206,6 +235,7 @@ pub fn serve_relay(addr: &str) -> Result<()> {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .retain(|_, v| v.iter().any(|(at, _)| at.elapsed() < TYPING_KEEP));
+                save_presence(&relay);
                 if minute % 60 == 0 {
                     sweep_old_blobs(&relay.blob_dir, Duration::from_secs(blob_days * 86_400));
                 }
@@ -476,6 +506,17 @@ fn handle_request(relay: &Relay, mut req: tiny_http::Request) {
             Err(e) => (400, json_err(&e)),
             Ok(buf) => relay.push.register(&buf),
         },
+        // Status cards: only the signer can post or replace theirs; anyone who knows a person's
+        // identity key (so can make the tag) can read it.
+        (tiny_http::Method::Post, "/presence") => match read_json_body(&mut req) {
+            Err(e) => (400, json_err(&e)),
+            Ok(buf) if buf.len() > seal_core::presence::MAX_CARD => (413, json_err("card too big")),
+            Ok(buf) => post_presence(relay, &buf),
+        },
+        (tiny_http::Method::Post, "/presence/get") => match read_json_body(&mut req) {
+            Err(e) => (400, json_err(&e)),
+            Ok(buf) => get_presence(relay, &buf),
+        },
         (tiny_http::Method::Get, "/lives") => {
             let mut map = relay.lives.lock().unwrap_or_else(|p| p.into_inner());
             map.retain(|_, c| c.at.elapsed() < LIVE_CARD_KEEP);
@@ -543,6 +584,91 @@ fn post_live_card(relay: &Relay, body: &str) -> (u16, String) {
     map.retain(|s, c| c.from != card.from || *s == stream || c.ts > card.ts);
     map.insert(stream, LiveCard { at: Instant::now(), from: card.from, ts: card.ts, json: v.to_string() });
     (200, r#"{"status":"ok"}"#.to_string())
+}
+
+/// Check and keep a status card: the newest per person, until its own expiry.
+fn post_presence(relay: &Relay, body: &str) -> (u16, String) {
+    let Ok(v) = serde_json::from_str::<Value>(body) else { return (400, json_err("not JSON")) };
+    let card = match seal_core::presence::check_card(&v) {
+        Ok(c) => c,
+        Err(why) => return (400, json_err(why)),
+    };
+    let now = now_unix().max(0) as u64;
+    if card.ts.abs_diff(now) > PRESENCE_SKEW_S {
+        return (400, json_err("card time is off"));
+    }
+    let tag = hex::encode(seal_core::presence::tag_for(&card.from));
+    let mut map = relay.presence.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(old) = map.get(&tag) {
+        if card.ts < old.ts {
+            return (409, json_err("older than the card here"));
+        }
+    } else if map.len() >= MAX_PRESENCE_CARDS {
+        map.retain(|_, c| c.exp > now);
+        if map.len() >= MAX_PRESENCE_CARDS {
+            return (503, json_err("busy"));
+        }
+    }
+    map.insert(tag, PresenceCard { ts: card.ts, exp: card.exp, json: v.to_string() });
+    relay.presence_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+    (200, r#"{"status":"ok"}"#.to_string())
+}
+
+/// The cards kept for the tags asked (unknown or expired ones are left out).
+fn get_presence(relay: &Relay, body: &str) -> (u16, String) {
+    let Ok(v) = serde_json::from_str::<Value>(body) else { return (400, json_err("not JSON")) };
+    let Some(tags) = v.get("tags").and_then(Value::as_array) else { return (400, json_err("use {tags: [...]}")) };
+    if tags.len() > MAX_PRESENCE_ASKED {
+        return (400, json_err("too many tags"));
+    }
+    let now = now_unix().max(0) as u64;
+    let map = relay.presence.lock().unwrap_or_else(|p| p.into_inner());
+    let mut seen = HashSet::new();
+    let cards: Vec<&str> = tags
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|t| seen.insert(*t))
+        .filter_map(|t| map.get(t))
+        .filter(|c| c.exp > now)
+        .map(|c| c.json.as_str())
+        .collect();
+    (200, format!(r#"{{"cards":[{}]}}"#, cards.join(",")))
+}
+
+/// Status cards saved before a restart: each checked again, expired ones dropped.
+fn load_presence(path: &str) -> HashMap<String, PresenceCard> {
+    let now = now_unix().max(0) as u64;
+    let mut map = HashMap::new();
+    let Ok(text) = std::fs::read_to_string(path) else { return map };
+    let Ok(Value::Array(cards)) = serde_json::from_str::<Value>(&text) else { return map };
+    for v in cards {
+        let Ok(c) = seal_core::presence::check_card(&v) else { continue };
+        if c.exp <= now {
+            continue;
+        }
+        let tag = hex::encode(seal_core::presence::tag_for(&c.from));
+        if map.get(&tag).map_or(true, |old: &PresenceCard| old.ts <= c.ts) {
+            map.insert(tag, PresenceCard { ts: c.ts, exp: c.exp, json: v.to_string() });
+        }
+    }
+    map
+}
+
+/// Save the status cards if any changed (the housekeeping thread, once a minute).
+fn save_presence(relay: &Relay) {
+    if !relay.presence_dirty.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let now = now_unix().max(0) as u64;
+    let text = {
+        let mut map = relay.presence.lock().unwrap_or_else(|p| p.into_inner());
+        map.retain(|_, c| c.exp > now);
+        format!("[{}]", map.values().map(|c| c.json.as_str()).collect::<Vec<_>>().join(","))
+    };
+    let tmp = format!("{}.tmp", relay.presence_path);
+    if std::fs::write(&tmp, text).is_ok() {
+        let _ = std::fs::rename(&tmp, &relay.presence_path);
+    }
 }
 
 fn is_hash_name(name: &str) -> bool {
@@ -902,6 +1028,66 @@ mod tests {
         assert_eq!(listed(&http, &base)[0]["ended"], true);
         // ...and nobody can bring it back with an older card
         assert_eq!(post(&http, &base, &next), 409);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn status_cards_are_kept_per_person_and_only_their_signer_replaces_them() {
+        use seal_core::presence::{sign_card, tag_for};
+        let dir = std::env::temp_dir().join(format!("relay-presence-{}", std::process::id()));
+        std::env::set_var("WCAHT_RELAY_DATA", dir.to_string_lossy().to_string());
+        let addr = "127.0.0.1:39772";
+        std::thread::spawn(move || super::serve_relay(addr));
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let base = format!("http://{addr}");
+        let http = reqwest::blocking::Client::new();
+        let now = seal_core::now_unix() as u64;
+        let send = |card: &Value| -> u16 {
+            http.post(format!("{base}/presence")).body(card.to_string()).send().map(|r| r.status().as_u16()).unwrap_or(0)
+        };
+        let ask = |tags: &[String]| -> Vec<Value> {
+            let v: Value = http
+                .post(format!("{base}/presence/get"))
+                .body(serde_json::json!({ "tags": tags }).to_string())
+                .send()
+                .unwrap()
+                .json()
+                .unwrap();
+            v["cards"].as_array().cloned().unwrap_or_default()
+        };
+
+        let me = sc::SignId::from_seed(&[1u8; 32]);
+        let other = sc::SignId::from_seed(&[2u8; 32]);
+        let (mine, theirs) = (hex::encode(tag_for(&me.public())), hex::encode(tag_for(&other.public())));
+        assert_eq!(send(&sign_card(&me, "busy", false, now, 3600).unwrap()), 200);
+        assert_eq!(send(&sign_card(&other, "available", true, now, 300).unwrap()), 200);
+        let both = ask(&[mine.clone(), theirs.clone(), "00".repeat(32)]);
+        assert_eq!(both.len(), 2);
+        assert!(both.iter().any(|c| c["s"] == "busy") && both.iter().any(|c| c["s"] == "available"));
+
+        // a newer card replaces mine; an older one (replayed) can't bring the old status back
+        let newer = sign_card(&me, "dnd", false, now + 1, 3600).unwrap();
+        assert_eq!(send(&newer), 200);
+        assert_eq!(ask(&[mine.clone()])[0]["s"], "dnd");
+        assert_eq!(send(&sign_card(&me, "busy", false, now, 3600).unwrap()), 409);
+        // tampered, or signed long ago: refused
+        let mut bad = newer.clone();
+        bad["s"] = Value::String("available".into());
+        assert_eq!(send(&bad), 400);
+        assert_eq!(send(&sign_card(&me, "available", true, now - 1000, 3600).unwrap()), 400);
+        // asking for too many at once is refused
+        let many: Vec<String> = (0..301).map(|i| format!("{i:064x}")).collect();
+        let r = http.post(format!("{base}/presence/get")).body(serde_json::json!({ "tags": many }).to_string()).send().unwrap();
+        assert_eq!(r.status().as_u16(), 400);
+
+        // saved cards come back after a restart; expired ones don't
+        let path = dir.join("presence-test.json");
+        let kept = sign_card(&me, "ooo", false, now, 3600).unwrap();
+        let gone = sign_card(&other, "away", true, now - 7200, 60).unwrap();
+        std::fs::write(&path, format!("[{kept},{gone}]")).unwrap();
+        let loaded = super::load_presence(&path.to_string_lossy());
+        assert_eq!(loaded.len(), 1);
+        assert!(loaded[&mine].json.contains("\"ooo\""));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

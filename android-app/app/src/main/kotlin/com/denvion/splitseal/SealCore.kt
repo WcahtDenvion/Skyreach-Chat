@@ -55,6 +55,9 @@ object SealCore {
     private external fun nativeLiveCheckComment(stream: String, commentJson: String): String
     private external fun nativeLivePublicCard(identitySeed: String, stream: String, devicePub: String, epoch: Int, key: String, ended: Int, meta: String): String
     private external fun nativeLiveCheckPublic(card: String): String
+    private external fun nativePresenceCard(identitySeed: String, status: String, auto: Int, keepS: Int): String
+    private external fun nativePresenceCheck(card: String): String
+    private external fun nativePresenceTag(identityPub: String): String
     private external fun nativeMeetNew(identitySeed: String): String
     private external fun nativeMeetPass(identitySeed: String, room: String, nonce: String, name: String): String
 
@@ -101,6 +104,18 @@ object SealCore {
 
     /** Check a card from /lives -> {ok, stream, from, device, epoch, key, ts, ended, meta}. */
     fun liveCheckPublic(card: String): String = nativeLiveCheckPublic(card)
+
+    // ── Status (Presence.kt; seal-core/src/presence.rs) ──
+
+    /** My status card, signed now, kept by the relays for [keepS] s -> {ok, card, tag}. */
+    fun presenceCard(identitySeed: String, status: String, auto: Boolean, keepS: Int): String =
+        nativePresenceCard(identitySeed, status, if (auto) 1 else 0, keepS)
+
+    /** Check a status card from the relays -> {ok, from, s, auto, ts, exp}. */
+    fun presenceCheck(card: String): String = nativePresenceCheck(card)
+
+    /** The relays' tag for someone's status card -> {ok, tag}. */
+    fun presenceTag(identityPub: String): String = nativePresenceTag(identityPub)
 
     // ── Meetings (Meet.kt; seal-ffi/src/live.rs "meetings"; seal-core/src/meet.rs) ──
 

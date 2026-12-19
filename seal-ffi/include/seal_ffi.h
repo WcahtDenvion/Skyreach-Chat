@@ -176,6 +176,13 @@ char *ss_live_check_comment(const char *stream, const char *comment_json);
 char *ss_live_public_card(const char *identity_seed, const char *stream, const char *device_pub,
                           uint32_t epoch, const char *key, uint32_t ended, const char *meta);
 char *ss_live_check_public(const char *card);
+/* Status ("presence": Available, Away, In a call, Busy...). ss_presence_card -> {ok, card, tag}: my
+ * card, signed now, kept by the relays for keep_s seconds (auto=1: the app chose the status);
+ * ss_presence_check -> {ok, from, s, auto, ts, exp}; ss_presence_tag -> {ok, tag}: the relays' key
+ * for someone's card (BLAKE3 of their identity pubkey). */
+char *ss_presence_card(const char *identity_seed, const char *status, uint32_t auto_, uint32_t keep_s);
+char *ss_presence_check(const char *card);
+char *ss_presence_tag(const char *identity_pub);
 /* Meetings (Denvion Meet). ss_meet_new -> {ok, room, nonce, key}: a new meeting I host
  * (room = H(my identity || nonce); key = the meeting's media + chat key, sent in invites).
  * ss_meet_pass -> {ok, pass}: my signed pass for the meeting node; nonce "" unless I host it. */

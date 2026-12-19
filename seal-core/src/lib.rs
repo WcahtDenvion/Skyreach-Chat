@@ -18,6 +18,8 @@ use zeroize::Zeroize;
 
 /// Public lives: the signed card on the relays' `/lives` list.
 pub mod meet;
+/// A person's status (Available, Busy…): the signed card on the relays' `/presence` store.
+pub mod presence;
 pub mod public_live;
 
 pub const CHAIN_ID: u64 = 7789;

@@ -260,6 +260,23 @@ enum SealCore {
         card.withCString { copy(ss_live_check_public($0)) }
     }
 
+    // ── status (Presence.swift; seal-core presence.rs) ──
+
+    /// My status card, signed now, kept by the relays for `keepS` s -> {ok, card, tag}.
+    static func presenceCard(_ identitySeed: String, _ status: String, _ auto: Bool, _ keepS: UInt32) -> String {
+        identitySeed.withCString { i in status.withCString { s in copy(ss_presence_card(i, s, auto ? 1 : 0, keepS)) } }
+    }
+
+    /// Check a status card from the relays -> {ok, from, s, auto, ts, exp}.
+    static func presenceCheck(_ card: String) -> String {
+        card.withCString { copy(ss_presence_check($0)) }
+    }
+
+    /// The relays' tag for someone's status card -> {ok, tag}.
+    static func presenceTag(_ identityPub: String) -> String {
+        identityPub.withCString { copy(ss_presence_tag($0)) }
+    }
+
     // ── meetings (Denvion Meet) ──
 
     /// A new meeting I host: `{ok, room, nonce, key}`. Room = H(my identity || nonce); the

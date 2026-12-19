@@ -1999,6 +1999,7 @@ internal object AppBoot {
         ensureNotifChannel(ctx)
         Calls.init(ctx)
         syncLiveMe(ctx)
+        Presence.init(ctx)
         done = true
     }
 }
@@ -2053,23 +2054,37 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         Calls.onAppVisible(true)
+        Presence.onScreen(true)
     }
 
     override fun onStop() {
         Calls.onAppVisible(false)
+        Presence.onScreen(false)
         super.onStop()
+    }
+
+    // Any touch: I'm here, not away (Presence.kt).
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        Presence.touched()
     }
 }
 
 // ── local notifications for inbound messages ──
 private const val NOTIF_CHANNEL = "denvion_messages"
+/** Messages while my status is Do not disturb (Presence.kt): shown, without a sound. */
+private const val NOTIF_CHANNEL_QUIET = "denvion_messages_quiet"
 private var notifSeq = 2000
 
 private fun ensureNotifChannel(ctx: Context) {
     if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
         val ch = android.app.NotificationChannel(NOTIF_CHANNEL, "Messages", android.app.NotificationManager.IMPORTANCE_HIGH)
         ch.description = "New sealed messages"
-        (ctx.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager).createNotificationChannel(ch)
+        val quiet = android.app.NotificationChannel(NOTIF_CHANNEL_QUIET, "Messages while Do not disturb", android.app.NotificationManager.IMPORTANCE_LOW)
+        quiet.description = "New messages while your status is Do not disturb: no sound"
+        val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+        nm.createNotificationChannel(ch)
+        nm.createNotificationChannel(quiet)
     }
 }
 
@@ -2081,12 +2096,14 @@ private fun notifyMessage(ctx: Context, title: String, text: String, sealId: Str
         androidx.core.content.ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.POST_NOTIFICATIONS) !=
         android.content.pm.PackageManager.PERMISSION_GRANTED
     ) return
-    val n = androidx.core.app.NotificationCompat.Builder(ctx, NOTIF_CHANNEL)
+    val quiet = Presence.quiet()
+    val n = androidx.core.app.NotificationCompat.Builder(ctx, if (quiet) NOTIF_CHANNEL_QUIET else NOTIF_CHANNEL)
         .setSmallIcon(android.R.drawable.ic_dialog_email)
         .setContentTitle(title)
         .setContentText(text)
         .setAutoCancel(true)
-        .setPriority(androidx.core.app.NotificationCompat.PRIORITY_HIGH)
+        .setSilent(quiet)
+        .setPriority(if (quiet) androidx.core.app.NotificationCompat.PRIORITY_LOW else androidx.core.app.NotificationCompat.PRIORITY_HIGH)
         .build()
     runCatching {
         val nm = androidx.core.app.NotificationManagerCompat.from(ctx)
@@ -2754,6 +2771,7 @@ private fun App(proto: String) {
                 )
                 }
                 else -> ChatListScreen(
+                    myName = identity.optString("name"),
                     chats = chatRows,
                     contacts = contacts,
                     tab = tab,
@@ -3175,6 +3193,28 @@ private fun ProfileScreen(
                         )
                     }
                     Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = Sub, modifier = Modifier.size(22.dp))
+                }
+
+                // My status (Presence.kt): who sees it; picked by tapping my picture on Chats.
+                Spacer(Modifier.height(10.dp))
+                val sharing by Presence.share.collectAsState()
+                Row(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Color(0xFFF1F4F7))
+                        .clickable { Presence.setShare(!sharing) }.padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val mine by Presence.mine.collectAsState()
+                    StatusBadge(mine, 24.dp)
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("Share my status", color = Ink, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            if (sharing) "Contacts and group members see if you're available, away or in a call"
+                            else "Off: everyone sees you as offline",
+                            color = Sub, fontSize = 13.sp,
+                        )
+                    }
+                    Switch(checked = sharing, onCheckedChange = { Presence.setShare(it) })
                 }
 
                 Spacer(Modifier.height(18.dp))
@@ -5047,20 +5087,25 @@ private fun ConversationScreen(
                     Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).clickable(enabled = real && chat.isContact, onClick = onContactInfo),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                Avatar(chat.name, 44.dp)
+                StatusAvatar(chat.name, 44.dp, if (real) chat.identityPub else "")
                 Spacer(Modifier.width(10.dp))
                 Column(Modifier.weight(1f)) {
                     Text(chat.name, color = Ink, fontSize = 17.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     // Send-before-Send, receiving end: their video is already landing here.
                     val incoming by Prefetch.incoming.collectAsState()
                     val coming = incoming[chat.identityPub]
-                    Text(
-                        when {
-                            coming != null -> "Sending you something · ${mbLabel(coming)} here"
-                            peerTyping -> "typing…"
-                            else -> "Online"
-                        },
-                        color = Green, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                    // their status (Presence.kt); nothing when they send none (an older app)
+                    val status = peerStatus(if (real) chat.identityPub else "")
+                    val line = when {
+                        coming != null -> "Sending you something · ${mbLabel(coming)} here"
+                        peerTyping -> "typing…"
+                        status != null -> statusLabel(status)
+                        else -> ""
+                    }
+                    if (line.isNotEmpty()) Text(
+                        line,
+                        color = if (coming != null || peerTyping) Green else statusTextColor(status ?: ""),
+                        fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
                 }

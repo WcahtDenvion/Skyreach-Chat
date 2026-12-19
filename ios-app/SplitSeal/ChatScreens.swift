@@ -286,9 +286,11 @@ private struct PersonRow: View {
     var sub: String = ""
     var badge: String? = nil
     var ticked: Bool? = nil
+    /// Their identity: their status at the picture's corner (Presence.swift).
+    var identityPub: String = ""
     var body: some View {
         HStack(spacing: 14) {
-            Avatar(name, 46)
+            StatusAvatar(name, 46, identityPub: identityPub)
             VStack(alignment: .leading, spacing: 2) {
                 Text(name).font(.system(size: 17)).foregroundColor(.dvInk).lineLimit(1)
                 if !sub.isEmpty { Text(sub).font(.system(size: 13)).foregroundColor(.dvSub).lineLimit(1) }
@@ -724,7 +726,8 @@ struct GroupInfoView: View {
                     ForEach(ordered.indices, id: \.self) { i in
                         let m = ordered[i]
                         let mine = m.identityPub == me
-                        PersonRow(name: mine ? "You" : nameOf(m), badge: group.isAdmin(m.identityPub) ? "Admin" : nil)
+                        PersonRow(name: mine ? "You" : nameOf(m), badge: group.isAdmin(m.identityPub) ? "Admin" : nil,
+                                  identityPub: mine ? "" : m.identityPub)
                             // The owner (who made the group) stays: no one else can dismiss or remove them.
                             .onTapGesture { if admin && !mine && m.identityPub != group.admin { acting = m } }
                         if i < ordered.count - 1 { CardDivider(leading: 76) }
@@ -873,11 +876,13 @@ struct CallRow: View {
 /// A contact to call: a voice call, or a video call.
 struct CallContactRow: View {
     let name: String
+    /// Their identity: their status at the picture's corner (Presence.swift).
+    var identityPub: String = ""
     let onVoice: () -> Void
     let onVideo: () -> Void
     var body: some View {
         HStack(spacing: 0) {
-            Avatar(name, 44)
+            StatusAvatar(name, 44, identityPub: identityPub)
             Text(name).font(.system(size: 16)).foregroundColor(.dvInk).lineLimit(1).padding(.leading, 14)
             Spacer(minLength: 8)
             Button(action: onVoice) {

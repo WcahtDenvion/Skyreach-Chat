@@ -1367,7 +1367,10 @@ func requestNotifs() {
 /// `sealId`: the message's seal id, so a delete for everyone can take the notification away (Edits.swift).
 func notifyMessage(_ title: String, _ body: String, sealId: String = "") {
     let c = UNMutableNotificationContent()
-    c.title = title; c.body = body; c.sound = .default
+    c.title = title; c.body = body
+    // my status is Do not disturb (Presence.swift): shown, without a sound
+    c.sound = presenceQuiet() ? nil : .default
+    if presenceQuiet() { c.interruptionLevel = .passive }
     UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: sealId.isEmpty ? UUID().uuidString : sealId, content: c, trigger: nil))
 }
 
@@ -2055,6 +2058,7 @@ struct ContentView: View {
                     let _ = listTick // read again whenever a message or a group changes
                     let rows = buildChatRows(contacts, GroupStore.all())
                     ChatListView(
+                        myName: identity["name"] as? String ?? "",
                         chats: rows,
                         contacts: contacts,
                         tab: tab,
@@ -2188,6 +2192,9 @@ struct ContentView: View {
         .onChange(of: scenePhase, initial: true) { _, phase in
             calls.setAppVisible(phase == .active)
             if phase == .active { clearWakeAlerts() }
+            // my status: Available on screen, Away when I leave (Presence.swift)
+            Presence.shared.start()
+            Presence.shared.setOnScreen(phase == .active)
         }
     }
 }
@@ -2219,6 +2226,8 @@ private enum ListFilter: String, CaseIterable {
 /// The home screen. Chats: every conversation and group, newest first, with filters along the
 /// top; the "+" opens New chat. Contacts and Calls list the people saved.
 struct ChatListView: View {
+    /// My name: my picture by the title, with my status (tap it to pick one; Presence.swift).
+    var myName: String = ""
     let chats: [Chat]
     let contacts: [Contact]
     let tab: Int
@@ -2248,6 +2257,7 @@ struct ChatListView: View {
     var onRestoreBackup: () -> Void = {}
     @ObservedObject private var lives = LiveInvites.shared
     @ObservedObject private var callLog = CallLog.shared
+    @State private var statusSheet = false
     @State private var confirmClearCalls = false
     @ObservedObject private var meets = MeetInvites.shared
     @ObservedObject private var meetHost = MeetHost.shared
@@ -2360,8 +2370,12 @@ struct ChatListView: View {
 
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        Text(title).font(.system(size: 34, weight: .bold)).foregroundColor(.dvInk)
-                            .padding(.horizontal, 16).padding(.top, 4).padding(.bottom, 10)
+                        // my picture with my status, then the title (as in a work chat)
+                        HStack(spacing: 12) {
+                            MyStatusAvatar(myName.isEmpty ? "Me" : myName, 40) { hideKeyboard(); statusSheet = true }
+                            Text(title).font(.system(size: 34, weight: .bold)).foregroundColor(.dvInk)
+                        }
+                        .padding(.horizontal, 16).padding(.top, 4).padding(.bottom, 10)
                         SearchField(query: $query, hint: tab == TAB_CHATS ? "Search chats" : "Search name or number")
                             .padding(.horizontal, 16)
                         if tab == TAB_CHATS {
@@ -2441,7 +2455,7 @@ struct ChatListView: View {
                         ForEach(rows.indices, id: \.self) { i in
                             let c = rows[i]
                             if tab == TAB_CALLS {
-                                CallContactRow(name: c.name, onVoice: { hideKeyboard(); onCall(c.identityPub, false) },
+                                CallContactRow(name: c.name, identityPub: c.identityPub, onVoice: { hideKeyboard(); onCall(c.identityPub, false) },
                                                onVideo: { hideKeyboard(); onCall(c.identityPub, true) })
                             } else {
                             // Someone on the list who is live right now shows it on their row (owner 2026-12-05).
@@ -2511,6 +2525,8 @@ struct ChatListView: View {
         .background(Color.white)
         // Search belongs to the tab it was typed in, and a new tab starts without the keyboard.
         .onChange(of: tab) { _, _ in query = ""; hideKeyboard() }
+        // picking my status (Presence.swift)
+        .sheet(isPresented: $statusSheet) { StatusSheet(myName: myName) { statusSheet = false } }
         .alert("Clear call log?", isPresented: $confirmClearCalls) {
             Button("Clear", role: .destructive) { callLog.clear() }
             Button("Cancel", role: .cancel) {}
@@ -2562,7 +2578,7 @@ private struct ChatListRow: View {
                 Button(action: { onWatchLive(live) }) { LiveAvatar(name: c.name, size: 56, live: true, tag: false) }
                     .buttonStyle(.plain)
             } else {
-                Avatar(c.name, 56)
+                StatusAvatar(c.name, 56, identityPub: c.identityPub)
             }
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 4) {
@@ -2790,6 +2806,7 @@ struct ProfileView: View {
     @State private var myPhone: String = ""
     @State private var myName: String = ""
     @State private var host: String = Server.host
+    @ObservedObject private var presence = Presence.shared
     var body: some View {
         let name = identity["name"] as? String ?? "Me"
         let address = identity["address"] as? String ?? ""
@@ -2842,6 +2859,21 @@ struct ProfileView: View {
                             .background(RoundedRectangle(cornerRadius: 14).fill(Color(hex: 0xF1F4F7)))
                         }
                         .buttonStyle(.plain)
+
+                        // My status (Presence.swift): who sees it; picked by tapping my picture on Chats.
+                        HStack(spacing: 12) {
+                            StatusBadge(status: presence.mine, size: 24)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Share my status").font(.system(size: 16, weight: .semibold)).foregroundColor(.dvInk)
+                                Text(presence.share ? "Contacts and group members see if you're available, away or in a call"
+                                     : "Off: everyone sees you as offline")
+                                    .font(.system(size: 13)).foregroundColor(.dvSub)
+                            }
+                            Spacer()
+                            Toggle("", isOn: Binding(get: { presence.share }, set: { presence.setShare($0) })).labelsHidden()
+                        }
+                        .padding(.horizontal, 14).padding(.vertical, 10)
+                        .background(RoundedRectangle(cornerRadius: 14).fill(Color(hex: 0xF1F4F7)))
 
                         VStack(spacing: 2) {
                             Text("WCAHT identity address").font(.system(size: 12)).foregroundColor(.dvSub)
@@ -3279,6 +3311,7 @@ struct ConversationView: View {
     @State private var discardRecording = false
     /// Sends in progress from contacts (their pieces landing here), for the header line.
     @ObservedObject private var prefetchState = PrefetchState.shared
+    @ObservedObject private var presence = Presence.shared
     // ── Send while you type (FastText.swift) ──
     @ObservedObject private var typingState = TypingState.shared
     @State private var preseal = PreSeal()
@@ -3564,20 +3597,21 @@ struct ConversationView: View {
                     // A saved person: tap their name or picture for their contact (Edit contact, owner 2026-12-18).
                     Button(action: onContactInfo) {
                         HStack(spacing: 10) {
-                            Avatar(chat.name, 44)
+                            StatusAvatar(chat.name, 44, identityPub: real ? chat.identityPub : "")
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(chat.name).font(.system(size: 17, weight: .bold)).foregroundColor(.dvInk).lineLimit(1)
                                 // Send-before-Send, receiving end: their video is already landing here.
-                                Group {
-                                    if let coming = prefetchState.incoming[chat.identityPub] {
-                                        Text("Sending you something · \(mbLabel(coming)) here")
-                                    } else if peerTyping {
-                                        Text("typing…")
-                                    } else {
-                                        Text("Online")
-                                    }
+                                if let coming = prefetchState.incoming[chat.identityPub] {
+                                    Text("Sending you something · \(mbLabel(coming)) here")
+                                        .font(.system(size: 13, weight: .semibold)).foregroundColor(.dvGreen).lineLimit(1)
+                                } else if peerTyping {
+                                    Text("typing…")
+                                        .font(.system(size: 13, weight: .semibold)).foregroundColor(.dvGreen).lineLimit(1)
+                                } else if let st = real ? shownStatus(presence.peers[chat.identityPub], presence.clock) : nil {
+                                    // their status (Presence.swift); nothing when they send none (an older app)
+                                    Text(statusLabel(st))
+                                        .font(.system(size: 13, weight: .semibold)).foregroundColor(statusTextColor(st)).lineLimit(1)
                                 }
-                                .font(.system(size: 13, weight: .semibold)).foregroundColor(.dvGreen).lineLimit(1)
                             }
                             Spacer(minLength: 0)
                         }

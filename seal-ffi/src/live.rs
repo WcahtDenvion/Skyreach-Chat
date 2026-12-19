@@ -514,7 +514,60 @@ pub(crate) fn live_check_public_json(card_json: &str) -> String {
     }
 }
 
+// ── status ("presence"; seal_core::presence) ─────────────────────────────────
+//
+// A person's status (Available, Away, In a call, Busy…) is a small card signed with their
+// identity, kept by the relays under a tag made from that identity: only someone who knows it
+// (a contact, a group member) can ask for it, and only its signer can replace it.
+
+/// My status card: `{ok, card, tag}`, signed now, kept by the relays for `keep_s` seconds.
+pub(crate) fn presence_card_json(identity_seed_hex: &str, status: &str, auto: bool, keep_s: u64) -> String {
+    let me = sc::SignId::from_seed(&seed_from_hex(identity_seed_hex));
+    match seal_core::presence::sign_card(&me, status, auto, now_unix(), keep_s) {
+        Ok(card) => json!({ "ok": true, "card": card, "tag": hex::encode(seal_core::presence::tag_for(&me.public())) }).to_string(),
+        Err(why) => bad(why),
+    }
+}
+
+/// Check a card from the relays: `{ok, from, s, auto, ts, exp}`.
+pub(crate) fn presence_check_json(card_json: &str) -> String {
+    let Ok(v): Result<Value, _> = serde_json::from_str(card_json) else { return bad("bad card") };
+    match seal_core::presence::check_card(&v) {
+        Ok(p) => json!({ "ok": true, "from": hex::encode(p.from), "s": p.status, "auto": p.auto, "ts": p.ts, "exp": p.exp }).to_string(),
+        Err(why) => bad(why),
+    }
+}
+
+/// The relays' tag for someone's status card: `{ok, tag}`.
+pub(crate) fn presence_tag_json(identity_pub_hex: &str) -> String {
+    match hex32(identity_pub_hex) {
+        Some(p) => json!({ "ok": true, "tag": hex::encode(seal_core::presence::tag_for(&p)) }).to_string(),
+        None => bad("bad identity pubkey"),
+    }
+}
+
 // ── C ABI (iOS) ─────────────────────────────────────────────────────────────
+
+/// # Safety
+/// `identity_seed` and `status` must be null or valid NUL-terminated C strings.
+#[no_mangle]
+pub unsafe extern "C" fn ss_presence_card(identity_seed: *const c_char, status: *const c_char, auto: u32, keep_s: u32) -> *mut c_char {
+    to_c(presence_card_json(&cstr(identity_seed), &cstr(status), auto != 0, keep_s as u64))
+}
+
+/// # Safety
+/// `card` must be null or a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn ss_presence_check(card: *const c_char) -> *mut c_char {
+    to_c(presence_check_json(&cstr(card)))
+}
+
+/// # Safety
+/// `identity_pub` must be null or a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn ss_presence_tag(identity_pub: *const c_char) -> *mut c_char {
+    to_c(presence_tag_json(&cstr(identity_pub)))
+}
 
 /// # Safety
 /// All pointer arguments must be null or valid NUL-terminated C strings.
@@ -816,6 +869,40 @@ pub extern "system" fn Java_com_denvion_splitseal_SealCore_nativeLiveCheckPublic
 ) -> jstring {
     let c = jstr(&mut env, &card);
     ret(env, live_check_public_json(&c))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_denvion_splitseal_SealCore_nativePresenceCard<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    identity_seed: JString<'local>,
+    status: JString<'local>,
+    auto: jint,
+    keep_s: jint,
+) -> jstring {
+    let is = jstr(&mut env, &identity_seed);
+    let st = jstr(&mut env, &status);
+    ret(env, presence_card_json(&is, &st, auto != 0, keep_s.max(0) as u64))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_denvion_splitseal_SealCore_nativePresenceCheck<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    card: JString<'local>,
+) -> jstring {
+    let c = jstr(&mut env, &card);
+    ret(env, presence_check_json(&c))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_denvion_splitseal_SealCore_nativePresenceTag<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    identity_pub: JString<'local>,
+) -> jstring {
+    let p = jstr(&mut env, &identity_pub);
+    ret(env, presence_tag_json(&p))
 }
 
 // ── meetings ("Start a meeting"; seal_core::meet) ──────────────────────────────

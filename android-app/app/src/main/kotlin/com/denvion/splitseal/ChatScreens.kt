@@ -242,8 +242,12 @@ internal fun ChatListScreen(
     onClearCalls: () -> Unit = {},
     /** A new phone (no chats, no contacts): restore a backup (Backup.kt). */
     onRestoreBackup: () -> Unit = {},
+    /** My name: my picture by the title, with my status (tap it to pick one; Presence.kt). */
+    myName: String = "",
 ) {
     SystemBars(Color.White, darkIcons = true)
+    var statusSheet by remember { mutableStateOf(false) }
+    if (statusSheet) StatusSheet(myName) { statusSheet = false }
     var filter by remember { mutableStateOf(ListFilter.ALL) }
     // One of my own lists, when that is the chosen filter (then [filter] is ALL).
     var listId by remember { mutableStateOf<String?>(null) }
@@ -365,10 +369,15 @@ internal fun ChatListScreen(
                 contentPadding = PaddingValues(bottom = 100.dp),
             ) {
                 item {
-                    Text(
-                        title, color = Ink, fontSize = 34.sp, fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(start = 16.dp, top = 6.dp, bottom = 12.dp),
-                    )
+                    // my picture with my status, then the title (as in a work chat)
+                    Row(
+                        Modifier.padding(start = 16.dp, top = 6.dp, bottom = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        MyStatusAvatar(myName.ifBlank { "Me" }, 40.dp) { focus.clearFocus(); statusSheet = true }
+                        Spacer(Modifier.width(12.dp))
+                        Text(title, color = Ink, fontSize = 34.sp, fontWeight = FontWeight.Bold)
+                    }
                 }
                 item {
                     SearchField(
@@ -664,7 +673,7 @@ private fun ChatListRow(
             live != null -> Box(Modifier.clip(CircleShape).clickable { onWatchLive(live) }) {
                 LiveAvatar(c.name, 56.dp, live = true, tag = false)
             }
-            else -> Avatar(c.name, 56.dp)
+            else -> StatusAvatar(c.name, 56.dp, c.identityPub)
         }
         Spacer(Modifier.width(14.dp))
         Column(Modifier.weight(1f)) {
@@ -784,7 +793,7 @@ private fun CallContactRow(c: Chat, onVoice: () -> Unit, onVideo: () -> Unit) {
         Modifier.fillMaxWidth().padding(start = 16.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Avatar(c.name, 44.dp)
+        StatusAvatar(c.name, 44.dp, c.identityPub)
         Spacer(Modifier.width(14.dp))
         Text(c.name, color = Ink, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
         Box(Modifier.size(42.dp).clip(CircleShape).clickable(onClick = onVoice), contentAlignment = Alignment.Center) {
@@ -832,13 +841,18 @@ private fun ActionRow(icon: ImageVector, label: String, tint: Color = Blue, onCl
 }
 
 @Composable
-private fun PersonRow(name: String, sub: String, trailing: @Composable () -> Unit = {}, onClick: (() -> Unit)?) {
+private fun PersonRow(
+    name: String, sub: String, trailing: @Composable () -> Unit = {},
+    /** Their identity: their status at the picture's corner (Presence.kt). */
+    identityPub: String = "",
+    onClick: (() -> Unit)?,
+) {
     Row(
         Modifier.fillMaxWidth().let { if (onClick != null) it.clickable(onClick = onClick) else it }
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Avatar(name, 46.dp)
+        StatusAvatar(name, 46.dp, identityPub)
         Spacer(Modifier.width(14.dp))
         Column(Modifier.weight(1f)) {
             Text(name, color = Ink, fontSize = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -1370,6 +1384,7 @@ internal fun GroupInfoScreen(
                                 )
                             }
                         },
+                        identityPub = if (mine) "" else m.identityPub,
                         // The owner (who made the group) stays: no one else can dismiss or remove them.
                         onClick = if (admin && !mine && m.identityPub != group.admin) ({ acting = m }) else null,
                     )
